@@ -1,6 +1,193 @@
 #include "pnes.h"
 
-#define DECODE_NONE() (void)pnes;
+typedef enum int_type
+{
+	int_type_nmi,
+	int_type_rst,
+	int_type_brk,
+	int_type_irq
+}
+int_type_t;
+
+static const u16 int_vectors[] = { 0xFFFA, 0xFFFC, 0xFFFE, 0xFFFE };
+
+pnes_inline static void push(u8 v)
+{
+	pnes.ram[0x100 | (pnes.sp--)] = v;
+}
+
+pnes_inline static void write_u8(u16 addr, u8 v)
+{
+	if(addr < 0x2000) 		{ pnes.ram[addr & 0x7FF] = v; }
+	else if(addr < 0x4000)	{ ppu_write_reg(addr & 0x07, v); }
+	else if(addr < 0x4014)	{ apu_write_u8(addr, v); }
+	else if(0x4014 == addr)	{ ppu_dma_oam(v); }
+	else if(0x4015 == addr)	{ apu_write_u8(addr, v); }
+	else if(addr < 0x4018)	{ joy_strobe_pad(addr & 1, v); }
+	else					{ cart_write_u8(addr, v); }
+}
+
+pnes_inline static u8 read_u8(u16 addr)
+{
+	if(addr < 0x2000) 		{ return pnes.ram[addr & 0x7FF]; }
+	else if(addr < 0x4000)	{ return ppu_read_reg(addr & 0x07); }
+	else if(addr < 0x4014)	{ return apu_read_u8(addr); }
+	else if(0x4014 == addr)
+	{
+		pnes_errorf("Reading from 0x4014...\n");
+		return 0;
+	}
+	else if(0x4015 == addr)	{ return apu_read_u8(addr); }
+	else if(addr < 0x4018) { return joy_read_pad(addr & 1); }
+	return cart_read_u8(addr);
+}
+
+pnes_inline static u16 read_u16(u16 addr)
+{
+	return ((u16)read_u8(addr)) | (((u16)read_u8(addr + 1)) << 8);
+}
+
+pnes_inline static void interrupt(int_type_t type)
+{
+	if(int_type_rst != type)
+	{
+		push(pnes.pc >> 8);
+		push(pnes.pc & 0xFF);
+		push(pnes.status | ((int_type_brk == type) ? PNES_FLAG_B : 0));
+	}
+	else
+	{
+		pnes.sp -= 3;
+	}
+	pnes.status |= PNES_FLAG_I;
+	pnes.pc = read_u16(int_vectors[type]);
+}
+
+pnes_inline static void update_nz(u8 v)
+{
+	pnes.status &= ~(PNES_FLAG_N | PNES_FLAG_Z);
+	pnes.status |= (v & 0x80) | ((0 == v) << 1);
+}
+
+pnes_inline static void update_cv(u8 x, u8 y, s16 r)
+{
+	pnes.status &= ~(PNES_FLAG_C | PNES_FLAG_V);
+	pnes.status |= (((u16)r) >> 8) & 1;
+	pnes.status |= (~(x ^ y) & (x ^ r) & 0x80) >> 1;
+}
+
+#define DECODE_NONE()
+#define DECODE_ACC() uint8_t v = pnes.a
+#define DECODE_IMM() uint8_t v = read_u8(pnes.pc++)
+#define DECODE_REL() DECODE_IMM()
+#define DECODE_ZPG() \
+	uint16_t addr = read_u8(pnes.pc++); \
+	uint8_t v = read_u8(addr)
+#define DECODE_ZPG_X() \
+	uint16_t addr = (read_u8(pnes.pc++) + pnes.x) & 0xFF; \
+	uint8_t v = read_u8(addr)
+#define DECODE_ZPG_Y() \
+	uint16_t addr = (read_u8(pnes.pc++) + pnes.y) & 0xFF; \
+	uint8_t v = read_u8(addr)
+#define DECODE_ABS() \
+	uint16_t addr = read_u16(pnes.pc); \
+	uint8_t v = read_u8(addr); \
+	pnes.pc += 2
+#define DECODE_ABS_X() \
+	uint16_t addr = read_u16(pnes.pc) + pnes.x; \
+	uint8_t v = read_u8(addr); \
+	pnes.pc += 2
+#define DECODE_ABS_Y() \
+	uint16_t addr = read_u16(pnes.pc) + pnes.y; \
+	uint8_t v = read_u8(addr); \
+	pnes.pc += 2
+#define DECODE_IND() \
+	uint16_t addr = read_u16(pnes.pc); \
+	addr = read_u16((addr & 0xFF00) | ((addr + 1) & 0xFF)); \
+	pnes.pc += 2
+#define DECODE_JMP() \
+	uint16_t addr = read_u16(pnes.pc); \
+	pnes.pc += 2;
+#define EXECUTE_INVALID() \
+	pnes_errorf("Executing invalid instruction\n");
+
+#define EXECUTE_COMPARE(reg) \
+	update_nz(reg - v); \
+	pnes.status = (pnes.status & ~PNES_FLAG_C) | ((reg >= v) ? PNES_FLAG_C : 0)
+#define EXECUTE_LOAD(reg) update_nz(reg = v)
+#define EXECUTE_STORE(reg) write_u8(addr, reg)
+#define EXECUTE_BRANCH(flag, c) if((c) == (pnes.status & (flag))) { pnes.pc += ((s8)v); }
+#define EXECUTE_NOP()
+#define EXECUTE_JMP() pnes.pc = addr
+#define EXECUTE_SED() pnes.status |= PNES_FLAG_D
+#define EXECUTE_CMP() EXECUTE_COMPARE(pnes.a)
+#define EXECUTE_CPX() EXECUTE_COMPARE(pnes.x)
+#define EXECUTE_CPY() EXECUTE_COMPARE(pnes.y)
+#define EXECUTE_LDA() EXECUTE_LOAD(pnes.a)
+#define EXECUTE_LDX() EXECUTE_LOAD(pnes.x)
+#define EXECUTE_LDY() EXECUTE_LOAD(pnes.y)
+#define EXECUTE_ORA() update_nz(pnes.a |= v)
+#define EXECUTE_EOR() update_nz(pnes.a ^= v)
+#define EXECUTE_AND() update_nz(pnes.a &= v)
+#define EXECUTE_JSR() \
+	u16 tmp = pnes.pc+1; \
+	push((u8)(tmp >> 8)); \
+	push((u8)tmp); \
+	pnes.pc = addr
+#define EXECUTE_ADC() \
+	s16 r = pnes.a + v + (pnes.status & 0x01); \
+	update_cv(pnes.a, v, r); \
+	update_nz(pnes.a = (u8)r)
+#define EXECUTE_SBC() \
+	s16 r = pnes.a + (v ^ 0xFF) + (pnes.status & 0x01); \
+	update_cv(pnes.a, (v ^ 0xFF), r); \
+	update_nz(pnes.a = (u8)r)
+#define EXECUTE_DEC() \
+	write_u8(addr, --v); \
+	update_nz(v)
+#define EXECUTE_INC() \
+	write_u8(addr, ++v); \
+	update_nz(v)
+#define EXECUTE_ASL() \
+	pnes.status = (pnes.status & ~PNES_FLAG_C) | ((v & 0x80) >> 7); \
+	v <<= 1; \
+	update_nz(v)
+#define EXECUTE_LSR() \
+	pnes.status = (pnes.status & ~PNES_FLAG_C) | (v & 0x01); \
+	v >>= 1; \
+	update_nz(v)
+#define EXECUTE_ROL() \
+	u8 c = pnes.status & 0x01; \
+	pnes.status = (pnes.status & ~PNES_FLAG_C) | ((v & 0x80) >> 7); \
+	v = (v << 1) | c; \
+	update_nz(v)
+#define EXECUTE_ROR() \
+	u8 c = (pnes.status & 0x01) << 7; \
+	pnes.status = (pnes.status & ~PNES_FLAG_C) | (v & 0x01); \
+	v = (v >> 1) | c; \
+	update_nz(v)
+#define EXECUTE_STA() EXECUTE_STORE(pnes.a)
+#define EXECUTE_STX() EXECUTE_STORE(pnes.x)
+#define EXECUTE_STY() EXECUTE_STORE(pnes.y)
+
+#define EXECUTE_BIT() \
+	pnes.status &= ~(PNES_FLAG_N|PNES_FLAG_V|PNES_FLAG_Z); \
+	pnes.status |= (0 == (pnes.a & v)) ? PNES_FLAG_Z : 0; \
+	pnes.status |= (v & 0xC0)
+
+#define EXECUTE_BEQ() EXECUTE_BRANCH(PNES_FLAG_Z, PNES_FLAG_Z)
+#define EXECUTE_BNE() EXECUTE_BRANCH(PNES_FLAG_Z, 0)
+#define EXECUTE_BCS() EXECUTE_BRANCH(PNES_FLAG_C, PNES_FLAG_C)
+#define EXECUTE_BCC() EXECUTE_BRANCH(PNES_FLAG_C, 0)
+#define EXECUTE_BVS() EXECUTE_BRANCH(PNES_FLAG_V, PNES_FLAG_V)
+#define EXECUTE_BVC() EXECUTE_BRANCH(PNES_FLAG_V, 0)
+#define EXECUTE_BMI() EXECUTE_BRANCH(PNES_FLAG_N, PNES_FLAG_N)
+#define EXECUTE_BPL() EXECUTE_BRANCH(PNES_FLAG_N, 0)
+
+#define WRITEBACK_SHIFT_MEM() write_u8(addr, v)
+#define WRITEBACK_SHIFT_ACC() pnes.a = v
+
+#define UPDATE_CYCLES(n)
 
 #include "gen_emulator.h"
 

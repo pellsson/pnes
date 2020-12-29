@@ -7,12 +7,14 @@ def dispatch_name(op):
 	return ('dispatch_%s' % (op['mnem'])).lower()
 
 def dispatch_function(op):
-	s  = 'static void %s(pnes_state_t *pnes)\n' % (dispatch_name(op))
+	s  = 'static void %s(void)\n' % (dispatch_name(op))
 	s += '{\n'
 	s += '\tDECODE_%s();\n' % (op['operand'])
 	s += '\tEXECUTE_%s();\n' % (op['mnem'])
-	if len(op['wflags']):
-		s += '\tSET_FLAGS_%s();\n' % (''.join(op['wflags']))
+	if op['mnem'] in ['ASL', 'LSR', 'ROL', 'ROR']:
+		s += '\tWRITEBACK_SHIFT_%s();\n' % ('ACC' if 'ACC' == op['operand'] else 'MEM')
+	#if len(op['wflags']):
+	#	s += '\tUPDATE_FLAGS_%s();\n' % (''.join(op['wflags']))
 	s += '\tUPDATE_CYCLES(%d);\n' % (op['cycles'])
 	s += '}\n'
 	return s
@@ -25,7 +27,7 @@ if 0x100 != len(j):
 dispatch_table = []
 dispatch_funcs = {}
 
-inv  = 'static void dispatch_invalid(pnes_state_t *pnes)\n'
+inv  = 'static void dispatch_invalid(void)\n'
 inv += '{\n'
 inv += '\tEXECUTE_INVALID();\n'
 inv += '}\n'
@@ -35,14 +37,18 @@ dispatch_funcs['INVALID'] = inv
 for opcode in range(0, len(j)):
 	op = j[opcode]
 	name = dispatch_name(op)
-	dispatch_table.append({ 'name': name, 'opcode': opcode })
 	if 'INVALID' == op['mnem']:
 		continue
+	if op['mnem'] in ['STA','STX','STY']:
+		continue
+	if op['operand'] not in [ 'IMM', 'ABS', 'ABS_X', 'ABS_Y', 'ACC', 'REL', 'ZPG', 'ZPG_X', 'ZPG_Y', 'IND','JMP']:
+		continue
+	dispatch_table.append({ 'name': name, 'opcode': opcode })
 	if name in dispatch_funcs:
 		raise Exception('Json broken (multiple instructions are same)')
 	dispatch_funcs[name] = dispatch_function(op)
 
-print('typedef void (*pnes_opcode_dispatch_t)(pnes_state_t *pnes);\n')
+print('typedef void (*pnes_opcode_dispatch_t)(void);\n')
 
 for k,v in dispatch_funcs.items():
 	print(v)
