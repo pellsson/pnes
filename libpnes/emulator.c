@@ -16,6 +16,11 @@ pnes_inline static void push(u8 v)
 	pnes.ram[0x100 | (pnes.sp--)] = v;
 }
 
+pnes_inline static u8 pop(void)
+{
+	return pnes.ram[0x100 | (++pnes.sp)];
+}
+
 pnes_inline static void write_u8(u16 addr, u8 v)
 {
 	if(addr < 0x2000) 		{ pnes.ram[addr & 0x7FF] = v; }
@@ -53,7 +58,7 @@ pnes_inline static void interrupt(int_type_t type)
 	{
 		push(pnes.pc >> 8);
 		push(pnes.pc & 0xFF);
-		push(pnes.status | ((int_type_brk == type) ? PNES_FLAG_B : 0));
+		push(pnes.status | PNES_FLAG_X | ((int_type_brk == type) ? PNES_FLAG_B : 0));
 	}
 	else
 	{
@@ -80,34 +85,23 @@ pnes_inline static void update_cv(u8 x, u8 y, s16 r)
 #define DECODE_ACC() uint8_t v = pnes.a
 #define DECODE_IMM() uint8_t v = read_u8(pnes.pc++)
 #define DECODE_REL() DECODE_IMM()
-#define DECODE_ZPG() \
-	uint16_t addr = read_u8(pnes.pc++); \
-	uint8_t v = read_u8(addr)
-#define DECODE_ZPG_X() \
-	uint16_t addr = (read_u8(pnes.pc++) + pnes.x) & 0xFF; \
-	uint8_t v = read_u8(addr)
-#define DECODE_ZPG_Y() \
-	uint16_t addr = (read_u8(pnes.pc++) + pnes.y) & 0xFF; \
-	uint8_t v = read_u8(addr)
-#define DECODE_ABS() \
-	uint16_t addr = read_u16(pnes.pc); \
-	uint8_t v = read_u8(addr); \
-	pnes.pc += 2
-#define DECODE_ABS_X() \
-	uint16_t addr = read_u16(pnes.pc) + pnes.x; \
-	uint8_t v = read_u8(addr); \
-	pnes.pc += 2
-#define DECODE_ABS_Y() \
-	uint16_t addr = read_u16(pnes.pc) + pnes.y; \
-	uint8_t v = read_u8(addr); \
-	pnes.pc += 2
+#define DECODE_ZPG() uint16_t addr = read_u8(pnes.pc++)
+#define DECODE_ZPG_X() uint16_t addr = (read_u8(pnes.pc++) + pnes.x) & 0xFF
+#define DECODE_ZPG_Y() uint16_t addr = (read_u8(pnes.pc++) + pnes.y) & 0xFF
+#define DECODE_ABS() uint16_t addr = read_u16((pnes.pc += 2) - 2)
+#define DECODE_ABS_X() uint16_t addr = read_u16((pnes.pc += 2) - 2) + pnes.x
+#define DECODE_ABS_Y() uint16_t addr = read_u16((pnes.pc += 2) - 2) + pnes.y
+#define DECODE_JMP() uint16_t addr = read_u16((pnes.pc += 2) - 2)
 #define DECODE_IND() \
-	uint16_t addr = read_u16(pnes.pc); \
-	addr = read_u16((addr & 0xFF00) | ((addr + 1) & 0xFF)); \
-	pnes.pc += 2
-#define DECODE_JMP() \
-	uint16_t addr = read_u16(pnes.pc); \
-	pnes.pc += 2;
+	uint16_t addr = read_u16((pnes.pc += 2) - 2); \
+	addr = read_u16((addr & 0xFF00) | ((addr + 1) & 0xFF))
+#define DECODE_IND_X() \
+	DECODE_ZPG_X(); \
+	addr = read_u16((addr & 0xFF00) | ((addr + 1) & 0xFF))
+#define DECODE_IND_Y() \
+	DECODE_ZPG(); \
+	addr = read_u16((addr & 0xFF00) | ((addr + 1) & 0xFF)) + pnes.y
+
 #define EXECUTE_INVALID() \
 	pnes_errorf("Executing invalid instruction\n");
 
@@ -118,8 +112,28 @@ pnes_inline static void update_cv(u8 x, u8 y, s16 r)
 #define EXECUTE_STORE(reg) write_u8(addr, reg)
 #define EXECUTE_BRANCH(flag, c) if((c) == (pnes.status & (flag))) { pnes.pc += ((s8)v); }
 #define EXECUTE_NOP()
+#define EXECUTE_BRK() interrupt(int_type_brk)
 #define EXECUTE_JMP() pnes.pc = addr
+
+#define EXECUTE_PLP() pnes.status = pop()
+#define EXECUTE_PHP() push(pnes.status | PNES_FLAG_B | PNES_FLAG_X)
+
+#define EXECUTE_PLA() update_nz(pnes.a = pop())
+#define EXECUTE_PHA() push(pnes.a)
+
+#define EXECUTE_RTS() pnes.pc = (((u16)pop()) | (((u16)pop()) << 8)) + 1
+#define EXECUTE_RTI() \
+	EXECUTE_PLP(); \
+	pnes.pc = ((u16)pop()) | (((u16)pop()) << 8)
+
+#define EXECUTE_CLD() pnes.status &= ~PNES_FLAG_D
 #define EXECUTE_SED() pnes.status |= PNES_FLAG_D
+#define EXECUTE_CLC() pnes.status &= ~PNES_FLAG_C
+#define EXECUTE_SEC() pnes.status |= PNES_FLAG_C
+#define EXECUTE_CLI() pnes.status &= ~PNES_FLAG_I
+#define EXECUTE_SEI() pnes.status |= PNES_FLAG_I
+#define EXECUTE_CLV() pnes.status &= ~PNES_FLAG_V
+
 #define EXECUTE_CMP() EXECUTE_COMPARE(pnes.a)
 #define EXECUTE_CPX() EXECUTE_COMPARE(pnes.x)
 #define EXECUTE_CPY() EXECUTE_COMPARE(pnes.y)
@@ -170,6 +184,11 @@ pnes_inline static void update_cv(u8 x, u8 y, s16 r)
 #define EXECUTE_STX() EXECUTE_STORE(pnes.x)
 #define EXECUTE_STY() EXECUTE_STORE(pnes.y)
 
+#define EXECUTE_DEX() update_nz(--pnes.x)
+#define EXECUTE_DEY() update_nz(--pnes.y)
+#define EXECUTE_INX() update_nz(++pnes.x)
+#define EXECUTE_INY() update_nz(++pnes.y)
+
 #define EXECUTE_BIT() \
 	pnes.status &= ~(PNES_FLAG_N|PNES_FLAG_V|PNES_FLAG_Z); \
 	pnes.status |= (0 == (pnes.a & v)) ? PNES_FLAG_Z : 0; \
@@ -183,6 +202,14 @@ pnes_inline static void update_cv(u8 x, u8 y, s16 r)
 #define EXECUTE_BVC() EXECUTE_BRANCH(PNES_FLAG_V, 0)
 #define EXECUTE_BMI() EXECUTE_BRANCH(PNES_FLAG_N, PNES_FLAG_N)
 #define EXECUTE_BPL() EXECUTE_BRANCH(PNES_FLAG_N, 0)
+
+#define EXECUTE_T(src, dst) update_nz(dst = src)
+#define EXECUTE_TXA() EXECUTE_T(pnes.x, pnes.a)
+#define EXECUTE_TAX() EXECUTE_T(pnes.a, pnes.x)
+#define EXECUTE_TYA() EXECUTE_T(pnes.y, pnes.a)
+#define EXECUTE_TAY() EXECUTE_T(pnes.a, pnes.y)
+#define EXECUTE_TSX() EXECUTE_T(pnes.sp, pnes.x)
+#define EXECUTE_TXS() pnes.sp = pnes.x
 
 #define WRITEBACK_SHIFT_MEM() write_u8(addr, v)
 #define WRITEBACK_SHIFT_ACC() pnes.a = v

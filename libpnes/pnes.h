@@ -14,7 +14,7 @@
 
 #define PNES_FLAG_N 0x80
 #define PNES_FLAG_V 0x40
-#define PNES_FLAG_1 0x20 // always 1
+#define PNES_FLAG_X 0x20 // always 1
 #define PNES_FLAG_B 0x10
 #define PNES_FLAG_D 0x08
 #define PNES_FLAG_I 0x04

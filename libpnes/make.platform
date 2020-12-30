@@ -10,6 +10,8 @@ ifeq ($(platform),windows)
 	# Tool-flags
 	RMFLAGS=/F /Q
 	MKDIRFLAGS=
+	ARFLAGS=/NOLOGO
+	AROUT=/OUT:
 	# Compiler flags
 	GENDEPS=
 	COUT=/Fo
@@ -32,6 +34,8 @@ else
 	# Tool-flags
 	RMFLAGS=-rf
 	MKDIRFLAGS=-p
+	ARFLAGS=-crs
+	AROUT=
 	# Compiler flags
 	GENDEPS=-MD -MF $(OBJDIR)/$<.d
 	COUT=-o

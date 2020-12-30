@@ -27,8 +27,8 @@ test: $(LIBPNES) test.c
 	$(V)$(CC) $(CFLAGS) test.c -L. -lpnes $(COUT)$@
 
 clean:
-	$(V)$(RM) -fr $(OBJDIR)
-	$(V)$(RM) -fr $(LIBPNES)
+	$(V)$(RM) $(RMFLAGS) $(OBJDIR)
+	$(V)$(RM) $(RMFLAGS) $(LIBPNES)
 
 gen_emulator.h: gen/gen_emulator.py gen/opcodes.json
 	$(V)$(PYTHON) gen/gen_emulator.py gen/opcodes.json > gen_emulator.h
@@ -40,7 +40,7 @@ $(OBJDIR):
 
 $(LIBPNES): $(OBJDIR) $(OBJECTS)
 	$(V)$(RM) $(RMFLAGS) $(LIBPNES)
-	$(V)$(AR) -crs $(LIBPNES) $(OBJDIR)/*$(OBJEXT)
+	$(V)$(AR) $(ARFLAGS) $(AROUT)$(LIBPNES) $(OBJDIR)/*$(OBJEXT)
 
 $(OBJDIR)/%$(OBJEXT): %.c
 	$(V)$(CC) $(CFLAGS) $(GENDEPS) $< $(COUT)$@ -c
