@@ -2,7 +2,9 @@
 #define __PNES_H_DEF__
 
 #include "types.h"
+
 #include <stdio.h>
+#include <string.h>
 
 #if defined(PNES_WIN)
 	#define pnes_inline __forceinline
@@ -35,7 +37,8 @@ pnes_state_t;
 
 extern pnes_state_t pnes;
 
-#define pnes_errorf(...) printf("[ERR] " __VA_ARGS__)
+#define pnes_logf(...)		printf("[LOG] " __VA_ARGS__)
+#define pnes_errorf(...)	printf("[ERR] " __VA_ARGS__)
 
 u8 joy_read_pad(u32 pad);
 void joy_strobe_pad(u32 pad, u8 value);

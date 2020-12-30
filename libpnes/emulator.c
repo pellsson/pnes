@@ -218,4 +218,23 @@ pnes_inline static void update_cv(u8 x, u8 y, s16 r)
 
 #include "gen_emulator.h"
 
+void emu_init()
+{
+	pnes.status = 0;
+	pnes.a = pnes.x = pnes.y = pnes.sp = 0;
+	memset(pnes.ram, 0xAA, sizeof(pnes.ram));
+
+	interrupt(int_type_rst);
+}
+
+void emu_step(void)
+{
+	dispatch_table[read_u8(pnes.pc++)]();
+}
+
+void emu_dump(void)
+{
+	pnes_logf("PC: %04X, SP: %04X, A: %02X, X: %02X, Y: %02X P: %02X\n",
+		pnes.pc, 0x100 | pnes.sp, pnes.a, pnes.x, pnes.y, pnes.status);
+}
 

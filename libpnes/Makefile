@@ -21,7 +21,7 @@ $(info$(OBJECTS))
 
 # Targets
 
-all: $(LIBPNES)
+all: test $(LIBPNES)
 
 test: $(LIBPNES) test.c
 	$(V)$(CC) $(CFLAGS) test.c -L. -lpnes $(COUT)$@
