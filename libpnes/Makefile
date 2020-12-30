@@ -1,23 +1,11 @@
 SOURCES=pnes.c emulator.c joy.c apu.c ppu.c cart.c
 
-# Tool-chain
-RM=rm
-MKDIR=mkdir
-PYTHON=python
-AR=ar
+include make.platform
 
 # Objects
 OBJDIR=obj
-BINARY=libpnes.a
 
-# Defines
-CFLAGS+=-Wall -Wextra
-
-ifeq ($(debug),yes)
-	CFLAGS+=-O0 -g
-else
-	CFLAGS+=-O2
-endif
+CFLAGS+=$(DEFINES)
 
 ifneq ($(verbose),yes)
 	V=@
@@ -25,8 +13,7 @@ else
 	V=
 endif
 
-
-OBJECTS:=$(foreach file, $(SOURCES), $(OBJDIR)/$(basename $(file)).o)
+OBJECTS:=$(foreach file, $(SOURCES), $(OBJDIR)/$(basename $(file))$(OBJEXT))
 $(info$(OBJECTS))
 
 .PHONY: all
@@ -34,14 +21,14 @@ $(info$(OBJECTS))
 
 # Targets
 
-all: $(BINARY)
+all: $(LIBPNES)
 
-test: $(BINARY) test.c
-	$(V)$(CC) $(CFLAGS) test.c -L. -lpnes -o $@
+test: $(LIBPNES) test.c
+	$(V)$(CC) $(CFLAGS) test.c -L. -lpnes $(COUT)$@
 
 clean:
 	$(V)$(RM) -fr $(OBJDIR)
-	$(V)$(RM) -fr $(BINARY)
+	$(V)$(RM) -fr $(LIBPNES)
 
 gen_emulator.h: gen/gen_emulator.py gen/opcodes.json
 	$(V)$(PYTHON) gen/gen_emulator.py gen/opcodes.json > gen_emulator.h
@@ -49,14 +36,14 @@ gen_emulator.h: gen/gen_emulator.py gen/opcodes.json
 emulator.c: gen_emulator.h
 
 $(OBJDIR):
-	$(V)$(MKDIR) -p $(OBJDIR)
+	$(V)$(MKDIR) $(MKDIRFLAGS) $(OBJDIR)
 
-$(BINARY): $(OBJDIR) $(OBJECTS)
-	$(V)$(RM) -fr $(BINARY)
-	$(V)$(AR) -crs $(BINARY) $(OBJDIR)/*.o
+$(LIBPNES): $(OBJDIR) $(OBJECTS)
+	$(V)$(RM) $(RMFLAGS) $(LIBPNES)
+	$(V)$(AR) -crs $(LIBPNES) $(OBJDIR)/*$(OBJEXT)
 
-$(OBJDIR)/%.o: %.c
-	$(V)$(CC) $(CFLAGS) -MD -MF $(OBJDIR)/$<.d $< -o $@ -c
+$(OBJDIR)/%$(OBJEXT): %.c
+	$(V)$(CC) $(CFLAGS) $(GENDEPS) $< $(COUT)$@ -c
 
 -include $(OBJDIR)/*.d
 

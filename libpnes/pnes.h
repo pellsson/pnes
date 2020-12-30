@@ -4,7 +4,13 @@
 #include "types.h"
 #include <stdio.h>
 
-#define pnes_inline __attribute__((always_inline)) inline 
+#if defined(PNES_WIN)
+	#define pnes_inline __forceinline
+#elif defined(PNES_LNX)
+	#define pnes_inline __attribute__((always_inline)) inline 
+#else
+	#error Must define what platform to build for
+#endif
 
 #define PNES_FLAG_N 0x80
 #define PNES_FLAG_V 0x40

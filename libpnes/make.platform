@@ -1,0 +1,46 @@
+ifeq ($(platform),windows)
+	# Lib name
+	LIBPNES=pnes.lib
+	# Tool-chain
+	CC=cl.exe
+	RM=erase
+	MKDIR=mkdir
+	PYTHON=py # Fuck is up with this...?
+	AR=lib.exe
+	# Tool-flags
+	RMFLAGS=/F /Q
+	MKDIRFLAGS=
+	# Compiler flags
+	GENDEPS=
+	COUT=/Fo
+	OBJEXT=.obj
+	CFLAGS+=/W4 /WX /nologo
+	ifeq ($(debug),yes)
+		CFLAGS+=/Od /Zi
+	else
+		CFLAGS+=/O2
+	endif
+	DEFINES=/DPNES_WIN
+else
+	# Lib name
+	LIBPNES=libpnes.a
+	# Tool-chain
+	RM=rm
+	MKDIR=mkdir
+	PYTHON=python
+	AR=ar
+	# Tool-flags
+	RMFLAGS=-rf
+	MKDIRFLAGS=-p
+	# Compiler flags
+	GENDEPS=-MD -MF $(OBJDIR)/$<.d
+	COUT=-o
+	OBJEXT=.o
+	CFLAGS+=-Wall -Wextra
+	ifeq ($(debug),yes)
+		CFLAGS+=-O0 -g
+	else
+		CFLAGS+=-O2
+	endif
+	DEFINES=-DPNES_LNX
+endif
