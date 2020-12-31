@@ -3,6 +3,8 @@
 
 #include "types.h"
 
+#include "gen_types.h"
+
 #include <stdio.h>
 #include <string.h>
 
@@ -36,6 +38,32 @@ typedef struct pnes_state
 pnes_state_t;
 
 extern pnes_state_t pnes;
+
+typedef struct opcode
+{
+	mnem_t mnem;
+	oper_t oper;
+	u8 rflags;
+	u8 wflags;
+}
+opcode_t;
+
+typedef struct disasm
+{
+	const opcode_t *op;
+	// add bank here??
+	u16 addr;
+	u32 size;
+	union
+	{
+		u8 as_u8;
+		s8 as_s8;
+		u16 as_u16;
+		s16 as_s16;
+	}
+	operand;
+}
+disasm_t;
 
 #define pnes_logf(...)		printf("[LOG] " __VA_ARGS__)
 #define pnes_errorf(...)	printf("[ERR] " __VA_ARGS__)
