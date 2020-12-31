@@ -42,6 +42,7 @@ bool disasm_at(disasm_t *dis, u16 addr)
 	{
 		op = opcodes + v;
 	}
+	dis->op = op;
 	dis->addr = addr;
 	switch(op->oper)
 	{
@@ -97,7 +98,6 @@ const char *disasm_get_asm(const disasm_t *dis)
 	{
 		return "INV";
 	}
-
 	switch(op->oper)
 	{
 		case oper_none:
@@ -153,5 +153,13 @@ const char *disasm_get_asm(const disasm_t *dis)
 	return disasm_buf;
 }
 
+const char *disasm_at_with_asm(disasm_t *dis, u16 addr)
+{
+	if(!disasm_at(dis, addr))
+	{
+		return NULL;
+	}
 
+	return disasm_get_asm(dis);
+}
 

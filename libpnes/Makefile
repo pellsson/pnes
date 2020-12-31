@@ -27,9 +27,11 @@ all: test $(LIBPNES)
 	@echo Build took $$(( $(shell date '+%s') - $(START) )) seconds
 
 test: $(LIBPNES) test.c
+	@echo Linking test binary...
 	$(V)$(CC) $(CFLAGS) test.c -L. -lpnes $(COUT)$@
 
 clean:
+	@echo Cleaning up build...
 	$(V)$(RM) $(RMFLAGS) $(OBJDIR)
 	$(V)$(RM) $(RMFLAGS) $(LIBPNES)
 
@@ -51,9 +53,11 @@ disasm.c: gen_disasm.h
 emulator.c: gen_emulator.h
 
 $(OBJDIR):
+	@echo Creating object directory...
 	$(V)$(MKDIR) $(MKDIRFLAGS) $(OBJDIR)
 
 $(LIBPNES): $(OBJDIR) $(OBJECTS)
+	@echo Creating static library $(LIBPNES)
 	$(V)$(RM) $(RMFLAGS) $(LIBPNES)
 	$(V)$(AR) $(ARFLAGS) $(AROUT)$(LIBPNES) $(OBJDIR)/*$(OBJEXT)
 

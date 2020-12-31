@@ -81,5 +81,9 @@ void ppu_dma_oam(u8 v);
 u8 cart_read_u8(u16 addr);
 void cart_write_u8(u16 addr, u8 v);
 
+bool disasm_at(disasm_t *dis, u16 addr);
+const char *disasm_get_asm(const disasm_t *dis);
+const char *disasm_at_with_asm(disasm_t *dis, u16 addr);
+
 #endif // __PNES_H_DEF__
 
