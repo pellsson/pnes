@@ -3,3 +3,8 @@ obj/
 libpnes.a
 pnes.lib
 test
+*.id0
+*.id1
+*.id2
+*.til
+*.nam
