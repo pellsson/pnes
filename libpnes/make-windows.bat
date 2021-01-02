@@ -11,7 +11,6 @@ if not defined VS_MAJOR (
 	echo VS2019 Developer Console not found. Trying to promote...
 	goto make_devenv
 )
-echo hatt, %VS_MAJOR%
 if %VS_MAJOR% NEQ 16 (
 	echo Developer Console must be version 16 ^(VS2019^), found %VS_MAJOR%
 	goto failure
