@@ -1,5 +1,5 @@
 START:=$(shell date '+%s')
-SOURCES=pnes.c disasm.c emulator.c joy.c apu.c ppu.c cart.c
+SOURCES=pnes.c decode.c emulator.c joy.c apu.c ppu.c cart.c
 
 include make.platform
 
@@ -40,17 +40,21 @@ gen_types.h: gen/gen_types.py gen/opcodes.json
 	@echo Generating types...
 	$(V)$(PYTHON) gen/gen_types.py gen/opcodes.json > gen_types.h
 
-gen_disasm.h: gen/gen_disasm.py gen/opcodes.json
+gen_decode.h: gen/gen_decode.py gen/opcodes.json
 	@echo Generating disassembly tables...
-	$(V)$(PYTHON) gen/gen_disasm.py gen/opcodes.json > gen_disasm.h
+	$(V)$(PYTHON) gen/gen_decode.py gen/opcodes.json > gen_decode.h
 
 gen_emulator.h: gen/gen_emulator.py gen/opcodes.json
 	@echo Generating emulator tables...
 	$(V)$(PYTHON) gen/gen_emulator.py gen/opcodes.json > gen_emulator.h
 
+gen_lookups.h: gen/gen_lookups.py gen/opcodes.json
+	@echo Generating lookup tables...
+	$(V)$(PYTHON) gen/gen_emulator.py gen/opcodes.json > gen_emulator.h
+
 pnes.h: gen_types.h
-disasm.c: gen_disasm.h
-emulator.c: gen_emulator.h
+decode.c: gen_decode.h
+emulator.c: gen_emulator.h gen_lookups.h
 
 $(OBJDIR):
 	@echo Creating object directory...

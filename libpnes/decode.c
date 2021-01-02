@@ -1,6 +1,6 @@
 #include "pnes.h"
 
-#include "gen_disasm.h"
+#include "gen_decode.h"
 
 pnes_inline static bool read_u8(u16 addr, u8 *p)
 {
@@ -11,7 +11,7 @@ pnes_inline static bool read_u8(u16 addr, u8 *p)
 	}
 	else if(addr >= 0x4018)
 	{
-		*p = cart_read_u8(addr);
+		*p = pnes.mapper_read_u8(addr);
 		return true;
 	}
 	return false;
@@ -29,7 +29,7 @@ pnes_inline static bool read_u16(u16 addr, u16 *p)
 	return false;
 }
 
-bool disasm_at(disasm_t *dis, u16 addr)
+bool decode_at(decode_t *dis, u16 addr)
 {
 	const opcode_t *op;
 	u8 v;
@@ -53,7 +53,6 @@ bool disasm_at(disasm_t *dis, u16 addr)
 		case oper_imm:
 		case oper_ind_x:
 		case oper_ind_y:
-		case oper_rel:
 		case oper_zpg:
 		case oper_zpg_x:
 		case oper_zpg_y:
@@ -65,6 +64,17 @@ bool disasm_at(disasm_t *dis, u16 addr)
 			dis->size = 2;
 		}
 		break;
+		case oper_rel:
+		{
+			if(!read_u8(addr + 1, &v))
+			{
+				return false;
+			}
+			dis->operand.as_u16 = (u16)(dis->addr + 2 + ((s8)v));
+			dis->size = 2;
+		}
+		break;
+
 		case oper_abs:
 		case oper_abs_x:
 		case oper_abs_y:
@@ -89,7 +99,7 @@ bool disasm_at(disasm_t *dis, u16 addr)
 
 static char disasm_buf[128];
 
-const char *disasm_get_asm(const disasm_t *dis)
+const char *decode_get_disasm(const decode_t *dis)
 {
 	const char *tmp = "";
 	const opcode_t * const op = dis->op;
@@ -128,7 +138,7 @@ const char *disasm_get_asm(const disasm_t *dis)
 			break;
 		case oper_rel:
 			snprintf(disasm_buf, sizeof(disasm_buf), "%s $%04X",
-				mnem_str[op->mnem], dis->addr + dis->operand.as_s8);
+				mnem_str[op->mnem], dis->operand.as_u16);
 			break;
 		case oper_abs_x: tmp = ",X"; goto do_abs;
 		case oper_abs_y: tmp = ",Y"; goto do_abs;
@@ -153,13 +163,13 @@ const char *disasm_get_asm(const disasm_t *dis)
 	return disasm_buf;
 }
 
-const char *disasm_at_with_asm(disasm_t *dis, u16 addr)
+const char *decode_at_get_disasm(decode_t *dis, u16 addr)
 {
-	if(!disasm_at(dis, addr))
+	if(!decode_at(dis, addr))
 	{
 		return NULL;
 	}
 
-	return disasm_get_asm(dis);
+	return decode_get_disasm(dis);
 }
 

@@ -25,6 +25,9 @@
 #define PNES_FLAG_Z 0x02
 #define PNES_FLAG_C 0x01
 
+typedef u8 (*mapper_read_u8_proto)(u16);
+typedef void (*mapper_write_u8_proto)(u16, u8);
+
 typedef struct pnes_state
 {
 	u16 pc;
@@ -34,6 +37,9 @@ typedef struct pnes_state
 	u8 y;
 	u8 sp;
 	u8 ram[0x800];
+
+	mapper_read_u8_proto mapper_read_u8;
+	mapper_write_u8_proto mapper_write_u8;
 }
 pnes_state_t;
 
@@ -48,7 +54,7 @@ typedef struct opcode
 }
 opcode_t;
 
-typedef struct disasm
+typedef struct decode
 {
 	const opcode_t *op;
 	// add bank here??
@@ -63,7 +69,7 @@ typedef struct disasm
 	}
 	operand;
 }
-disasm_t;
+decode_t;
 
 #define pnes_logf(...)		printf("[LOG] " __VA_ARGS__)
 #define pnes_errorf(...)	printf("[ERR] " __VA_ARGS__)
@@ -78,12 +84,13 @@ u8 ppu_read_reg(u32 reg);
 void ppu_write_reg(u32 reg, u8 v);
 void ppu_dma_oam(u8 v);
 
-u8 cart_read_u8(u16 addr);
-void cart_write_u8(u16 addr, u8 v);
+bool decode_at(decode_t *dis, u16 addr);
+const char *decode_get_disasm(const decode_t *dis);
+const char *decode_at_get_disasm(decode_t *dis, u16 addr);
 
-bool disasm_at(disasm_t *dis, u16 addr);
-const char *disasm_get_asm(const disasm_t *dis);
-const char *disasm_at_with_asm(disasm_t *dis, u16 addr);
+void emu_init(void);
+void emu_step(void);
+void emu_dump(void);
 
 #endif // __PNES_H_DEF__
 

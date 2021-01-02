@@ -1,5 +1,7 @@
 #include "pnes.h"
 
+#include <stdlib.h>
+
 typedef enum int_type
 {
 	int_type_nmi,
@@ -23,28 +25,23 @@ pnes_inline static u8 pop(void)
 
 pnes_inline static void write_u8(u16 addr, u8 v)
 {
-	if(addr < 0x2000) 		{ pnes.ram[addr & 0x7FF] = v; }
+	if(addr >= 0x4020) 		{ pnes.mapper_write_u8(addr, v); }
+	else if(addr < 0x2000) 	{ pnes.ram[addr & 0x7FF] = v; }
 	else if(addr < 0x4000)	{ ppu_write_reg(addr & 0x07, v); }
-	else if(addr < 0x4014)	{ apu_write_u8(addr, v); }
 	else if(0x4014 == addr)	{ ppu_dma_oam(v); }
-	else if(0x4015 == addr)	{ apu_write_u8(addr, v); }
-	else if(addr < 0x4018)	{ joy_strobe_pad(addr & 1, v); }
-	else					{ cart_write_u8(addr, v); }
+	else if(0x4016 == addr 
+		 || 0x4017 == addr) { joy_strobe_pad(addr & 1, v); }
+	else { apu_write_u8(addr, v); }
 }
 
 pnes_inline static u8 read_u8(u16 addr)
 {
-	if(addr < 0x2000) 		{ return pnes.ram[addr & 0x7FF]; }
+	if(addr >= 0x4020) 		{ return pnes.mapper_read_u8(addr); }
+	else if(addr < 0x2000) 	{ return pnes.ram[addr & 0x7FF]; }
 	else if(addr < 0x4000)	{ return ppu_read_reg(addr & 0x07); }
-	else if(addr < 0x4014)	{ return apu_read_u8(addr); }
-	else if(0x4014 == addr)
-	{
-		pnes_errorf("Reading from 0x4014...\n");
-		return 0;
-	}
-	else if(0x4015 == addr)	{ return apu_read_u8(addr); }
-	else if(addr < 0x4018) { return joy_read_pad(addr & 1); }
-	return cart_read_u8(addr);
+	else if(0x4016 == addr
+		 || 0x4017 == addr) { return joy_read_pad(addr & 1); }
+	else					{ return apu_read_u8(addr); }
 }
 
 pnes_inline static u16 read_u16(u16 addr)
@@ -52,26 +49,35 @@ pnes_inline static u16 read_u16(u16 addr)
 	return ((u16)read_u8(addr)) | (((u16)read_u8(addr + 1)) << 8);
 }
 
+pnes_inline static u16 read_u16_no_carry(u16 addr)
+{
+	u16 lo = ((u16)read_u8(addr));
+	return lo | (((u16)read_u8((addr & 0xFF00) | ((addr + 1) & 0xFF))) << 8);	
+}
+
 pnes_inline static void interrupt(int_type_t type)
 {
 	if(int_type_rst != type)
 	{
+		if(int_type_brk == type)
+		{
+			pnes.pc += 1;
+		}
 		push(pnes.pc >> 8);
 		push(pnes.pc & 0xFF);
 		push(pnes.status | PNES_FLAG_X | ((int_type_brk == type) ? PNES_FLAG_B : 0));
-	}
-	else
-	{
-		pnes.sp -= 3;
 	}
 	pnes.status |= PNES_FLAG_I;
 	pnes.pc = read_u16(int_vectors[type]);
 }
 
+#include "gen_lookups.h"
+
 pnes_inline static void update_nz(u8 v)
 {
 	pnes.status &= ~(PNES_FLAG_N | PNES_FLAG_Z);
-	pnes.status |= (v & 0x80) | ((0 == v) << 1);
+	// pnes.status |= (v & 0x80) | ((0 == v) << 1);
+	pnes.status |= nz_lookup[v];
 }
 
 pnes_inline static void update_cv(u8 x, u8 y, s16 r)
@@ -94,13 +100,13 @@ pnes_inline static void update_cv(u8 x, u8 y, s16 r)
 #define DECODE_JMP() uint16_t addr = read_u16((pnes.pc += 2) - 2)
 #define DECODE_IND() \
 	uint16_t addr = read_u16((pnes.pc += 2) - 2); \
-	addr = read_u16((addr & 0xFF00) | ((addr + 1) & 0xFF))
+	addr = read_u16_no_carry(addr);
 #define DECODE_IND_X() \
 	DECODE_ZPG_X(); \
-	addr = read_u16((addr & 0xFF00) | ((addr + 1) & 0xFF))
+	addr = read_u16_no_carry(addr)
 #define DECODE_IND_Y() \
 	DECODE_ZPG(); \
-	addr = read_u16((addr & 0xFF00) | ((addr + 1) & 0xFF)) + pnes.y
+	addr = read_u16_no_carry(addr) + pnes.y
 
 #define EXECUTE_INVALID() \
 	pnes_errorf("Executing invalid instruction\n");
@@ -144,9 +150,8 @@ pnes_inline static void update_cv(u8 x, u8 y, s16 r)
 #define EXECUTE_EOR() update_nz(pnes.a ^= v)
 #define EXECUTE_AND() update_nz(pnes.a &= v)
 #define EXECUTE_JSR() \
-	u16 tmp = pnes.pc+1; \
-	push((u8)(tmp >> 8)); \
-	push((u8)tmp); \
+	push((u8)((pnes.pc - 1) >> 8)); \
+	push((u8)(pnes.pc - 1)); \
 	pnes.pc = addr
 #define EXECUTE_ADC() \
 	s16 r = pnes.a + v + (pnes.status & 0x01); \
@@ -218,7 +223,7 @@ pnes_inline static void update_cv(u8 x, u8 y, s16 r)
 
 #include "gen_emulator.h"
 
-void emu_init()
+void emu_init(void)
 {
 	pnes.status = 0;
 	pnes.a = pnes.x = pnes.y = pnes.sp = 0;
@@ -234,7 +239,35 @@ void emu_step(void)
 
 void emu_dump(void)
 {
-	pnes_logf("PC: %04X, SP: %04X, A: %02X, X: %02X, Y: %02X P: %02X\n",
-		pnes.pc, 0x100 | pnes.sp, pnes.a, pnes.x, pnes.y, pnes.status);
+	u32 i = 0;
+	decode_t d;
+	const char *disasm = decode_at_get_disasm(&d, pnes.pc);
+	printf("[CPU] %04X: ", pnes.pc);
+
+	for(i = 0; i < 3; ++i)
+	{
+		if(i < d.size)
+		{
+			printf("%02X ", read_u8(pnes.pc + i));
+		}
+		else
+		{
+			printf("   ");
+		}
+	}
+
+	printf("%s", disasm);
+
+	if(strlen(disasm) < 12)
+	{
+		for(i = 0; i < 12 - strlen(disasm); ++i)
+		{
+			putchar(' ');
+		}
+	}
+	printf(" ; A: %02X, X: %02X, Y: %02X, SP: %04X, P: %02X\n",
+		pnes.a, pnes.x, pnes.y, 0x100 | pnes.sp, pnes.status);
 }
+
+
 
