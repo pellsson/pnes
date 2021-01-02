@@ -1,0 +1,1 @@
+./test  7.38s user 0.00s system 99% cpu 7.383 total
