@@ -55,53 +55,15 @@ error_exit:
 
 static u8 *test_image;
 static size_t test_size;
-
-static u16 addr_to_offset(u16 addr)
-{
-	u16 off = addr - 0x8000;
-
-	if(addr < 0x8000)
-	{
-		pnes_errorf("Cart address less than expected (%04X)\n", addr);
-		exit(1);
-	}
-
-	if(off > (test_size - 0x400))
-	{
-		pnes_errorf("Reading outside of cart image (%04X)\n", addr);
-		exit(2);
-	}
-
-	return off;
-}
-
-static u8 test_read_u8(u16 addr)
-{
-	if(addr >= 0xFFFA && addr < test_size)
-	{
-		return test_image[addr];
-	}
-
-	u16 off = addr_to_offset(addr);
-	return test_image[0x400 + off];
-}
-
-static void test_write_u8(u16 addr, u8 v)
-{
-	// pnes_logf("WROTE TO CART: %04X = %02X\n", addr, v);
-	u16 off = addr_to_offset(addr);
-	test_image[0x400 + off] = v;
-}
-
 static u64 tested_instructions = 0;
 
 static int run_test()
 {
-	decode_t d;
 	u16 pc_old = pnes.pc;
 	for(;;)
 	{
 #if 0
+		decode_t d;
 		emu_dump();
 		if(!decode_at(&d, pnes.pc))
 		{
@@ -140,21 +102,32 @@ static int run_test()
 int main()
 {
 	int rc;
+		
+	test_image = read_file("test_data/6502_functional_test.bin", &test_size);
+
+	if(!test_image)
+	{
+		pnes_errorf("Test failed.\n");
+		return 123;
+	}
+
+	emu_init();
+
 	for(int i = 0; i < 16; ++i)
 	{
-		test_image = read_file("test_data/6502_functional_test.bin", &test_size);
 
-		if(!test_image)
+		for(int x = 0; x < (0x8000/PNES_PAGE_SIZE); ++x)
 		{
-			pnes_errorf("Test failed.\n");
-			return 123;
+			pnes.page_table[PT_IDX(0x8000) + x] = 
+				calloc(1, sizeof(page_entry_t));
+			memcpy(pnes.page_table[PT_IDX(0x8000) + x]->data, 
+				test_image + 0x400 + (0x400 * x), 0x400);
 		}
 
-		pnes.mapper_read_u8 = test_read_u8;
-		pnes.mapper_write_u8 = test_write_u8;
-		emu_init();
-
-		memcpy(pnes.ram, test_image, 0x400);
+		memcpy(pnes.page_table[PT_IDX(0xFFFA)]->data, (test_image + test_size) - 0x400, 0x400);
+		memcpy(pnes.page_table[0]->data, test_image, 0x400);
+		
+		emu_power();
 		pnes.pc = 0x8000;
 
 		rc = run_test();
@@ -163,9 +136,9 @@ int main()
 			break;
 		}
 
-		free(test_image);
 	}
 	
+	free(test_image);
 	return rc;
 }
 

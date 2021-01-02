@@ -4,17 +4,15 @@
 
 pnes_inline static bool read_u8(u16 addr, u8 *p)
 {
-	if(addr < 0x2000)
+	const page_entry_t * const pe = pnes.page_table[PT_IDX(addr)];
+
+	if(pe->header.read)
 	{
-		*p = pnes.ram[addr & 0x7FF];
-		return true;
+		return false;
 	}
-	else if(addr >= 0x4018)
-	{
-		*p = pnes.mapper_read_u8(addr);
-		return true;
-	}
-	return false;
+
+	*p = pe->data[PT_OFF(addr)];
+	return true;
 }
 
 pnes_inline static bool read_u16(u16 addr, u16 *p)

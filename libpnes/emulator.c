@@ -13,35 +13,70 @@ int_type_t;
 
 static const u16 int_vectors[] = { 0xFFFA, 0xFFFC, 0xFFFE, 0xFFFE };
 
-pnes_inline static void push(u8 v)
+static void invalid_write_u8(u16 addr, u8 v)
 {
-	pnes.ram[0x100 | (pnes.sp--)] = v;
+	pnes_errorf("Unmapped page 0x%04X written (%02X)\n", addr, v);
+	exit(200);
 }
 
-pnes_inline static u8 pop(void)
+static u8 invalid_read_u8(u16 addr)
 {
-	return pnes.ram[0x100 | (++pnes.sp)];
+	pnes_errorf("Unmapped page 0x%04X read\n", addr);
+	exit(201);
+}
+
+static void shared_write_u8(u16 addr, u8 v)
+{
+	if(0x4016 == addr
+	|| 0x4017 == addr)		{ joy_strobe_pad(addr & 1, v); }
+	else if(0x4014 == addr)	{ ppu_dma_oam(v); }
+	else if(addr < 0x4020)	{ apu_write_u8(addr, v); }
+	// Write to PRG... 
+}
+
+static u8 shared_read_u8(u16 addr)
+{
+	if(0x4016 == addr || 0x4017 == addr)
+	{
+		return joy_read_pad(addr & 1);
+	}
+	else if(addr < 0x4020)
+	{
+		// Buggy OAM-access sent to APU
+		return apu_read_u8(addr);
+	}
+	// TODO : Are the carts that actually use the 0x4020-0x4400 range?
+	return 0xFF;
 }
 
 pnes_inline static void write_u8(u16 addr, u8 v)
 {
-	if(addr >= 0x4020) 		{ pnes.mapper_write_u8(addr, v); }
-	else if(addr < 0x2000) 	{ pnes.ram[addr & 0x7FF] = v; }
-	else if(addr < 0x4000)	{ ppu_write_reg(addr & 0x07, v); }
-	else if(0x4014 == addr)	{ ppu_dma_oam(v); }
-	else if(0x4016 == addr 
-		 || 0x4017 == addr) { joy_strobe_pad(addr & 1, v); }
-	else { apu_write_u8(addr, v); }
+	page_entry_t * const pe = pnes.page_table[PT_IDX(addr)];
+	if(pe->header.write)
+	{
+		return pe->header.write(addr, v);
+	}
+	pe->data[PT_OFF(addr)] = v;
 }
 
 pnes_inline static u8 read_u8(u16 addr)
 {
-	if(addr >= 0x4020) 		{ return pnes.mapper_read_u8(addr); }
-	else if(addr < 0x2000) 	{ return pnes.ram[addr & 0x7FF]; }
-	else if(addr < 0x4000)	{ return ppu_read_reg(addr & 0x07); }
-	else if(0x4016 == addr
-		 || 0x4017 == addr) { return joy_read_pad(addr & 1); }
-	else					{ return apu_read_u8(addr); }
+	const page_entry_t * const pe = pnes.page_table[PT_IDX(addr)];
+	if(pe->header.read)
+	{
+		return pe->header.read(addr);
+	}
+	return pe->data[PT_OFF(addr)];
+}
+
+pnes_inline static void push(u8 v)
+{
+	pnes.page_table[0]->data[0x100 | pnes.sp--] = v;
+}
+
+pnes_inline static u8 pop(void)
+{
+	return pnes.page_table[0]->data[0x100 | (++pnes.sp)];
 }
 
 pnes_inline static u16 read_u16(u16 addr)
@@ -223,11 +258,72 @@ pnes_inline static void update_cv(u8 x, u8 y, s16 r)
 
 #include "gen_emulator.h"
 
-void emu_init(void)
+bool emu_init(void)
+{
+	int i;
+
+	page_entry_t *ram_lo = calloc(1, sizeof(page_entry_t));
+	page_entry_t *ram_hi = calloc(1, sizeof(page_entry_t));
+	page_header_t *ppu = calloc(1, sizeof(page_header_t));
+	page_entry_t *shared = calloc(1, sizeof(page_entry_t));
+	pnes.invalid_page = calloc(1, sizeof(page_header_t));
+
+	memset(pnes.page_table, 0, sizeof(pnes.page_table));
+
+	if(NULL == ram_lo || NULL == ram_hi
+	|| NULL == ppu || NULL == shared
+	|| NULL == pnes.invalid_page)
+	{
+		pnes_errorf("Unable to allocate RAM-pages\n");
+
+		free(ram_lo);
+		free(ram_hi);
+		free(ppu);
+		free(shared);
+		free(pnes.invalid_page);
+
+		return false;
+	}
+
+	//
+	// Initialize PT for RAM 0x0000-0x1FFFF
+	//
+	for(i = 0; i < (0x2000/PNES_PAGE_SIZE)/2; ++i)
+	{
+		pnes.page_table[(i * 2) + 0] = ram_lo;
+		pnes.page_table[(i * 2) + 1] = ram_hi;
+	}
+
+	ppu->read = ppu_read_u8;
+	ppu->write = ppu_write_u8;
+	//
+	// Initialize PT for PPU access 0x2000-0x3FFF
+	//
+	for(i = 0; i < 0x2000/PNES_PAGE_SIZE; ++i)
+	{
+		pnes.page_table[PT_IDX(0x2000) + i] = (page_entry_t *)ppu;
+	}
+
+	pnes.invalid_page->read = invalid_read_u8;
+	pnes.invalid_page->write = invalid_write_u8;
+
+	for(i = 0; i < 0xC000/PNES_PAGE_SIZE; ++i)
+	{
+		pnes.page_table[PT_IDX(0x4000) + i] = (page_entry_t *)pnes.invalid_page;
+	}
+
+	shared->header.read = shared_read_u8;
+	shared->header.write = shared_write_u8;
+
+	pnes.page_table[PT_IDX(0x4000)] = shared;
+
+	return true;
+}
+
+void emu_power(void)
 {
 	pnes.status = 0;
 	pnes.a = pnes.x = pnes.y = pnes.sp = 0;
-	memset(pnes.ram, 0xAA, sizeof(pnes.ram));
 
 	interrupt(int_type_rst);
 }
@@ -269,5 +365,13 @@ void emu_dump(void)
 		pnes.a, pnes.x, pnes.y, 0x100 | pnes.sp, pnes.status);
 }
 
+u8 emu_read_u8(u16 addr)
+{
+	return read_u8(addr);
+}
 
+u16 emu_read_u16(u16 addr)
+{
+	return read_u16(addr);
+}
 
