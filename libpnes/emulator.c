@@ -52,21 +52,22 @@ static u8 shared_read_u8(u16 addr)
 pnes_inline static void write_u8(u16 addr, u8 v)
 {
 	page_entry_t * const pe = pnes.page_table[PT_IDX(addr)];
-	if(pe->header.write)
+	if(pnes_likely(NULL == pe->header.write))
 	{
-		return pe->header.write(addr, v);
+		pe->data[PT_OFF(addr)] = v;
+		return;
 	}
-	pe->data[PT_OFF(addr)] = v;
+	pe->header.write(addr, v);
 }
 
 pnes_inline static u8 read_u8(u16 addr)
 {
 	const page_entry_t * const pe = pnes.page_table[PT_IDX(addr)];
-	if(pe->header.read)
+	if(pnes_likely(NULL == pe->header.read))
 	{
-		return pe->header.read(addr);
+		return pe->data[PT_OFF(addr)];
 	}
-	return pe->data[PT_OFF(addr)];
+	return pe->header.read(addr);
 }
 
 pnes_inline static void push(u8 v)
@@ -81,7 +82,16 @@ pnes_inline static u8 pop(void)
 
 pnes_inline static u16 read_u16(u16 addr)
 {
-	return ((u16)read_u8(addr)) | (((u16)read_u8(addr + 1)) << 8);
+	const page_entry_t * const pe = pnes.page_table[PT_IDX(addr)];
+	if(pe->header.read)
+	{
+		return ((u16)read_u8(addr)) | (((u16)read_u8(addr + 1)) << 8);
+	}
+	if((PNES_PAGE_SIZE-1) == PT_OFF(addr))
+	{
+		return pe->data[PT_OFF(addr)] | read_u8(addr + 1);
+	}
+	return *((u16 *)(pe->data + PT_OFF(addr)));
 }
 
 pnes_inline static u16 read_u16_no_carry(u16 addr)
@@ -254,7 +264,7 @@ pnes_inline static void update_cv(u8 x, u8 y, s16 r)
 #define WRITEBACK_SHIFT_MEM() write_u8(addr, v)
 #define WRITEBACK_SHIFT_ACC() pnes.a = v
 
-#define UPDATE_CYCLES(n)
+#define UPDATE_CYCLES(n) pnes.cpu_cycles += (n)
 
 #include "gen_emulator.h"
 

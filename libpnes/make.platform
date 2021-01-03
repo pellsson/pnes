@@ -44,7 +44,7 @@ else
 	ifeq ($(debug),yes)
 		CFLAGS+=-O0 -g
 	else
-		CFLAGS+=-O2
+		CFLAGS+=-O3
 	endif
 	DEFINES=-DPNES_LNX
 endif

@@ -12,9 +12,14 @@
 	#define pnes_inline __forceinline
 #elif defined(PNES_LNX)
 	#define pnes_inline __attribute__((always_inline)) inline 
+	#define pnes_no_inline __attribute__ ((noinline))
+
 #else
 	#error Must define what platform to build for
 #endif
+
+#define pnes_likely(x)       __builtin_expect((x),1)
+#define pnes_unlikely(x)     __builtin_expect((x),0)
 
 #define PNES_FLAG_N 0x80
 #define PNES_FLAG_V 0x40
@@ -56,6 +61,8 @@ typedef struct pnes_state
 	u8 x;
 	u8 y;
 	u8 sp;
+
+	u64 cpu_cycles;
 
 	page_header_t *invalid_page;
 	page_entry_t *page_table[PNES_NUM_PAGES];

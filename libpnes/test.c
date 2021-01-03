@@ -87,7 +87,7 @@ static int run_test()
 		{
 			if(0xAF6D == pnes.pc)
 			{
-				pnes_logf("All tests passed successfully (%ld instructions)!\n", tested_instructions);
+				pnes_logf("Test successful. Stats: %ld instructions, %ld cycles, %ld frames!\n", tested_instructions, pnes.cpu_cycles, pnes.cpu_cycles/29780);
 				break;
 			}
 
@@ -115,8 +115,7 @@ int main()
 
 	for(int i = 0; i < 16; ++i)
 	{
-
-		for(int x = 0; x < (0x8000/PNES_PAGE_SIZE); ++x)
+		for(int x = 0; x < (0x8000 / PNES_PAGE_SIZE); ++x)
 		{
 			pnes.page_table[PT_IDX(0x8000) + x] = 
 				calloc(1, sizeof(page_entry_t));
