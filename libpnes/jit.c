@@ -11,7 +11,7 @@ typedef enum il_op
 }
 il_op_t;
 
-typedef enum il_oper
+typedef enum il_oper_type
 {
 	il_oper_none,
 	il_oper_a,
@@ -19,6 +19,7 @@ typedef enum il_oper
 	il_oper_y,
 	il_oper_sp,
 	il_oper_flag_n,
+	il_oper_flag_v,
 	il_oper_flag_o,
 	il_oper_flag_d,
 	il_oper_flag_i,
@@ -29,7 +30,7 @@ typedef enum il_oper
 	il_oper_mem,
 	il_oper_jmp_ind
 }
-il_oper_t;
+il_oper_type_t;
 
 typedef enum il_regstate
 {
@@ -46,16 +47,18 @@ typedef struct il_regcontent
 }
 il_regcontent_t;
 
+typedef struct il_cpustate
+{
+	il_regcontent_t	reg[il_oper_num_regs];
+}
+il_cpustate_t;
+
 typedef struct il_operand
 {
-	il_oper_t type;
+	il_oper_type_t type;
 	union
 	{
-		struct
-		{
-			u16 mem_type;
-			u16 addr;
-		};
+		u16 addr;
 		u8 immidiate;
 		u32 value;
 	};
@@ -66,6 +69,8 @@ typedef struct instruction
 {
 	il_op_t operation;
 	il_operand_t operand[2];
+	il_cpustate_t state;
+	const opcode_t *org_op;
 }
 instruction_t;
 
@@ -78,16 +83,15 @@ typedef struct block
 }
 block_t;
 
-
-static void make_constant(il_regcontent_t *rc, il_oper oper, u32 value)
+static void make_constant(il_cpustate_t *cs, il_oper_type_t oper, u32 value)
 {
-	rc[oper].state = il_regstate_const;
-	rc[oper].value = value;
+	cs->reg[oper].state = il_regstate_const;
+	cs->reg[oper].value = value;
 }
 
-
 static void add_instruction(block_t *block, il_op_t op,
-	il_oper_t dst_type, u32 dst, il_oper_t src_type, u32 src)
+	il_oper_type_t dst_type, u32 dst, il_oper_type_t src_type, u32 src,
+	const opcode_t *org_op, const il_cpustate_t *cs)
 {
 	instruction_t *p;
 
@@ -113,6 +117,8 @@ static void add_instruction(block_t *block, il_op_t op,
 	p->operand[0].value = dst;
 	p->operand[1].type = src_type;
 	p->operand[1].value = src;
+	p->org_op = org_op;
+	memcpy(&p->state, cs, sizeof(p->state));
 
 	++block->num_instr;
 }
@@ -130,7 +136,6 @@ static bool _conv_store_operand(il_operand_t *out, const decode_t *d)
 		case oper_zpg_x:
 		case oper_zpg_y:
 			out->type = il_oper_mem;
-			out->mem_type = (u16)d->op->oper;
 			out->addr = d->operand.as_u16;
 			break;
 		default:
@@ -168,33 +173,53 @@ static void convert_load_operand(il_operand_t *out, const decode_t *d)
 	pnes_trap();
 }
 
-static void add_clear_flag(block_t *b, il_regcontent_t *rc, il_operand_t flag)
+static void add_clear_flag(block_t *b, il_cpustate_t *cs, const decode_t *d, il_oper_type_t flag)
 {
-	make_constant(rc, flag, 0);
-	add_instruction(b, op_clear_flag, flag, 0, il_oper_none, 0);
+	make_constant(cs, flag, 0);
+	add_instruction(b, op_clear_flag, flag, 0, il_oper_none, 0, d->op, cs);
 }
 
-static void add_set_flag(block_t *b, il_regcontent_t *rc, il_operand_t flag)
+static void add_set_flag(block_t *b, il_cpustate_t *cs, const decode_t *d , il_oper_type_t flag)
 {
-	make_constant(rc, flag, 1);
-	add_instruction(b, op_set_flag, flag, 0, il_oper_none, 0);	
+	make_constant(cs, flag, 1);
+	add_instruction(b, op_set_flag, flag, 0, il_oper_none, 0, d->op, cs);
 }
 
-static void add_load_instruction(block_t *b, il_regcontent_t *rc, const decode_t *d, il_operand_t reg)
+static void add_load_instruction(block_t *b, il_cpustate_t *cs, const decode_t *d, il_oper_type_t reg)
 {
-	il_operand_t tmp;
-	convert_load_operand(&tmp, d);
-	add_instruction(b, op_move, il_oper_a, 0, tmp_oper.type, tmp_oper.value);
+	il_operand_t src;
+	convert_load_operand(&src, d);
+	if(il_oper_imm == src.type)
+	{
+		make_constant(cs, reg, src.value);
+	}
+	else
+	{
+		cs->reg[reg].state = il_regstate_init;
+	}
+	add_instruction(b, op_move, reg, 0, src.type, src.value, d->op, cs);
+}
+
+static void add_store_instruction(block_t *b, il_cpustate_t *cs, const decode_t *d, il_oper_type_t reg)
+{
+	il_operand_t dst;
+	convert_store_operand(&dst, d);
+	add_instruction(b, op_move, dst.type, dst.value, reg, 0, d->op, cs);
+}
+
+static void add_transfer_instruction(block_t *b, il_cpustate_t *cs, const decode_t *d, il_oper_type_t src, il_oper_type_t dst)
+{
+	cs->reg[dst] = cs->reg[src];
+	add_instruction(b, op_move, dst, 0, src, 0, d->op, cs);
 }
 
 static bool translate_at(u16 addr)
 {
 	block_t b;
-	il_operand_t tmp_oper = {0};
 	memset(&b, 0, sizeof(b));
 
-	il_regcontent_t regcontent[il_oper_num_regs];
-	memset(regcontent, 0, sizeof(regcontent));
+	il_cpustate_t cpustate;
+	memset(&cpustate, 0, sizeof(cpustate));
 
 	for(;;)
 	{
@@ -253,33 +278,19 @@ static bool translate_at(u16 addr)
 	mnem_rti,
 	mnem_rts,
 	mnem_sbc,
-	mnem_sta,
-	mnem_stx,
-	mnem_sty,
-	mnem_tax,
-	mnem_tay,
-	mnem_tsx,
-	mnem_txa,
-	mnem_txs,
-	mnem_tya
+
+	
 */
-			case mnem_clc: add_clear_flag(&b, il_oper_flag_c); break;
-			case mnem_cld: add_clear_flag(&b, il_oper_flag_d); break;
-			case mnem_cli: add_clear_flag(&b, il_oper_flag_i); break;
-			case mnem_clv: add_clear_flag(&b, il_oper_flag_v); break;
-			case mnem_sec: add_set_flag(&b, il_oper_flag_c); break;
-			case mnem_sed: add_set_flag(&b, il_oper_flag_d); break;
-			case mnem_sei: add_set_flag(&b, il_oper_flag_i); break;
-			case mnem_lda: add_load_instruction(&b, il_oper_a); break;
-				break;
-			case mnem_ldx:
-				convert_load_operand(&tmp_oper, &d);
-				add_instruction(&b, op_move, il_oper_x, 0, tmp_oper.type, tmp_oper.value);
-				break;
-			case mnem_ldy:
-				convert_load_operand(&tmp_oper, &d);
-				add_instruction(&b, op_move, il_oper_y, 0, tmp_oper.type, tmp_oper.value);
-				break;
+			case mnem_clc: add_clear_flag(&b, &cpustate, &d, il_oper_flag_c); break;
+			case mnem_cld: add_clear_flag(&b, &cpustate, &d, il_oper_flag_d); break;
+			case mnem_cli: add_clear_flag(&b, &cpustate, &d, il_oper_flag_i); break;
+			case mnem_clv: add_clear_flag(&b, &cpustate, &d, il_oper_flag_v); break;
+			case mnem_sec: add_set_flag(&b, &cpustate, &d, il_oper_flag_c); break;
+			case mnem_sed: add_set_flag(&b, &cpustate, &d, il_oper_flag_d); break;
+			case mnem_sei: add_set_flag(&b, &cpustate, &d, il_oper_flag_i); break;
+			case mnem_lda: add_load_instruction(&b, &cpustate, &d, il_oper_a); break;
+			case mnem_ldx: add_load_instruction(&b, &cpustate, &d, il_oper_x); break;
+			case mnem_ldy: add_load_instruction(&b, &cpustate, &d, il_oper_y); break;
 			case mnem_jmp:
 			{
 				if(oper_jmp == d.op->oper)
@@ -292,25 +303,22 @@ static bool translate_at(u16 addr)
 				else
 				{
 					pnes_trap_assert(oper_ind == d.op->oper, "Unexpected JMP-operand");
-					add_instruction(&b, op_jmp, il_oper_jmp_ind, d.operand.as_u16, il_oper_none, 0);
+					pnes_logf("END OF BLOCK FIX ME!\n");
+					pnes_trap();
 				}
 			}
 			break;
-			case mnem_sta:
-				convert_store_operand(&tmp_oper, &d);
-				add_instruction(&b, op_move, tmp_oper.type, tmp_oper.value, il_oper_a, 0);
-				break;
-			case mnem_stx:
-				convert_store_operand(&tmp_oper, &d);
-				add_instruction(&b, op_move, tmp_oper.type, tmp_oper.value, il_oper_x, 0);
-				break;
-			case mnem_sty:
-				convert_store_operand(&tmp_oper, &d);
-				add_instruction(&b, op_move, tmp_oper.type, tmp_oper.value, il_oper_y, 0);
-				break;
-			case mnem_txs:
-				add_instruction(&b, op_move, il_oper_sp, 0, il_oper_x, 0);
-				break;
+			case mnem_sta: add_store_instruction(&b, &cpustate, &d, il_oper_a); break;
+			case mnem_stx: add_store_instruction(&b, &cpustate, &d, il_oper_x); break;
+			case mnem_sty: add_store_instruction(&b, &cpustate, &d, il_oper_y); break;
+
+			case mnem_tax: add_transfer_instruction(&b, &cpustate, &d, il_oper_a, il_oper_x); break;
+			case mnem_tay: add_transfer_instruction(&b, &cpustate, &d, il_oper_a, il_oper_y); break;
+			case mnem_tsx: add_transfer_instruction(&b, &cpustate, &d, il_oper_sp, il_oper_x); break;
+			case mnem_txa: add_transfer_instruction(&b, &cpustate, &d, il_oper_x, il_oper_a); break;
+			case mnem_txs: add_transfer_instruction(&b, &cpustate, &d, il_oper_x, il_oper_sp); break;
+			case mnem_tya: add_transfer_instruction(&b, &cpustate, &d, il_oper_y, il_oper_a); break;
+
 			case mnem_bcc:
 			case mnem_bcs:
 			case mnem_beq:
@@ -321,16 +329,15 @@ static bool translate_at(u16 addr)
 			case mnem_bvs:
 				pnes_logf("TODO FIX ME - Determine if a Jcc is actually cc\n");
 				pnes_logf("End of block!\n");
-				return true;
+				goto end_of_block;
 			default:
 				pnes_errorf("Unable to translate opcode!\n");
 				exit(123);
-				return false;
 		}
 
-		addr += d.size;
+		addr += (u16)d.size;
 	}
-
+end_of_block:
 	return true;
 }
 

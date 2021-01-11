@@ -91,7 +91,7 @@ static int run_test()
 		{
 			if(0xAF6D == pnes.pc)
 			{
-				pnes_logf("Test successful. Stats: %ld instructions, %ld cycles, %ld frames!\n", tested_instructions, pnes.cpu_cycles, pnes.cpu_cycles/29780);
+				pnes_logf("Test successful. Stats: %lld instructions, %lld cycles, %lld frames!\n", (long long)tested_instructions, (long long)pnes.cpu_cycles, (long long)pnes.cpu_cycles/29780);
 				break;
 			}
 

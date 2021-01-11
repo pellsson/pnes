@@ -16,7 +16,7 @@ ifeq ($(platform),windows)
 	GENDEPS=
 	COUT=/Fo
 	OBJEXT=.obj
-	CFLAGS+=/W4 /WX /nologo
+	CFLAGS+=/W4 /wd4201 /WX /nologo /D_CRT_SECURE_NO_WARNINGS
 	ifeq ($(debug),yes)
 		CFLAGS+=/Od /Zi
 	else

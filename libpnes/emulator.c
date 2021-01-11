@@ -354,7 +354,7 @@ void emu_dump(void)
 	{
 		if(i < d.size)
 		{
-			printf("%02X ", read_u8(pnes.pc + i));
+			printf("%02X ", read_u8((u16)(pnes.pc + i)));
 		}
 		else
 		{

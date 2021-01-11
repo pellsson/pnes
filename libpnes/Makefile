@@ -1,4 +1,3 @@
-START:=$(shell date '+%s')
 SOURCES=pnes.c decode.c emulator.c joy.c apu.c ppu.c cart.c jit.c
 
 include make.platform
@@ -19,12 +18,11 @@ $(info$(OBJECTS))
 
 .PHONY: all
 .PHONY: clean
-.PHONY: benchmark
 
 # Targets
 
 all: test $(LIBPNES)
-	@echo Build took $$(( $(shell date '+%s') - $(START) )) seconds
+	@echo Test binary successfully built.
 
 test: $(LIBPNES) test.c
 	@echo Linking test binary...

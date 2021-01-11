@@ -9,17 +9,27 @@
 #include <string.h>
 
 #if defined(PNES_WIN)
-	#define pnes_inline __forceinline
+	#define pnes_inline 		__forceinline
+	#define pnes_no_inline 		__noinline
+	#define pnes_likely(x)		(x)
+	#define pnes_unlikely(x)	(x)
+	#define pnes_trap()			__debugbreak()
 #elif defined(PNES_LNX)
-	#define pnes_inline __attribute__((always_inline)) inline 
-	#define pnes_no_inline __attribute__ ((noinline))
-
+	#define pnes_inline 		__attribute__((always_inline)) inline 
+	#define pnes_no_inline		__attribute__ ((noinline))
+	#define pnes_likely(x)      __builtin_expect((x),1)
+	#define pnes_unlikely(x)    __builtin_expect((x),0)
+	#define pnes_trap()			asm("int3")
 #else
 	#error Must define what platform to build for
 #endif
 
-#define pnes_likely(x)       __builtin_expect((x),1)
-#define pnes_unlikely(x)     __builtin_expect((x),0)
+#define pnes_trap_assert(cond, ...) \
+	if(!(cond)) \
+	{ \
+		pnes_errorf(__VA_ARGS__); \
+		pnes_trap(); \
+	}
 
 #define PNES_FLAG_N 0x80
 #define PNES_FLAG_V 0x40
@@ -125,14 +135,6 @@ decode_t;
 
 #define pnes_logf(...)		printf("[LOG] " __VA_ARGS__)
 #define pnes_errorf(...)	printf("[ERR] " __VA_ARGS__)
-
-#define pnes_trap() asm("int3")
-#define pnes_trap_assert(cond, ...) \
-	if(!(cond)) \
-	{ \
-		pnes_errorf(__VA_ARGS__); \
-		pnes_trap(); \
-	}
 
 u8 joy_read_pad(u32 pad);
 void joy_strobe_pad(u32 pad, u8 value);
