@@ -38,6 +38,8 @@ typedef void (*page_write_u8_proto)(u16, u8);
 #define PT_IDX(v) ((v) / PNES_PAGE_SIZE)
 #define PT_OFF(v) ((v) & (PNES_PAGE_SIZE - 1))
 
+#define pnes_countof(x) ((u32)(sizeof((x)) / sizeof(x[0])))
+
 typedef struct page_header
 {
 	u32 flags;
@@ -53,6 +55,15 @@ typedef struct page_entry
 }
 page_entry_t;
 
+#define JIT_FLAG_FORCE_EMU 0x01
+
+typedef struct jit_page
+{
+	u32 flags;
+	u8 *ptr;
+}
+jit_page_t;
+
 typedef struct pnes_state
 {
 	u16 pc;
@@ -63,6 +74,11 @@ typedef struct pnes_state
 	u8 sp;
 
 	u64 cpu_cycles;
+
+	u8 prg_bank;
+	u8 num_prg_banks;
+
+	jit_page_t *jit_pages;
 
 	page_header_t *invalid_page;
 	page_entry_t *page_table[PNES_NUM_PAGES];
@@ -80,11 +96,21 @@ typedef struct opcode
 }
 opcode_t;
 
+typedef union addr
+{
+	struct
+	{
+		u16 bank;
+		u16 addr;
+	};
+	u32 full;
+}
+addr_t;
+
 typedef struct decode
 {
 	const opcode_t *op;
-	// add bank here??
-	u16 addr;
+	addr_t addr;
 	u32 size;
 	union
 	{
@@ -99,6 +125,14 @@ decode_t;
 
 #define pnes_logf(...)		printf("[LOG] " __VA_ARGS__)
 #define pnes_errorf(...)	printf("[ERR] " __VA_ARGS__)
+
+#define pnes_trap() asm("int3")
+#define pnes_trap_assert(cond, ...) \
+	if(!(cond)) \
+	{ \
+		pnes_errorf(__VA_ARGS__); \
+		pnes_trap(); \
+	}
 
 u8 joy_read_pad(u32 pad);
 void joy_strobe_pad(u32 pad, u8 value);
@@ -121,6 +155,9 @@ void emu_dump(void);
 
 u8 emu_read_u8(u16 addr);
 u16 emu_read_u16(u16 addr);
+
+void jit_init(void);
+bool jit_exec(u16 addr);
 
 #endif // __PNES_H_DEF__
 

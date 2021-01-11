@@ -1,5 +1,5 @@
 START:=$(shell date '+%s')
-SOURCES=pnes.c decode.c emulator.c joy.c apu.c ppu.c cart.c
+SOURCES=pnes.c decode.c emulator.c joy.c apu.c ppu.c cart.c jit.c
 
 include make.platform
 

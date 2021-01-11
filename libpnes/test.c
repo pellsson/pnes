@@ -80,8 +80,12 @@ static int run_test()
 			return 100;
 		}
 		*/
-		emu_step();
-		++tested_instructions;
+
+		if(!jit_exec(pnes.pc))
+		{
+			emu_step();
+			++tested_instructions;
+		}
 
 		if(pnes.pc == pc_old)
 		{
@@ -110,6 +114,11 @@ int main()
 		pnes_errorf("Test failed.\n");
 		return 123;
 	}
+
+	pnes.prg_bank = 0;
+	pnes.num_prg_banks = 1;
+
+	pnes.jit_pages = calloc(1, sizeof(*pnes.jit_pages) * ((u32)pnes.num_prg_banks) * 0x8000);
 
 	emu_init();
 

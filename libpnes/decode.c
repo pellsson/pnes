@@ -41,7 +41,8 @@ bool decode_at(decode_t *dis, u16 addr)
 		op = opcodes + v;
 	}
 	dis->op = op;
-	dis->addr = addr;
+	dis->addr.bank = pnes.prg_bank;
+	dis->addr.addr = addr;
 	switch(op->oper)
 	{
 		case oper_none:
@@ -68,7 +69,7 @@ bool decode_at(decode_t *dis, u16 addr)
 			{
 				return false;
 			}
-			dis->operand.as_u16 = (u16)(dis->addr + 2 + ((s8)v));
+			dis->operand.as_u16 = (u16)(dis->addr.addr + 2 + ((s8)v));
 			dis->size = 2;
 		}
 		break;
