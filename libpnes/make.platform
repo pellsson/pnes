@@ -1,7 +1,9 @@
 ifeq ($(platform),windows)
 	# Lib name
 	LIBPNES=pnes.lib
+	TESTBIN=test.exe
 	# Tool-chain
+	LD=link.exe
 	CC=cl.exe
 	RM=erase
 	MKDIR=mkdir
@@ -17,15 +19,19 @@ ifeq ($(platform),windows)
 	COUT=/Fo
 	OBJEXT=.obj
 	CFLAGS+=/W4 /wd4201 /WX /nologo /D_CRT_SECURE_NO_WARNINGS
+	LDFLAGS=/NOLOGO
 	ifeq ($(debug),yes)
 		CFLAGS+=/Od /Zi
+		LDFLAGS+=/DEBUG
 	else
 		CFLAGS+=/O2
 	endif
+	LDOUT=/OUT:
 	DEFINES=/DPNES_WIN
 else
 	# Lib name
 	LIBPNES=libpnes.a
+	TESTBIN=test
 	# Tool-chain
 	RM=rm
 	MKDIR=mkdir

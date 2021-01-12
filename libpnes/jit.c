@@ -240,16 +240,8 @@ static bool translate_at(u16 addr)
 	mnem_adc,
 	mnem_and,
 	mnem_asl,
-	mnem_bcc,
-	mnem_bcs,
-	mnem_beq,
-	mnem_bit,
-	mnem_bmi,
-	mnem_bne,
-	mnem_bpl,
+
 	mnem_brk,
-	mnem_bvc,
-	mnem_bvs,
 
 	mnem_cmp,
 	mnem_cpx,
@@ -295,6 +287,8 @@ static bool translate_at(u16 addr)
 			{
 				if(oper_jmp == d.op->oper)
 				{
+					// TODO XXX : If jump to self --- Fast forward entire frame!
+
 					pnes_logf("Inlining unconditional jump => 0x%08X\n", d.operand.as_u16);
 					// TODO XXX : Make sure it is the same bank
 					addr = d.operand.as_u16;

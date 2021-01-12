@@ -32,7 +32,7 @@ echo Unable to find Visual Studio 2019. Add another path to the hack...
 goto failure
 
 :found_vsdevcmd
-tools\make.exe platform=windows verbose=yes
+tools\make.exe platform=windows %*
 goto :eof
 
 :failure

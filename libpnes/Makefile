@@ -21,18 +21,17 @@ $(info$(OBJECTS))
 
 # Targets
 
-all: test $(LIBPNES)
+all: $(TESTBIN) $(LIBPNES)
 	@echo Test binary successfully built.
 
-test: $(LIBPNES) test.c
+$(TESTBIN): $(LIBPNES) $(OBJDIR)/test$(OBJEXT)
 	@echo Linking test binary...
-	$(V)$(CC) $(CFLAGS) test.c -L. -lpnes $(COUT)$@
+	$(V)$(LD) $(OBJDIR)/test$(OBJEXT) $(OBJECTS) $(LDFLAGS) $(LDOUT)$@
 
 clean:
 	@echo Cleaning up build...
 	$(V)$(RM) $(RMFLAGS) $(OBJDIR)
 	$(V)$(RM) $(RMFLAGS) $(LIBPNES)
-
 
 gen_types.h: gen/gen_types.py gen/opcodes.json
 	@echo Generating types...

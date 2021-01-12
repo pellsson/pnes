@@ -1,7 +1,5 @@
 __pycache__
 obj/
-libpnes.a
-pnes.lib
 test
 *.id0
 *.id1
@@ -9,3 +7,8 @@ test
 *.til
 *.nam
 *.obj
+*.ilk
+*.pdb
+*.exe
+*.lib
+*.a
