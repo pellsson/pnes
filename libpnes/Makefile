@@ -1,4 +1,4 @@
-SOURCES=pnes.c decode.c emulator.c joy.c apu.c ppu.c cart.c jit.c
+SOURCES=pnes.c decode.c emulator.c joy.c apu.c ppu.c cart.c jit.c jit_alloc.c
 
 include make.platform
 

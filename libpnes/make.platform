@@ -19,7 +19,7 @@ ifeq ($(platform),windows)
 	COUT=/Fo
 	OBJEXT=.obj
 	CFLAGS+=/W4 /wd4201 /WX /nologo /D_CRT_SECURE_NO_WARNINGS
-	LDFLAGS=/NOLOGO
+	LDFLAGS=/NOLOGO user32.lib
 	ifeq ($(debug),yes)
 		CFLAGS+=/Od /Zi
 		LDFLAGS+=/DEBUG

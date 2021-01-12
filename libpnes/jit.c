@@ -1,6 +1,7 @@
 #include "pnes.h"
 
 #include <stdlib.h>
+#include <windows.h>
 
 typedef enum il_op
 {
@@ -8,6 +9,9 @@ typedef enum il_op
 	op_set_flag,
 	op_move,
 	op_jmp,
+	op_cmp,
+	op_add,
+	op_nop,
 }
 il_op_t;
 
@@ -58,6 +62,11 @@ typedef struct il_operand
 	il_oper_type_t type;
 	union
 	{
+		struct
+		{
+			u16 value_lo;
+			u16 value_hi;
+		};
 		u16 addr;
 		u8 immidiate;
 		u32 value;
@@ -173,16 +182,23 @@ static void convert_load_operand(il_operand_t *out, const decode_t *d)
 	pnes_trap();
 }
 
-static void add_clear_flag(block_t *b, il_cpustate_t *cs, const decode_t *d, il_oper_type_t flag)
+static void add_clear_flag_instruction(block_t *b, il_cpustate_t *cs, const decode_t *d, il_oper_type_t flag)
 {
 	make_constant(cs, flag, 0);
 	add_instruction(b, op_clear_flag, flag, 0, il_oper_none, 0, d->op, cs);
 }
 
-static void add_set_flag(block_t *b, il_cpustate_t *cs, const decode_t *d , il_oper_type_t flag)
+static void add_set_flag_instruction(block_t *b, il_cpustate_t *cs, const decode_t *d , il_oper_type_t flag)
 {
 	make_constant(cs, flag, 1);
 	add_instruction(b, op_set_flag, flag, 0, il_oper_none, 0, d->op, cs);
+}
+
+static void add_compare_instruction(block_t *b, il_cpustate_t *cs, const decode_t *d, il_oper_type_t reg)
+{
+	il_operand_t src;
+	convert_load_operand(&src, d);
+	add_instruction(b, op_cmp, reg, 0, src.type, src.value, d->op, cs);
 }
 
 static void add_load_instruction(block_t *b, il_cpustate_t *cs, const decode_t *d, il_oper_type_t reg)
@@ -213,13 +229,41 @@ static void add_transfer_instruction(block_t *b, il_cpustate_t *cs, const decode
 	add_instruction(b, op_move, dst, 0, src, 0, d->op, cs);
 }
 
+static void add_mem_add_instruction(block_t *b, il_cpustate_t *cs, const decode_t *d, s32 v)
+{
+	// TODO : Techincally decodes more memory modes than inc/dec supports, but whatever
+	il_operand_t dst;
+	convert_store_operand(&dst, d);
+	dst.value_hi = (u16)v;
+	add_instruction(b, op_add, dst.type, dst.value, il_oper_none, 0, d->op, cs);
+}
+
+
+static void add_reg_add_instruction(block_t *b, il_cpustate_t *cs, const decode_t *d, il_oper_type_t dst, s32 v)
+{
+	if(il_regstate_const == cs->reg[dst].state)
+	{
+		cs->reg[dst].value += v;
+	}
+	else
+	{
+		cs->reg[dst].state = il_regstate_init;
+	}
+	add_instruction(b, op_add, dst, v, il_oper_none, 0, d->op, cs);
+}
+
+static void add_nop_instruction(block_t *b, il_cpustate_t *cs, const decode_t *d)
+{
+	add_instruction(&b, op_nop, il_oper_none, 0, il_oper_none, 0, d->op, cs); 
+}
+
 static bool translate_at(u16 addr)
 {
 	block_t b;
 	memset(&b, 0, sizeof(b));
 
-	il_cpustate_t cpustate;
-	memset(&cpustate, 0, sizeof(cpustate));
+	il_cpustate_t cs;
+	memset(&cs, 0, sizeof(cs));
 
 	for(;;)
 	{
@@ -237,52 +281,57 @@ static bool translate_at(u16 addr)
 		switch(d.op->mnem)
 		{
 /*
-	mnem_adc,
-	mnem_and,
-	mnem_asl,
-
 	mnem_brk,
 
-	mnem_cmp,
-	mnem_cpx,
-	mnem_cpy,
-	mnem_dec,
-	mnem_dex,
-	mnem_dey,
-	mnem_eor,
-	mnem_inc,
-	mnem_inx,
-	mnem_iny,
 	mnem_jmp,
 	mnem_jsr,
-	mnem_lda,
-	mnem_ldx,
-	mnem_ldy,
-	mnem_lsr,
-	mnem_nop,
-	mnem_ora,
+
 	mnem_pha,
 	mnem_php,
 	mnem_pla,
 	mnem_plp,
-	mnem_rol,
-	mnem_ror,
+
 	mnem_rti,
 	mnem_rts,
-	mnem_sbc,
-
-	
 */
-			case mnem_clc: add_clear_flag(&b, &cpustate, &d, il_oper_flag_c); break;
-			case mnem_cld: add_clear_flag(&b, &cpustate, &d, il_oper_flag_d); break;
-			case mnem_cli: add_clear_flag(&b, &cpustate, &d, il_oper_flag_i); break;
-			case mnem_clv: add_clear_flag(&b, &cpustate, &d, il_oper_flag_v); break;
-			case mnem_sec: add_set_flag(&b, &cpustate, &d, il_oper_flag_c); break;
-			case mnem_sed: add_set_flag(&b, &cpustate, &d, il_oper_flag_d); break;
-			case mnem_sei: add_set_flag(&b, &cpustate, &d, il_oper_flag_i); break;
-			case mnem_lda: add_load_instruction(&b, &cpustate, &d, il_oper_a); break;
-			case mnem_ldx: add_load_instruction(&b, &cpustate, &d, il_oper_x); break;
-			case mnem_ldy: add_load_instruction(&b, &cpustate, &d, il_oper_y); break;
+			case mnem_adc: add_arith_instruction(&b, &cs, &d); break;
+			case mnem_sbc: add_arith_instruction(&b, &cs, &d); break;
+			case mnem_and: add_arith_instruction(&b, &cs, &d); break;
+			case mnem_eor: add_arith_instruction(&b, &cs, &d); break;
+			case mnem_ora: add_arith_instruction(&b, &cs, &d); break;
+
+			case mnem_nop: add_nop_instruction(&b, &cs, &d); break;
+
+			case mnem_lsr: add_shift_instruction(&b, &cs, &d); break;
+			case mnem_asl: add_shift_instruction(&b, &cs, &d); break;
+			case mnem_rol: add_shift_instruction(&b, &cs, &d); break;
+			case mnem_ror: add_shift_instruction(&b, &cs, &d); break;
+
+			case mnem_inc: add_mem_add_instruction(&b, &cs, &d, 1); break;
+			case mnem_dec: add_mem_add_instruction(&b, &cs, &d, -1); break;
+
+			case mnem_inx: add_reg_add_instruction(&b, &cs, &d, il_oper_x, 1); break;
+			case mnem_iny: add_reg_add_instruction(&b, &cs, &d, il_oper_y, 1); break;
+			case mnem_dex: add_reg_add_instruction(&b, &cs, &d, il_oper_x, -1); break;
+			case mnem_dey: add_reg_add_instruction(&b, &cs, &d, il_oper_y, -1); break;
+
+			case mnem_cmp: add_compare_instruction(&b, &cs, &d, il_oper_a); break;
+			case mnem_cpx: add_compare_instruction(&b, &cs, &d, il_oper_x); break;
+			case mnem_cpy: add_compare_instruction(&b, &cs, &d, il_oper_y); break;
+
+			case mnem_clc: add_clear_flag_instruction(&b, &cs, &d, il_oper_flag_c); break;
+			case mnem_cld: add_clear_flag_instruction(&b, &cs, &d, il_oper_flag_d); break;
+			case mnem_cli: add_clear_flag_instruction(&b, &cs, &d, il_oper_flag_i); break;
+			case mnem_clv: add_clear_flag_instruction(&b, &cs, &d, il_oper_flag_v); break;
+
+			case mnem_sec: add_set_flag_instruction(&b, &cs, &d, il_oper_flag_c); break;
+			case mnem_sed: add_set_flag_instruction(&b, &cs, &d, il_oper_flag_d); break;
+			case mnem_sei: add_set_flag_instruction(&b, &cs, &d, il_oper_flag_i); break;
+
+			case mnem_lda: add_load_instruction(&b, &cs, &d, il_oper_a); break;
+			case mnem_ldx: add_load_instruction(&b, &cs, &d, il_oper_x); break;
+			case mnem_ldy: add_load_instruction(&b, &cs, &d, il_oper_y); break;
+
 			case mnem_jmp:
 			{
 				if(oper_jmp == d.op->oper)
@@ -302,16 +351,17 @@ static bool translate_at(u16 addr)
 				}
 			}
 			break;
-			case mnem_sta: add_store_instruction(&b, &cpustate, &d, il_oper_a); break;
-			case mnem_stx: add_store_instruction(&b, &cpustate, &d, il_oper_x); break;
-			case mnem_sty: add_store_instruction(&b, &cpustate, &d, il_oper_y); break;
 
-			case mnem_tax: add_transfer_instruction(&b, &cpustate, &d, il_oper_a, il_oper_x); break;
-			case mnem_tay: add_transfer_instruction(&b, &cpustate, &d, il_oper_a, il_oper_y); break;
-			case mnem_tsx: add_transfer_instruction(&b, &cpustate, &d, il_oper_sp, il_oper_x); break;
-			case mnem_txa: add_transfer_instruction(&b, &cpustate, &d, il_oper_x, il_oper_a); break;
-			case mnem_txs: add_transfer_instruction(&b, &cpustate, &d, il_oper_x, il_oper_sp); break;
-			case mnem_tya: add_transfer_instruction(&b, &cpustate, &d, il_oper_y, il_oper_a); break;
+			case mnem_sta: add_store_instruction(&b, &cs, &d, il_oper_a); break;
+			case mnem_stx: add_store_instruction(&b, &cs, &d, il_oper_x); break;
+			case mnem_sty: add_store_instruction(&b, &cs, &d, il_oper_y); break;
+
+			case mnem_tax: add_transfer_instruction(&b, &cs, &d, il_oper_a, il_oper_x); break;
+			case mnem_tay: add_transfer_instruction(&b, &cs, &d, il_oper_a, il_oper_y); break;
+			case mnem_tsx: add_transfer_instruction(&b, &cs, &d, il_oper_sp, il_oper_x); break;
+			case mnem_txa: add_transfer_instruction(&b, &cs, &d, il_oper_x, il_oper_a); break;
+			case mnem_txs: add_transfer_instruction(&b, &cs, &d, il_oper_x, il_oper_sp); break;
+			case mnem_tya: add_transfer_instruction(&b, &cs, &d, il_oper_y, il_oper_a); break;
 
 			case mnem_bcc:
 			case mnem_bcs:
@@ -332,6 +382,10 @@ static bool translate_at(u16 addr)
 		addr += (u16)d.size;
 	}
 end_of_block:
+	//
+	// Successfully found the entire block, JIT it!
+	//
+	// assemble_block(&b);
 	return true;
 }
 

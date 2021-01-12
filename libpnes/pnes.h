@@ -2,7 +2,6 @@
 #define __PNES_H_DEF__
 
 #include "types.h"
-
 #include "gen_types.h"
 
 #include <stdio.h>
@@ -70,6 +69,10 @@ page_entry_t;
 typedef struct jit_page
 {
 	u32 flags;
+	u32 cycles;
+	u16 next_addr;
+	u8 jcc_mask;
+	u8 jcc_value;
 	u8 *ptr;
 }
 jit_page_t;
