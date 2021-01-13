@@ -30,6 +30,11 @@
 		pnes_trap(); \
 	}
 
+#define pnes_fatal(...) \
+	printf("[PNES FATAL]: " __VA_ARGS__); \
+	pnes_trap(); \
+	exit(0xb00b5)
+
 #define PNES_FLAG_N 0x80
 #define PNES_FLAG_V 0x40
 #define PNES_FLAG_X 0x20 // always 1

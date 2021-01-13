@@ -213,7 +213,7 @@ pnes_inline static void update_cv(u8 x, u8 y, s16 r)
 	write_u8(addr, ++v); \
 	update_nz(v)
 #define EXECUTE_ASL() \
-	pnes.status = (pnes.status & ~PNES_FLAG_C) | ((v & 0x80) >> 7); \
+	pnes.status = (pnes.status & ~PNES_FLAG_C) | (v >> 7); \
 	v <<= 1; \
 	update_nz(v)
 #define EXECUTE_LSR() \
@@ -222,7 +222,7 @@ pnes_inline static void update_cv(u8 x, u8 y, s16 r)
 	update_nz(v)
 #define EXECUTE_ROL() \
 	u8 c = pnes.status & 0x01; \
-	pnes.status = (pnes.status & ~PNES_FLAG_C) | ((v & 0x80) >> 7); \
+	pnes.status = (pnes.status & ~PNES_FLAG_C) | (v >> 7); \
 	v = (v << 1) | c; \
 	update_nz(v)
 #define EXECUTE_ROR() \
