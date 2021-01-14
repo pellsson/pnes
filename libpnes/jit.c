@@ -20,7 +20,9 @@ typedef enum il_op
 	op_asl,
 	op_lsr,
 	op_rol,
-	op_ror
+	op_ror,
+	op_push,
+	op_pop
 }
 il_op_t;
 
@@ -38,6 +40,7 @@ typedef enum il_oper_type
 	il_oper_flag_i,
 	il_oper_flag_z,
 	il_oper_flag_c,
+	il_oper_p,
 	il_oper_num_regs,
 	il_oper_imm,
 	il_oper_mem,
@@ -100,6 +103,34 @@ typedef struct block
 	u32 alloc_instr;
 }
 block_t;
+
+#define flag_const_and_eq(flag, v) \
+	{ \
+		const il_regcontent_t *f = (cs->reg + il_oper_flag_##flag); \
+		if(il_regstate_const != f->state) \
+		{ \
+			return false; \
+		} \
+		return (v == f->value); \
+	}
+
+static bool is_unconditional(const il_cpustate_t *cs, const decode_t *d)
+{
+	switch(d->op->mnem)
+	{
+		case mnem_bcc: flag_const_and_eq(c, 0);
+		case mnem_bcs: flag_const_and_eq(c, 1);
+		case mnem_bne: flag_const_and_eq(z, 0);
+		case mnem_beq: flag_const_and_eq(z, 1);
+		case mnem_bpl: flag_const_and_eq(n, 0);
+		case mnem_bmi: flag_const_and_eq(n, 1);
+		case mnem_bvc: flag_const_and_eq(v, 0);
+		case mnem_bvs: flag_const_and_eq(v, 1);
+		default:
+			break;
+	}
+	pnes_fatal("Not like this.\n");
+}
 
 static void make_constant(il_cpustate_t *cs, il_oper_type_t oper, u8 value)
 {
@@ -496,20 +527,24 @@ static bool translate_at(u16 addr)
 
 		switch(d.op->mnem)
 		{
-/*
-	mnem_brk,
+			case mnem_pla:
+			{
+				cs.reg[il_oper_a].state = il_regstate_dirty;
+				set_dirty_nz(&cs);
+				add_instruction(&b, op_pop, il_oper_a, 0, il_oper_none, 0, d.op, &cs);
+			}
+			break;
+			case mnem_plp:
+			{
+				set_dirty_nz(&cs);
+				set_dirty_cv(&cs);
+				add_instruction(&b, op_pop, il_oper_p, 0, il_oper_none, 0, d.op, &cs);
+			}
+			break;
+			
+			case mnem_pha: add_instruction(&b, op_push, il_oper_none, 0, il_oper_a, 0, d.op, &cs); break;
+			case mnem_php: add_instruction(&b, op_push, il_oper_none, 0, il_oper_p, 0, d.op, &cs); break;
 
-	mnem_jmp,
-	mnem_jsr,
-
-	mnem_pha,
-	mnem_php,
-	mnem_pla,
-	mnem_plp,
-
-	mnem_rti,
-	mnem_rts,
-*/
 			case mnem_adc: add_arith_instruction(&b, &cs, &d); break;
 			case mnem_sbc: add_arith_instruction(&b, &cs, &d); break;
 			case mnem_and: add_arith_instruction(&b, &cs, &d); break;
@@ -554,19 +589,13 @@ static bool translate_at(u16 addr)
 				{
 					// TODO XXX : If jump to self --- Fast forward entire frame!
 
-					pnes_logf("Inlining unconditional jump => 0x%08X\n", d.operand.as_u16);
+					pnes_logf("Inlining unconditional jump => 0x%08X (TODO XXX LOOP-CHECK!?!?!?!)\n", d.operand.as_u16);
 					// TODO XXX : Make sure it is the same bank
 					addr = d.operand.as_u16;
 					continue;
 				}
-				else
-				{
-					pnes_trap_assert(oper_ind == d.op->oper, "Unexpected JMP-operand");
-					pnes_logf("END OF BLOCK FIX ME!\n");
-					pnes_trap();
-				}
 			}
-			break;
+			goto end_of_block;
 
 			case mnem_sta: add_store_instruction(&b, &cs, &d, il_oper_a); break;
 			case mnem_stx: add_store_instruction(&b, &cs, &d, il_oper_x); break;
@@ -579,6 +608,14 @@ static bool translate_at(u16 addr)
 			case mnem_txs: add_transfer_instruction(&b, &cs, &d, il_oper_x, il_oper_sp); break;
 			case mnem_tya: add_transfer_instruction(&b, &cs, &d, il_oper_y, il_oper_a); break;
 
+			case mnem_jsr:
+				// TODO XXX Implement JSR-inlining
+				pnes_logf("TODO XXX INVESTIGATE JSR-inlining!\n");
+			case mnem_brk:
+			case mnem_rts:
+			case mnem_rti:
+				goto end_of_block;
+
 			case mnem_bcc:
 			case mnem_bcs:
 			case mnem_beq:
@@ -587,7 +624,11 @@ static bool translate_at(u16 addr)
 			case mnem_bpl:
 			case mnem_bvc:
 			case mnem_bvs:
-				pnes_logf("TODO FIX ME - Determine if a Jcc is actually cc\n");
+				if(is_unconditional(&cs, &d))
+				{
+					pnes_logf("TODO FIX ME -  Jcc is actually JMP\n");
+				}
+
 				pnes_logf("End of block!\n");
 				goto end_of_block;
 			default:
