@@ -52,5 +52,8 @@ else
 	else
 		CFLAGS+=-O3
 	endif
+	LD=$(CC)
+	LDOUT=-o
+	LDFLAGS=-L. -lpnes -lc
 	DEFINES=-DPNES_LNX
 endif

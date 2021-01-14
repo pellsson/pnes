@@ -4,7 +4,7 @@
 	#define WIN32_LEAN_AND_MEAN
 	#include <windows.h>
 #else
-	#error write me
+	#include <sys/mman.h>
 #endif
 
 //
@@ -24,7 +24,12 @@ static bool jit_alloc_new_block(void)
 		return false;
 	}
 #else
-	#error Write me
+	if(MAP_FAILED == (jit_block = mmap(NULL, JIT_BLOCK_ALLOC,
+		(PROT_READ | PROT_WRITE | PROT_EXEC), (MAP_PRIVATE | MAP_ANON), -1, 0)))
+	{
+		pnes_errorf("Unable to allocate executable memory :(\n");
+		return false;		
+	}
 #endif
 	jit_bytes_left = JIT_BLOCK_ALLOC;
 	return false;

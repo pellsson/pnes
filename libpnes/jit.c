@@ -1,7 +1,7 @@
 #include "pnes.h"
 
 #include <stdlib.h>
-#include <windows.h>
+#include <stdarg.h>
 
 typedef enum il_op
 {
@@ -26,6 +26,11 @@ typedef enum il_op
 }
 il_op_t;
 
+static const char *op_to_name[] =
+{
+	"CFL", "SFL", "MOV", "JMP", "CMP", "ADD", "NOP", "ADC", "SBC", "AND", "XOR", "OR ", "ASL", "LSR", "ROL", "ROR", "PSH", "POP"
+};
+
 typedef enum il_oper_type
 {
 	il_oper_none,
@@ -48,6 +53,11 @@ typedef enum il_oper_type
 }
 il_oper_type_t;
 
+static const char *oper_to_name[] =
+{
+	" ", "A", "X", "Y", "S", "n", "v", "o", "d", "i", "z", "c", "P", "?", "#", "M", "J"
+};
+
 typedef enum il_regstate
 {
 	il_regstate_unchanged,
@@ -55,6 +65,11 @@ typedef enum il_regstate
 	il_regstate_const
 }
 il_regstate_t;
+
+static const char *state_to_name[] =
+{
+	"U", "D", "C"
+};
 
 typedef struct il_regcontent
 {
@@ -105,8 +120,29 @@ typedef struct block
 }
 block_t;
 
+void printf_cols(size_t n, const char *format, ...)
+{
+	size_t len;
+	char v[128];
+	va_list args;
+	va_start(args, format);
+
+	vsnprintf(v, sizeof(v), format, args);
+	len = strlen(v);
+
+	for(size_t i = 0; i < n; ++i)
+	{
+		v[len + i] = ' ';
+	}
+
+	v[n] = 0;
+	printf("%s", v);
+	va_end(args);
+}
+
 void dump_block(const block_t *b)
 {
+	decode_t d;
 	printf("Block instructions: %d (%d)\n", b->num_instr, b->alloc_instr);
 
 	for(u32 i = 0; i < b->num_instr; ++i)
@@ -115,11 +151,37 @@ void dump_block(const block_t *b)
 			? (b->instr + i)
 			: (b->instr_buf + (i - pnes_countof(b->instr)));
 
-		printf("%02X: %s \n", inst->org_addr);
+		printf("%04X: ", inst->org_addr);
+		printf_cols(14, "%s", decode_at_get_disasm(&d, inst->org_addr));
+		printf_cols(24, "=> %s %s %s (%04X, %04X)",
+			op_to_name[inst->operation],
+			oper_to_name[inst->operand[0].type], oper_to_name[inst->operand[1].type],
+			inst->operand[0].value, inst->operand[1].value);
+		printf(" ; ");
+		for(il_oper_type_t reg = il_oper_a; reg < il_oper_num_regs; ++reg)
+		{
+			const il_regcontent_t *r = inst->state.reg + reg;
+			if(il_regstate_unchanged == r->state)
+			{
+				printf("\x1b[91m");
+			}
+			else if(il_regstate_dirty == r->state)
+			{
+				printf("\x1b[93m");
+			}
+			else
+			{
+				printf("\x1b[92m");
+			}
+			printf_cols(7, "%s:%s:%02X", oper_to_name[reg], state_to_name[r->state], r->value);
+		}
+
+		printf("\x1b[0m\n");
 	}
 
-
-
+	// static const char *op_to_name[] =
+	// static const char *oper_to_name[] =
+	// static const char *state_to_name[] =
 }
 
 #define flag_const_and_eq(flag, v) \
@@ -270,6 +332,7 @@ static void convert_load_operand(il_operand_t *out, const decode_t *d)
 		return;
 	}
 
+	memset(out, 0, sizeof(*out)); // Silence warning.
 	pnes_errorf("Unconvertable load-operand %d\n", d->op->oper);
 	pnes_trap();
 }
