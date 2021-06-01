@@ -47,61 +47,13 @@
 typedef u8 (*page_read_u8_proto)(u16);
 typedef void (*page_write_u8_proto)(u16, u8);
 
-#define PNES_PAGE_SIZE 0x400
-#define PNES_NUM_PAGES (0x10000 / PNES_PAGE_SIZE)
 #define PT_IDX(v) ((v) / PNES_PAGE_SIZE)
 #define PT_OFF(v) ((v) & (PNES_PAGE_SIZE - 1))
 
 #define pnes_countof(x) ((u32)(sizeof((x)) / sizeof(x[0])))
 
-typedef struct page_header
-{
-	u32 flags;
-	page_read_u8_proto read;
-	page_write_u8_proto write;
-}
-page_header_t;
-
-typedef struct page_entry
-{
-	page_header_t header;
-	u8 data[PNES_PAGE_SIZE];
-}
-page_entry_t;
-
-#define JIT_FLAG_FORCE_EMU 0x01
-
-typedef struct jit_page
-{
-	u32 flags;
-	u32 cycles;
-	u16 next_addr;
-	u8 jcc_mask;
-	u8 jcc_value;
-	u8 *ptr;
-}
-jit_page_t;
-
-typedef struct pnes_state
-{
-	u16 pc;
-	u8 status;
-	u8 a;
-	u8 x;
-	u8 y;
-	u8 sp;
-
-	u64 cpu_cycles;
-
-	u8 prg_bank;
-	u8 num_prg_banks;
-
-	jit_page_t *jit_pages;
-
-	page_header_t *invalid_page;
-	page_entry_t *page_table[PNES_NUM_PAGES];
-}
-pnes_state_t;
+#include "hybrid.h"
+#include "pnes.hybrid"
 
 extern pnes_state_t pnes;
 

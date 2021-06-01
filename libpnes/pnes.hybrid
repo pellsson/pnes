@@ -1,0 +1,40 @@
+PNES_CONST_DEF(PNES_PAGE_SIZE, 0x400)
+PNES_CONST_DEF(PNES_NUM_PAGES, (0x10000 / PNES_PAGE_SIZE))
+
+PNES_FLAG_DEF(JIT_FLAG_FORCE_EMU, 0x01)
+
+PNES_FLAG_DEF(PAGE_FLAG_JIT_DIRECT_READ, 0x01)
+PNES_FLAG_DEF(PAGE_FLAG_JIT_DIRECT_WRITE, 0x02)
+
+PNES_STRUCT_START(page_header)
+	PNES_STRUCT_V(u32, flags)
+	PNES_STRUCT_V(page_read_u8_proto, read)
+	PNES_STRUCT_V(page_write_u8_proto, write)
+PNES_STRUCT_END(page_header_t)
+
+PNES_STRUCT_START(page_entry)
+	PNES_STRUCT_V(page_header_t, header)
+	PNES_STRUCT_V_N(u8, data, PNES_PAGE_SIZE)
+PNES_STRUCT_END(page_entry_t)
+
+PNES_STRUCT_START(jit_page)
+	PNES_STRUCT_V(u32, flags)
+	PNES_STRUCT_V(u32, cycles)
+	PNES_STRUCT_P(u8, code)
+PNES_STRUCT_END(jit_page_t)
+
+PNES_STRUCT_START(pnes_state)
+	PNES_STRUCT_V(u16, pc)
+	PNES_STRUCT_V(u8, status)
+	PNES_STRUCT_V(u8, a)
+	PNES_STRUCT_V(u8, x)
+	PNES_STRUCT_V(u8, y)
+	PNES_STRUCT_V(u8, sp)
+	PNES_STRUCT_V(u64, cpu_cycles)
+	PNES_STRUCT_V(u8, prg_bank)
+	PNES_STRUCT_V(u8, num_prg_banks)
+	PNES_STRUCT_P(jit_page_t, jit_pages)
+	PNES_STRUCT_P(page_header_t, invalid_page)
+	PNES_STRUCT_P_N(page_entry_t, page_table, PNES_NUM_PAGES)
+PNES_STRUCT_END(pnes_state_t)
+

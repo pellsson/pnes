@@ -7,6 +7,10 @@
 	#include <sys/mman.h>
 #endif
 
+#define JIT_MAX_DATA	(1ULL * 1024ULL * 1024ULL * 1024ULL)
+
+static uint8_t virtual_segment[JIT_MAX_DATA];
+
 //
 // This steaming hot garbage should be rewritten using a heap, but thats for another day...
 //

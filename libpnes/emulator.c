@@ -45,7 +45,7 @@ static u8 shared_read_u8(u16 addr)
 		// Buggy OAM-access sent to APU
 		return apu_read_u8(addr);
 	}
-	// TODO : Are the carts that actually use the 0x4020-0x4400 range?
+	// TODO : Are there carts that actually use the 0x4020-0x4400 range?
 	return 0xFF;
 }
 
@@ -294,6 +294,11 @@ bool emu_init(void)
 
 		return false;
 	}
+
+	//
+	// Initialize page flags
+	//
+	ram_lo->header.flags = ram_hi->header.flags = (PAGE_FLAG_JIT_DIRECT_READ | PAGE_FLAG_JIT_DIRECT_WRITE);
 
 	//
 	// Initialize PT for RAM 0x0000-0x1FFFF

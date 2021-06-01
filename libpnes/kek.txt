@@ -1,0 +1,20 @@
+Block instructions: 19 (28)
+8000: CLD           => CFL d   (0000, 0000)  ; opt away
+8001: LDX #$FF      => MOV X # (0000, 00FF)  ; opt away
+8003: TXS           => MOV S X (0000, 0000)  ; mov R_S, 0xFF
+8004: LDA #$00      => MOV A # (0000, 0000)  ; opt away
+8006: STA $0200     => MOV M A (0200, 0000)  ; mov byte [0xPTR_200], #0
+8009: LDX #$05      => MOV X # (0000, 0005)  ; opt away
+8029: DEX           => ADD X   (00FF, 0000)  ; opt away
+802A: DEX           => ADD X   (00FF, 0000)  ; opt away
+802B: DEX           => ADD X   (00FF, 0000)  ; opt away
+802C: DEX           => ADD X   (00FF, 0000)  ; opt away
+802D: DEX           => ADD X   (00FF, 0000)  ; xor R_X, R_X
+800E: LDY #$05      => MOV Y # (0000, 0005)  ; opt away
+801A: DEY           => ADD Y   (00FF, 0000)  ; opt away
+801B: DEY           => ADD Y   (00FF, 0000)  ; opt away
+801C: DEY           => ADD Y   (00FF, 0000)  ; opt away
+801D: DEY           => ADD Y   (00FF, 0000)  ; opt away
+801E: DEY           => ADD Y   (00FF, 0000)  ; xor R_Y, R_Y
+8038: LDA $0200     => MOV A M (0000, 0200)  ; mov R_A, byte [0xPTR_200]
+803B: CMP #$00      => CMP A # (0000, 0200)  ; cmp R_A, #$00 ; flags = (cmp_flags | D);

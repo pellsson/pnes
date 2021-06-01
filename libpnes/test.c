@@ -143,7 +143,6 @@ int main()
 		{
 			break;
 		}
-
 	}
 	
 	free(test_image);

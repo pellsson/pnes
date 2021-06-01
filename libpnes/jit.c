@@ -1,124 +1,23 @@
 #include "pnes.h"
+#include "jit_private.h"
 
 #include <stdlib.h>
 #include <stdarg.h>
 
-typedef enum il_op
-{
-	op_clear_flag,
-	op_set_flag,
-	op_move,
-	op_jmp,
-	op_cmp,
-	op_add,
-	op_nop,
-	op_adc,
-	op_sbc,
-	op_and,
-	op_xor,
-	op_or,
-	op_asl,
-	op_lsr,
-	op_rol,
-	op_ror,
-	op_push,
-	op_pop
-}
-il_op_t;
-
 static const char *op_to_name[] =
 {
-	"CFL", "SFL", "MOV", "JMP", "CMP", "ADD", "NOP", "ADC", "SBC", "AND", "XOR", "OR ", "ASL", "LSR", "ROL", "ROR", "PSH", "POP"
+	"CFL", "SFL", "MOV", "JMP", "CMP", "ADD", "NOP", "ADC", "SBC", "AND", "XOR", "OR ", "ASL", "LSR", "ROL", "ROR", "PSH", "POP", "END", "CCE"
 };
-
-typedef enum il_oper_type
-{
-	il_oper_none,
-	il_oper_a,
-	il_oper_x,
-	il_oper_y,
-	il_oper_sp,
-	il_oper_flag_n,
-	il_oper_flag_v,
-	il_oper_flag_o,
-	il_oper_flag_d,
-	il_oper_flag_i,
-	il_oper_flag_z,
-	il_oper_flag_c,
-	il_oper_p,
-	il_oper_num_regs,
-	il_oper_imm,
-	il_oper_mem,
-	il_oper_jmp_ind
-}
-il_oper_type_t;
 
 static const char *oper_to_name[] =
 {
-	" ", "A", "X", "Y", "S", "n", "v", "o", "d", "i", "z", "c", "P", "?", "#", "M", "J"
+	" ", "A", "X", "Y", "S", "P", "n", "v", "o", "d", "i", "z", "c", "?", "#", "M", "J", "R"
 };
-
-typedef enum il_regstate
-{
-	il_regstate_unchanged,
-	il_regstate_dirty,
-	il_regstate_const
-}
-il_regstate_t;
 
 static const char *state_to_name[] =
 {
 	"U", "D", "C"
 };
-
-typedef struct il_regcontent
-{
-	il_regstate_t state;
-	u8 value;
-}
-il_regcontent_t;
-
-typedef struct il_cpustate
-{
-	il_regcontent_t	reg[il_oper_num_regs];
-}
-il_cpustate_t;
-
-typedef struct il_operand
-{
-	il_oper_type_t type;
-	union
-	{
-		struct
-		{
-			u16 value_lo;
-			u16 value_hi;
-		};
-		u16 addr;
-		u8 immidiate;
-		u32 value;
-	};
-}
-il_operand_t;
-
-typedef struct instruction
-{
-	u16 org_addr;
-	il_op_t operation;
-	il_operand_t operand[2];
-	il_cpustate_t state;
-	const opcode_t *org_op;
-}
-instruction_t;
-
-typedef struct block
-{
-	instruction_t instr[64];
-	instruction_t *instr_buf;
-	u32 num_instr;
-	u32 alloc_instr;
-}
-block_t;
 
 void printf_cols(size_t n, const char *format, ...)
 {
@@ -144,13 +43,9 @@ void dump_block(const block_t *b)
 {
 	decode_t d;
 	printf("Block instructions: %d (%d)\n", b->num_instr, b->alloc_instr);
-
+	const instruction_t *inst = b->instr;
 	for(u32 i = 0; i < b->num_instr; ++i)
 	{
-		const instruction_t *inst = (i < pnes_countof(b->instr))
-			? (b->instr + i)
-			: (b->instr_buf + (i - pnes_countof(b->instr)));
-
 		printf("%04X: ", inst->org_addr);
 		printf_cols(14, "%s", decode_at_get_disasm(&d, inst->org_addr));
 		printf_cols(24, "=> %s %s %s (%04X, %04X)",
@@ -177,6 +72,7 @@ void dump_block(const block_t *b)
 		}
 
 		printf("\x1b[0m\n");
+		++inst;
 	}
 
 	// static const char *op_to_name[] =
@@ -218,7 +114,7 @@ static void make_constant(il_cpustate_t *cs, il_oper_type_t oper, u8 value)
 	cs->reg[oper].value = value;
 }
 
-static void set_const_nz(il_cpustate_t *cs, uint8_t v)
+static void set_const_nz(il_cpustate_t *cs, u8 v)
 {
 	il_regcontent_t *n = (cs->reg + il_oper_flag_n);
 	il_regcontent_t *z = (cs->reg + il_oper_flag_z);
@@ -251,27 +147,35 @@ static void set_dirty_cv(il_cpustate_t *cs)
 	cs->reg[il_oper_flag_v].state = il_regstate_dirty;
 }
 
-static void add_instruction(block_t *block, il_op_t op,
+#define DEFAULT_NUM_INSTR 8 
+
+static block_t *create_block(void)
+{
+	block_t *b = malloc(sizeof(*b) + sizeof(b->instr[0]) * DEFAULT_NUM_INSTR);
+	memset(b, 0, sizeof(*b));
+	b->alloc_instr = DEFAULT_NUM_INSTR;
+	return b;
+}
+
+static void add_instruction(block_t **block, il_op_t op,
 	il_oper_type_t dst_type, u32 dst, il_oper_type_t src_type, u32 src,
 	const decode_t *d, const il_cpustate_t *cs)
 {
 	instruction_t *p;
+	block_t *b = *block;
 
-	if(block->num_instr < pnes_countof(block->instr))
+	if(b->num_instr < b->alloc_instr)
 	{
-		p = block->instr + block->num_instr;
+		p = b->instr + b->num_instr;
 	}
 	else
 	{
-		u32 index = (block->num_instr - pnes_countof(block->instr));
-
-		if(index >= block->alloc_instr)
-		{
-			block->alloc_instr = (block->num_instr * 2);
-			block->instr_buf = realloc(block->instr_buf, block->alloc_instr);
-		}
-
-		p = block->instr_buf + index;
+		printf("old size: %d %d\n", b->num_instr, b->alloc_instr);
+		b->alloc_instr = (b->alloc_instr * 2);
+		printf("new size: %d\n", b->num_instr * 2);
+		b = realloc(b, sizeof(*b) + (sizeof(b->instr[0]) * b->alloc_instr));
+		*block = b;
+		p = b->instr + b->num_instr;
 	}
 
 	p->operation = op;
@@ -283,7 +187,7 @@ static void add_instruction(block_t *block, il_op_t op,
 	p->org_op = d->op;
 	memcpy(&p->state, cs, sizeof(p->state));
 
-	++block->num_instr;
+	++b->num_instr;
 }
 
 static bool _conv_store_operand(il_operand_t *out, const decode_t *d)
@@ -337,19 +241,19 @@ static void convert_load_operand(il_operand_t *out, const decode_t *d)
 	pnes_trap();
 }
 
-static void add_clear_flag_instruction(block_t *b, il_cpustate_t *cs, const decode_t *d, il_oper_type_t flag)
+static void add_clear_flag_instruction(block_t **b, il_cpustate_t *cs, const decode_t *d, il_oper_type_t flag)
 {
 	make_constant(cs, flag, 0);
-	add_instruction(b, op_clear_flag, flag, 0, il_oper_none, 0, d, cs);
+	add_instruction(b, op_cflag, flag, 0, il_oper_none, 0, d, cs);
 }
 
-static void add_set_flag_instruction(block_t *b, il_cpustate_t *cs, const decode_t *d , il_oper_type_t flag)
+static void add_set_flag_instruction(block_t **b, il_cpustate_t *cs, const decode_t *d , il_oper_type_t flag)
 {
 	make_constant(cs, flag, 1);
-	add_instruction(b, op_set_flag, flag, 0, il_oper_none, 0, d, cs);
+	add_instruction(b, op_sflag, flag, 0, il_oper_none, 0, d, cs);
 }
 
-static void add_compare_instruction(block_t *b, il_cpustate_t *cs, const decode_t *d, il_oper_type_t reg)
+static void add_compare_instruction(block_t **b, il_cpustate_t *cs, const decode_t *d, il_oper_type_t reg)
 {
 	il_operand_t src;
 	il_regcontent_t * const p = (cs->reg + reg);
@@ -368,7 +272,7 @@ static void add_compare_instruction(block_t *b, il_cpustate_t *cs, const decode_
 	add_instruction(b, op_cmp, reg, 0, src.type, src.value, d, cs);
 }
 
-static void add_load_instruction(block_t *b, il_cpustate_t *cs, const decode_t *d, il_oper_type_t reg)
+static void add_load_instruction(block_t **b, il_cpustate_t *cs, const decode_t *d, il_oper_type_t reg)
 {
 	il_operand_t src;
 	convert_load_operand(&src, d);
@@ -385,14 +289,14 @@ static void add_load_instruction(block_t *b, il_cpustate_t *cs, const decode_t *
 	add_instruction(b, op_move, reg, 0, src.type, src.value, d, cs);
 }
 
-static void add_store_instruction(block_t *b, il_cpustate_t *cs, const decode_t *d, il_oper_type_t reg)
+static void add_store_instruction(block_t **b, il_cpustate_t *cs, const decode_t *d, il_oper_type_t reg)
 {
 	il_operand_t dst;
 	convert_store_operand(&dst, d);
 	add_instruction(b, op_move, dst.type, dst.value, reg, 0, d, cs);
 }
 
-static void add_transfer_instruction(block_t *b, il_cpustate_t *cs, const decode_t *d, il_oper_type_t src, il_oper_type_t dst)
+static void add_transfer_instruction(block_t **b, il_cpustate_t *cs, const decode_t *d, il_oper_type_t src, il_oper_type_t dst)
 {
 	cs->reg[dst] = cs->reg[src];
 	if(il_oper_sp != dst)
@@ -409,7 +313,7 @@ static void add_transfer_instruction(block_t *b, il_cpustate_t *cs, const decode
 	add_instruction(b, op_move, dst, 0, src, 0, d, cs);
 }
 
-static void add_mem_add_instruction(block_t *b, il_cpustate_t *cs, const decode_t *d, u8 v)
+static void add_mem_add_instruction(block_t **b, il_cpustate_t *cs, const decode_t *d, u8 v)
 {
 	// TODO : Techincally decodes more memory modes than inc/dec supports, but whatever
 	il_operand_t dst;
@@ -420,7 +324,7 @@ static void add_mem_add_instruction(block_t *b, il_cpustate_t *cs, const decode_
 }
 
 
-static void add_reg_add_instruction(block_t *b, il_cpustate_t *cs, const decode_t *d, il_oper_type_t dst, u8 v)
+static void add_reg_add_instruction(block_t **b, il_cpustate_t *cs, const decode_t *d, il_oper_type_t dst, u8 v)
 {
 	il_regcontent_t * const p = cs->reg + dst;
 
@@ -434,15 +338,15 @@ static void add_reg_add_instruction(block_t *b, il_cpustate_t *cs, const decode_
 		p->state = il_regstate_dirty;
 		set_dirty_nz(cs);
 	}
-	add_instruction(b, op_add, dst, v, il_oper_none, 0, d, cs);
+	add_instruction(b, op_add, dst, 0, il_oper_imm, v, d, cs);
 }
 
-static void add_nop_instruction(block_t *b, il_cpustate_t *cs, const decode_t *d)
+static void add_nop_instruction(block_t **b, il_cpustate_t *cs, const decode_t *d)
 {
 	add_instruction(b, op_nop, il_oper_none, 0, il_oper_none, 0, d, cs); 
 }
 
-static void add_arith_instruction(block_t *b, il_cpustate_t *cs, const decode_t *d)
+static void add_arith_instruction(block_t **b, il_cpustate_t *cs, const decode_t *d)
 {
 	il_operand_t src;
 	il_regcontent_t * const a = (cs->reg + il_oper_a);
@@ -517,7 +421,7 @@ static void add_arith_instruction(block_t *b, il_cpustate_t *cs, const decode_t 
 	add_instruction(b, opcode, il_oper_a, 0, src.type, src.value, d, cs);
 }
 
-static void add_shift_instruction(block_t *b, il_cpustate_t *cs, const decode_t *d)
+static void add_shift_instruction(block_t **b, il_cpustate_t *cs, const decode_t *d)
 {
 	il_operand_t dst;
 	il_regcontent_t * const a = (cs->reg + il_oper_a);
@@ -586,10 +490,11 @@ static void add_shift_instruction(block_t *b, il_cpustate_t *cs, const decode_t 
 	add_instruction(b, opcode, dst.type, dst.value, il_oper_none, 0, d, cs);
 }
 
-static bool translate_at(u16 addr)
+bool jit_translate_at(u16 addr)
 {
-	block_t b;
-	memset(&b, 0, sizeof(b));
+	bool success = false;
+
+	block_t *b = create_block();
 
 	il_cpustate_t cs;
 	memset(&cs, 0, sizeof(cs));
@@ -600,7 +505,7 @@ static bool translate_at(u16 addr)
 		if(!decode_at(&d, addr))
 		{
 			pnes_errorf("Unable to translate at %04x:%04X\n", pnes.prg_bank, addr);
-			return false;
+			goto cleanup;
 		}
 		//
 		// TODO XXX : Make sure the instruction starts and end in the same bank
@@ -712,7 +617,7 @@ static bool translate_at(u16 addr)
 					addr = d.operand.as_u16;
 					continue;
 				}
-
+				add_instruction(&b, op_ccend, il_oper_jmp, d.operand.as_u16, il_oper_jmp, d.addr.addr + d.size, &d, &cs);
 				pnes_logf("End of block!\n");
 				goto end_of_block;
 			default:
@@ -726,29 +631,13 @@ end_of_block:
 	//
 	// Successfully found the entire block, JIT it!
 	//
-	dump_block(&b);
-	// assemble_block(&b);
-	return true;
-}
+	dump_block(b);
+	// jit_optimize(&b);
+	// 
+	jit_assemble_block(b);
 
-bool jit_exec(u16 addr)
-{
-	if(addr < 0x8000)
-	{
-		return false;
-	}
-
-	jit_page_t * const jit = pnes.jit_pages + (pnes.prg_bank * 0x8000) + (addr - 0x8000);
-	if(JIT_FLAG_FORCE_EMU & jit->flags)
-	{
-		// pnes_logf("Saw page before - FORCE EMULATOR\n");
-		return false;
-	}
-	if(!translate_at(addr))
-	{
-		jit->flags |= JIT_FLAG_FORCE_EMU;
-		return false;
-	}
-	return true;
+cleanup:
+	free(b);
+	return success;
 }
 

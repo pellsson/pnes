@@ -1,0 +1,15 @@
+#ifndef __PNES_HYBRID_H_DEF__
+#define __PNES_HYBRID_H_DEF__
+
+#define PNES_CONST_DEF(name, v) enum { name = v };
+#define PNES_FLAG_DEF(name, v)	static const u32 name = v;
+
+#define PNES_STRUCT_START(name)	typedef struct name {
+#define PNES_STRUCT_END(name)	} name;
+
+#define PNES_STRUCT_V(type, name)		type name;
+#define PNES_STRUCT_V_N(type, name, N)	type name[N];
+#define PNES_STRUCT_P(type, name)		type *name;
+#define PNES_STRUCT_P_N(type, name, N)	type *name[N];
+
+#endif // __PNES_GENERICS_H_DEF__
