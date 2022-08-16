@@ -81,7 +81,9 @@ static int run_test()
 		}
 		*/
 
-		if(!jit_exec(pnes.pc))
+		jit_translate_at(pnes.pc);
+		exit(0);
+		// if(!jit_exec(pnes.pc))
 		{
 			emu_step();
 			++tested_instructions;
