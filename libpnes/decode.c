@@ -4,15 +4,18 @@
 
 pnes_inline static bool read_u8(u16 addr, u8 *p)
 {
-	const page_entry_t * const pe = pnes.page_table[PT_IDX(addr)];
-
-	if(pe->header.read)
+	if(addr < 0x2000)
 	{
-		return false;
+		*p = pnes->ram[addr & 0x7FF];
+		return true;
+	}
+	else if(addr >= 0x4020)
+	{
+		*p = mapper_read_u8(addr);
+		return true;
 	}
 
-	*p = pe->data[PT_OFF(addr)];
-	return true;
+	return false;
 }
 
 pnes_inline static bool read_u16(u16 addr, u16 *p)
@@ -41,7 +44,7 @@ bool decode_at(decode_t *dis, u16 addr)
 		op = opcodes + v;
 	}
 	dis->op = op;
-	dis->addr.bank = pnes.prg_bank;
+	dis->addr.bank = pnes->addr_to_bank_id[addr >> BANK_ADDR_SHIFT];
 	dis->addr.addr = addr;
 	switch(op->oper)
 	{

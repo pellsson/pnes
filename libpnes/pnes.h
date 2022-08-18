@@ -5,6 +5,7 @@
 #include "gen_types.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #if defined(PNES_WIN)
@@ -35,6 +36,9 @@
 	pnes_trap(); \
 	exit(0xb00b5)
 
+#define PNES_PAGE_RW 0x01
+#define PNES_PAGE_IO 0x02
+
 #define PNES_FLAG_N 0x80
 #define PNES_FLAG_V 0x40
 #define PNES_FLAG_X 0x20 // always 1
@@ -50,12 +54,13 @@ typedef void (*page_write_u8_proto)(u16, u8);
 #define PT_IDX(v) ((v) / PNES_PAGE_SIZE)
 #define PT_OFF(v) ((v) & (PNES_PAGE_SIZE - 1))
 
+#define pnes_offsetof(t, m) ((u32)(uptr)(&(((const t *)0)->m)))
 #define pnes_countof(x) ((u32)(sizeof((x)) / sizeof(x[0])))
 
 #include "hybrid.h"
 #include "pnes.hybrid"
 
-extern pnes_state_t pnes;
+extern pnes_state_t *pnes;
 
 typedef struct opcode
 {
@@ -114,6 +119,10 @@ bool emu_init(void);
 void emu_power(void);
 void emu_step(void);
 void emu_dump(void);
+
+void mapper_write_u8(u16 addr, u8 v);
+u8 mapper_read_u8(u16 addr);
+u8 *mapper_get_page(u16 addr, u8 *flags);
 
 u8 emu_read_u8(u16 addr);
 u16 emu_read_u16(u16 addr);

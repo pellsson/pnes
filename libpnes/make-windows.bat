@@ -19,7 +19,7 @@ if %VS_MAJOR% NEQ 16 (
 goto found_vsdevcmd
 
 :make_devenv
-set devcmd="%ProgramFiles(x86)%\Microsoft Visual Studio\2019\Professional\Common7\Tools\VsDevCmd.bat","%ProgramFiles(x86)%\Microsoft Visual Studio\2019\Community\Common7\Tools\VsDevCmd.bat"
+set devcmd="%ProgramFiles(x86)%\Microsoft Visual Studio\2019\Community\VC\Auxiliary\Build\vcvars64.bat"
 
 for %%a in (%devcmd%) do (
     if exist %%a (

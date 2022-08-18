@@ -6,434 +6,730 @@
 #define is_gpr(x) ((x) >= il_oper_a && (x) <= il_oper_y)
 #define is_gpr_or_sp(x) ((x) >= il_oper_a && (x) <= il_oper_sp)
 
-#define x64_ah 4
+#define rax 0
+#define rcx 1
+#define rdx 2
+#define rbx 3
+#define rsi 6
+#define rdi 7
 
-#define x64_a_reg 0 
-#define x64_p_reg 3 // ebx
-#define x64_clobber0_reg 8
-#define x64_clobber1_reg 9
+#define r8 8
+#define r9 9
+#define r10 10
+#define r11 11
+#define r12 12
+#define r13 13
+#define r14 14
+#define r15 15
+
+#define clobber0_reg rax
+#define clobber1_reg rcx
+#define clobber2_reg rdx
+//
+// These must ALL be in non-volatile registers and synced with jit_exec_x64.asm
+//
+#define a_reg rbx 
+#define x_reg r12
+#define y_reg r13
+#define sp_reg r14
+#define pnes_reg rdi
 
 static u8 to_x64reg(il_oper_type_t r)
 {
 	switch(r)
 	{
-		case il_oper_a:		return x64_a_reg; // eax
-		case il_oper_x:		return 1; // ecx
-		case il_oper_y:		return 2; // edx
-		case il_oper_sp:	return 6; // esi
+		case il_oper_a:		return a_reg; // eax
+		case il_oper_x:		return x_reg; // ecx
+		case il_oper_y:		return y_reg; // edx
+		case il_oper_sp:	return sp_reg; // esi
 		default:			break;
 	}
 
 	pnes_fatal("Impossible register\n");
 }
 
-static bool emit_add_al_i8(u8 imm)
+static u16 swap_u16(u16 n)
 {
-	printf("04 %02X\n", imm);
+#ifdef PNES_WIN
+	return (u16)_byteswap_ushort((unsigned short)n);
+#else
+	#error write me!
+#endif
+}
+
+static u32 swap_u32(u32 n)
+{
+#ifdef PNES_WIN
+	return (u32)_byteswap_ulong((unsigned long)n);
+#else
+	#error write me!
+#endif
+}
+
+static u64 swap_u64(u64 n)
+{
+#ifdef PNES_WIN
+	return (u64)_byteswap_uint64(n);
+#else
+	#error write me!
+#endif
+}
+
+static void emit_bytes(const u8 *p, u32 n)
+{
+	for(u32 i = 0; i < n; ++i)
+	{
+		printf("%02X\n", p[i]);
+	}
+}
+
+static void emit_u8(u8 v)
+{
+	printf("%02X ", v);
+}
+
+static void emit_u16(u16 v)
+{
+	printf("%04X ", swap_u16(v));
+}
+
+static void emit_u32(u32 v)
+{
+	printf("%08X ", swap_u32(v));
+}
+
+static void emit_u64(u64 v)
+{
+	printf("%llX ", swap_u64(v));
+}
+
+static void emit_end(void)
+{
+	printf("\n");
+}
+
+typedef struct rm_operand
+{
+	u8 base;
+	u8 index;
+	u8 scale;
+	u32 disp;
+}
+rm_operand_t;
+
+typedef enum emit_flags
+{
+	EMIT_MEM = 0x01,
+	EMIT_USE_GROUP = 0x02,
+	EMIT_OP_EXT = 0x04,
+	EMIT_OPERAND_64 = 0x08,
+	EMIT_IMM8 = (1 << 4),
+	EMIT_IMM16 = (2 << 4),
+	EMIT_IMM32 = (3 << 4),
+	EMIT_IMM64 = (4 << 4)
+}
+emit_flags_t;
+
+#define emit_no_reg 0xFF
+
+static void emit_failed(void)
+{
+	pnes_fatal("No emit :(((\n");
+}
+
+static bool emit_status(void)
+{
 	return true;
 }
 
-static bool emit_add_r8_i8(u8 r, u8 imm)
-{
-	if(r >= 8)
-	{
-		printf("41 ");
-		r -= 8;
-	}
-	printf("80 %02X %02X\n", 0xC0 | r, imm);
-	return true;
-}
-
-static void emit_and_r8_i8(u8 r, u8 imm)
-{
-	if(r >= 8)
-	{
-		printf("41 ");
-		r -= 8;
-	}
-	printf("80 %02X %02X\n", (0xE0 | r), imm);
-}
-
-static void emit_sete_r8(u8 r)
-{
-	if(r >= 8)
-	{
-		printf("41 ");
-		r -= 8;
-	}
-	printf("0F 94 %02X\n", (0xC0 | r));
-}
-
-static void emit_shl_r8_1(u8 r)
-{
-	if(r >= 8)
-	{
-		printf("41 ");
-		r -= 8;
-	}
-	printf("D0 %02X\n", 0xE0 | r);
-}
-
-static void emit_or_r8_r8(u8 dst, u8 src)
+static void emit_enc_op(u8 op, u8 reg_or_grp, const rm_operand_t *rm, u64 imm, emit_flags_t flags)
 {
 	u8 rex = 0;
+	u8 modrm = 0;
+	u8 sib = 0;
+	u8 base = rm->base;
 
-	if(dst >= 8)
-	{
-		rex |= 0x44;
-		dst -= 8;
-	}
-	if(src >= 8)
-	{
-		rex |= 0x41;
-		src -= 8;
-	}
+	bool use_sib = false;
+	bool force_disp = false;
 
-	if(rex)
+	pnes_trap_assert(emit_no_reg != reg_or_grp, "Nah cant do that.");
+
+	if(flags & EMIT_OPERAND_64)
 	{
-		printf("%02X ", rex);
+		rex |= 0x48;
 	}
 
-	printf("08 %02X\n", 0xC0 | (dst << 3) | src);
-}
-
-static void emit_sahf(void)
-{
-	printf("9E\n");
-}
-
-static void clear_nz(u8 wf)
-{
-	pnes_trap_assert((0 == (wf & ~(PNES_FLAG_N | PNES_FLAG_Z))), "Impossible flags for clear_nz\n");
-	if(!wf)
+	if(EMIT_MEM & flags)
 	{
-		return;
-	}
-	//
-	// Clear the affected flags (and r, ~flags)
-	//
-	emit_and_r8_i8(x64_p_reg, ~wf);
-}
+		if(emit_no_reg == rm->index)
+		{
+			if(0 != rm->scale)
+			{
+				emit_failed();
+				return;
+			}
 
-static void update_nz(u8 wf)
-{
-	pnes_trap_assert(0 == (wf & ~(PNES_FLAG_N | PNES_FLAG_Z)), "Impossible flags for update_nz\n");
+			if(emit_no_reg == rm->base)
+			{
+				emit_failed();
+				return;
+			}
 
-	if(wf & PNES_FLAG_Z)
-	{
-		emit_sete_r8(x64_clobber0_reg);
-		emit_shl_r8_1(x64_clobber0_reg);
-		emit_or_r8_r8(x64_p_reg, x64_clobber0_reg);
-	}
+			modrm |= rm->base & 0x07;
+			if(rm->base >= 8)
+			{
+				rex |= 0x41;
+			}
+		}
+		else
+		{
+			modrm = 0x04; // rm == 4 == use SIB
 
-	if(wf & PNES_FLAG_N)
-	{
-		emit_sahf();
-		emit_and_r8_i8(x64_ah, 0x80);
-		emit_or_r8_r8(x64_p_reg, x64_ah);
-	}
-}
+			if(rm->base == 4)
+			{
+				// no sib with rsp base.
+				emit_failed();
+				return;
+			}
 
-static bool mov_r_i(u8 r, u8 imm)
-{
-	if(r >= 8)
-	{
-		printf("41 ");
-		r -= 8;
-	}
-	printf("%02X %02X\n", 0xB0 + r, imm);
-	return true;
-}
+			if(emit_no_reg == rm->base)
+			{
+				base = 5; // index*scale + 32-bit displacemnet
+				force_disp = true;
+			}
+			else if(5 == rm->base || 15 == rm->base)
+			{
+				modrm |= 0x80; // force non-zero displacement encoding or base is removed.
+				force_disp = true;
+			}
 
-static bool mov_r_r(u8 dst, u8 src)
-{
-	u8 rex = 0;
-	if(dst >= 8)
-	{
-		rex |= 0x41;
-		dst -= 8;
-	}
-	if(src >= 8)
-	{
-		rex |= 0x44;
-		src -= 8;
-	}
-	if(rex)
-	{
-		printf("%02X ", rex);
-	}
+			sib = base & 0x07;
+			if(base >= 8)
+			{
+				rex |= 0x41;
+			}
 
-	printf("%02X %02X\n", 0x88, 0xC0 | ((dst & 0x07) << 3) | (src & 0x07));
-	return true;
-}
+			sib |= (rm->index >> 3) & 0x07;
+			if(rm->index >= 8)
+			{
+				rex |= 0x42;
+			}
 
-static bool mov_m_i(u8 *ptr, u8 imm)
-{
-	// TODO XXX [rip+ptr]
-	u32 wrt_addr = (u32)(uptr)ptr;
-	printf("C6 05 %02X %02X %02X %02X %02X\n",
-		wrt_addr & 0xFF, (wrt_addr >> 8) & 0xFF, (wrt_addr >> 16) & 0xFF, (wrt_addr >> 24) & 0xFF,
-		imm);
-	return true;
-}
+			switch(rm->scale)
+			{
+				case 0:
+				case 1:
+					break;
+				case 2: sib |= 0x40; break;
+				case 4: sib |= 0x80; break;
+				case 8: sib |= 0xC0; break;
+				default:
+					emit_failed();
+					return;
+			}
 
-static bool mov_m_r(u8 *ptr, u8 reg)
-{
-	// TODO XXX [rip+ptr]
-	u32 wrt_addr = (u32)(uptr)ptr;
-	if(reg >= 8)
-	{
-		reg -= 8;
-		printf("44 ");
-	}
-	printf("88 %02X %02X %02X %02X %02X\n",
-		((reg & 7) << 3) | 0x05,
-		wrt_addr & 0xFF, (wrt_addr >> 8) & 0xFF, (wrt_addr >> 16) & 0xFF, (wrt_addr >> 24) & 0xFF);
-	return true;
-}
+			use_sib = true;
+		}
 
-static bool mov_r_m(u8 reg, u8 *ptr)
-{
-	u32 wrt_addr = (u32)(uptr)ptr;
-	if(reg >= 8)
-	{
-		reg -= 8;
-		printf("44 ");
-	}
-	printf("8a %02X %02X %02X %02X %02X\n",
-		(((reg & 7) << 3) | 0x05),
-		wrt_addr & 0xFF, (wrt_addr >> 8) & 0xFF, (wrt_addr >> 16) & 0xFF, (wrt_addr >> 24) & 0xFF);
-	return true;
-}
-
-static bool incdec_r(bool inc, u8 reg, u8 wf)
-{
-	clear_nz(wf);
-	if(reg >= 8)
-	{
-		reg -= 8;
-		printf("41 ");
-	}
-	printf("FE %02X\n", (inc ? 0xC0 : 0xC8) | (reg & 0x07));
-	update_nz(wf);
-	return true;
-}
-
-static bool inc_r(u8 reg, u8 wf)
-{
-	return incdec_r(true, reg, wf);
-}
-
-static bool dec_r(u8 reg, u8 wf)
-{
-	return incdec_r(false, reg, wf);
-}
-
-static bool add_r_i(u8 reg, u8 imm, u8 wf)
-{
-	bool rc = false;
-
-	if(0xFF == imm)
-	{
-		return dec_r(reg, wf);
-	}
-	else if(0x01 == imm)
-	{
-		return inc_r(reg, wf);
-	}
-
-	clear_nz(wf);
-
-	if(0 == reg) // al
-	{
-		rc = emit_add_al_i8(imm);
+		if(!force_disp)
+		{
+			if(0 == rm->disp)
+			{
+				modrm |= 0x00; // no displacement
+			}
+			else if(rm->disp <= 0x7f)
+			{
+				modrm |= 0x40; // u8 displacement
+			}
+			else
+			{
+				modrm |= 0x80; // u32 displacement
+			}
+		}
 	}
 	else
 	{
-		rc = emit_add_r8_i8(reg, imm);
+		if(base >= 8)
+		{
+			rex |= 0x41;
+		}
+		modrm |= 0xC0 | (base & 0x07);
 	}
+	
+	modrm |= ((reg_or_grp & 0x07) << 3);
 
-	if(rc)
+	if(0 == (EMIT_USE_GROUP & flags))
 	{
-		update_nz(wf);
+		if(reg_or_grp >= 8)
+		{
+			rex |= 0x44;
+		}
 	}
 
-	return rc;
+	if(rex)
+	{
+		emit_u8(rex);
+	}
+
+	if(EMIT_OP_EXT & flags)
+	{
+		emit_u8(0x0F);
+	}
+
+	emit_u8(op);
+	emit_u8(modrm);
+
+	if(use_sib)
+	{
+		emit_u8(sib);
+	}
+
+	if(force_disp)
+	{
+		emit_u32(rm->disp);
+	}
+	else
+	{
+		if(0x40 == (modrm & 0xC0))
+		{
+			emit_u8((u8)rm->disp);
+		}
+		else if(0x80 == (modrm & 0xC0))
+		{
+			emit_u32(rm->disp);
+		}
+	}
+
+	switch((flags >> 4) & 0x0F)
+	{
+		case 0: break;
+		case 1: emit_u8((u8)imm);	break;
+		case 2: emit_u16((u16)imm);	break;
+		case 4: emit_u32((u32)imm);	break;
+		case 8: emit_u64((u64)imm);	break;
+		default: emit_failed(); break;
+	}
+
+	emit_end();
 }
 
-static bool cmp_r_i(u8 reg, u8 imm)
+#define create_rm_r(name, r) \
+	rm_operand_t name; \
+	name.base = r;
+
+#define create_rm_bd(name, b, d) \
+	rm_operand_t name; \
+	name.base = b; \
+	name.index = emit_no_reg; \
+	name.scale = 0; \
+	name.disp = d;
+
+#define create_rm_b(name, b) create_rm_bd(name, b, 0)
+
+#include "gen_x64emit.h"
+
+static void emit_mov_r64_r64(u8 dst, u8 src)
 {
-	if(0 == reg)
+	create_rm_r(rm, src);
+	emit_enc_op(0x8B, dst, &rm, 0, EMIT_OPERAND_64);
+}
+
+static void emit_mov_r64_m64(u8 dst, const rm_operand_t *rm)
+{
+	emit_enc_op(0x8B, dst, rm, 0, EMIT_OPERAND_64);
+}
+
+static void emit_lea_r64_m64(u8 dst, const rm_operand_t *rm)
+{
+	emit_enc_op(0x8D, dst, rm, 0, EMIT_MEM | EMIT_OPERAND_64);
+}
+static void emit_setz_m8(const rm_operand_t *rm)
+{
+	emit_enc_op(0x94, 0, rm, 0, EMIT_MEM | EMIT_USE_GROUP | EMIT_OP_EXT);
+}
+
+static void emit_sets_m8(const rm_operand_t *rm)
+{
+	emit_enc_op(0x98, 0, rm, 0, EMIT_MEM | EMIT_USE_GROUP | EMIT_OP_EXT);
+}
+
+static void emit_setc_m8(const rm_operand_t *rm)
+{
+	emit_enc_op(0x92, 0, rm, 0, EMIT_MEM | EMIT_USE_GROUP | EMIT_OP_EXT);
+}
+
+static void emit_seto_m8(const rm_operand_t *rm)
+{
+	emit_enc_op(0x90, 0, rm, 0, EMIT_MEM | EMIT_USE_GROUP | EMIT_OP_EXT);
+}
+
+static void commit_nz(u8 flags)
+{
+	if(flags & PNES_FLAG_N)
 	{
-		printf("3C %02X\n", imm);
+		pnes_trap_assert(0 != (PNES_FLAG_N & pnes->x64_valid_flags), "N not defined???\n");
+		create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, N));
+		emit_setz_m8(&rm);
+	}
+
+	if(flags & PNES_FLAG_Z)
+	{
+		pnes_trap_assert(0 != (PNES_FLAG_Z & pnes->x64_valid_flags), "Z not defined???\n");
+		create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, Z));
+		emit_sets_m8(&rm);
+	}
+}
+
+static void commit_vc(u8 flags)
+{
+	if(flags & PNES_FLAG_C)
+	{
+		pnes_trap_assert(0 != (PNES_FLAG_C & pnes->x64_valid_flags), "Instruction must set C!\n");
+		create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, C));
+		emit_setc_m8(&rm);
+	}
+
+	if(flags & PNES_FLAG_V)
+	{
+		pnes_trap_assert(0 != (PNES_FLAG_V & pnes->x64_valid_flags), "Instruction must set V!\n");
+		create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, V));
+		emit_seto_m8(&rm);
+	}
+}
+
+static void reg_commit_flags(u8 reg, u8 flags)
+{
+	if(!flags)
+	{
+		return;
+	}
+
+	commit_vc(flags);
+	
+	if((PNES_FLAG_N | PNES_FLAG_Z) != (pnes->x64_valid_flags & (PNES_FLAG_N | PNES_FLAG_Z)))
+	{
+		emit_or_r8_r8(reg, reg);
+		pnes->x64_valid_flags = PNES_FLAG_N | PNES_FLAG_Z;
+	}
+
+	commit_nz(flags);
+}
+
+static void mem_commit_flags(const rm_operand_t *rm, u8 flags)
+{
+	if(!flags)
+	{
+		return;
+	}
+	
+	commit_vc(flags);
+
+	if((PNES_FLAG_N | PNES_FLAG_Z) != (pnes->x64_valid_flags & (PNES_FLAG_N | PNES_FLAG_Z)))
+	{
+		emit_cmp_m8_i8(rm, 0);
+		pnes->x64_valid_flags = PNES_FLAG_N | PNES_FLAG_Z;
+	}
+
+	commit_nz(flags);
+}
+
+typedef enum access_strategy
+{
+	access_pnes_offset,
+}
+access_strategy_t;
+
+static pnes_inline bool emit_memory_access(oper_t type, const il_operand_t *opr, bool write, u64 *access, access_strategy_t *strategy)
+{
+	(void)write;
+
+	if(oper_zpg == type)
+	{
+		pnes_trap_assert(opr->addr < 0x100, "wat??");
+
+		*strategy = access_pnes_offset;
+		*access = pnes_offsetof(pnes_state_t, ram) + opr->addr;
+
 		return true;
 	}
-
-	if(reg >= 8)
+	else if(oper_abs == type)
 	{
-		printf("41 ");
-		reg -= 8;
-	}
-
-	printf("80 %02X %02X\n", 0xF8 | (reg & 0x07), imm);
-	return true;
-}
-
-static bool adc_r_i(u8 reg, u8 imm)
-{
-	pnes_trap_assert(x64_a_reg == reg, "Impossible ADC against non-A reg?\n");
-	printf("14 %02X\n", imm);
-	return true;
-}
-
-static bool xor_r_i(u8 reg, u8 imm)
-{
-	pnes_trap_assert(x64_a_reg == reg, "Impossible ADC against non-A reg?\n");
-	printf("34 %02X\n", imm);
-	return true;
-}
-
-typedef bool (*enc_nomem)(u8, u8, u8);
-typedef bool (*enc_dstmem)(u8 *, u8, u8);
-typedef bool (*enc_srcmem)(u8, u8 *, u8);
-
-static bool encode_x64(const instruction_t *p,
-	enc_nomem enc_r_i, enc_nomem enc_r_r,
-	enc_dstmem enc_m_i, enc_dstmem enc_m_r,
-	enc_srcmem enc_r_m)
-{
-	const il_operand_t * const dst = p->operand + 0;
-	const il_operand_t * const src = p->operand + 1;
-
-	u8 wflags = p->org_op->wflags;
-
-	if(il_oper_imm == src->type)
-	{
-		if(is_gpr(dst->type))
+		if(opr->addr < 0x2000)
 		{
-			return enc_r_i ? enc_r_i(to_x64reg(dst->type), src->immidiate, wflags) : false;
-		}
-	}
-	else if(il_oper_mem == src->type)
-	{
-		page_entry_t * const pe = pnes.page_table[PT_IDX(dst->addr)];
+			//
+			// Calculate offset to byte inside the ram section and return it as pointer
+			//
+			*strategy = access_pnes_offset;
+			*access = pnes_offsetof(pnes_state_t, ram) + (opr->addr & 0x7FF);
 
-		if(PAGE_FLAG_JIT_DIRECT_READ & pe->header.flags)
-		{
-			u8 *target = pe->data + PT_OFF(src->addr);
-
-			if(is_gpr(dst->type))
-			{
-				return enc_r_m ? enc_r_m(to_x64reg(dst->type), target, wflags) : false;
-			}
+			return true;
 		}
+		//
+		// TODO : Rom and IO
+		//
 	}
-	else if(is_gpr_or_sp(src->type) && is_gpr_or_sp(dst->type))
+	else if((oper_abs_x == type)
+		 || (oper_abs_y == type))
 	{
-		return enc_r_r ? enc_r_r(to_x64reg(dst->type), to_x64reg(src->type), wflags) : false;
+		////
+		//// Address is computed as:
+		//// *((u16 *)addr) + x,y with carry
+		////
+		//if(opr->addr < 0x2000)
+		//{
+		//	u16 addr = opr->addr & 0x7FF;
+		//	//
+		//	// Silly optimization...
+		//	//
+		//	if(addr > 0x700)
+		//	{
+		//		//
+		//		// If we are at the last RAM page, since the add is with carry we might overlap out of bounds if x or y is high enough.
+		//		// Consider 0x701 + 0xFF == 0x800.
+		//		// For this reason, 
+		//		//
+		//	}
+		//	else
+		//	{
+		//		emit_movzx_reg64_mem16()
+		//	}
+		//	//
+		//	// 0x7F1
+		//	//
+		//}
 	}
-	else if(il_oper_mem == dst->type)
+	else if((oper_zpg_x == type)
+		 || (oper_zpg_y == type)
+		 || (oper_ind_x == type))
 	{
-		page_entry_t * const pe = pnes.page_table[PT_IDX(dst->addr)];
+		//pnes_trap_assert(opr->addr < 0x100, "wat??")
 
-		if(PAGE_FLAG_JIT_DIRECT_WRITE & pe->header.flags)
-		{
-			u8 *target = pe->data + PT_OFF(dst->addr);
-			if(is_gpr(src->type))
-			{
-				return enc_m_r ? enc_m_r(target, to_x64reg(src->type), wflags) : false;
-			}
-			else if(il_oper_imm == src->type)
-			{
-				return enc_m_i ? enc_m_i(target, src->immidiate, wflags) : false;
-			}
-		}
+		//emit_lea64_reg_mem(clobber1_reg, pnes_reg, pnes_offsetof(pnes_state_t, ram) + opr->addr);
+		//emit_add8_reg_reg(clobber1_reg, (oper_zpg_y == opr->native_type) ? y_reg : x_reg);
+
+		//if(oper_ind_x == opr->native_type)
+		//{
+		//	// addr clobber1_reg, dereference it (Could be anywhere????)
+		//}
+		//else
+		//{
+		//	emit_mov8_reg_mem(clobber0_reg, clobber1_reg, 0);
+		//}
+
+		//*strategy = PNES_MAS_REG_C0C1;
+
+		//return 0;
 	}
+	else if(oper_ind == type)
+	{
+		//u16 addr = opr->addr;
+
+		//if(addr < 0x2000)
+		//{
+		//	addr &= 0x7FF;
+		//	if(0xFF != (addr & 0xFF))
+		//	{
+		//		// read 16-bit directly from ram
+		//	}
+		//	else
+		//	{
+		//		// overlap situation (no carry)
+		//	}
+		//}
+		//// else? :(
+	}
+	else if(oper_ind_y == type)
+	{
+		// pnes_offsetof(pnes_state_t, ram) + (opr->addr & 0x7FF);
+	}
+
 	return false;
 }
 
-static bool nop(const instruction_t *p)
+typedef void (*enc_nomem)(u8, u8);
+typedef void (*enc_nomem)(u8, u8);
+typedef void (*enc_dstmem)(const rm_operand_t *rm, u8);
+typedef void (*enc_srcmem)(u8, const rm_operand_t *rm);
+typedef void (*enc_after)(void);
+
+static bool encode_many(const instruction_t *p, enc_nomem enc_r_i, enc_nomem enc_r_r, enc_srcmem enc_r_m, enc_dstmem enc_m_r, enc_dstmem enc_m_i, enc_after after)
 {
-	pnes_trap_assert(il_oper_none == p->operand[0].type, "NOP cant have operands?\n");
-	printf("90\n");
+	access_strategy_t as;
+	u64 access;
+
+	const il_operand_t * const dst = p->operand + 0;
+	const il_operand_t * const src = p->operand + 1;
+
+	if(il_oper_mem == dst->type)
+	{
+		if(!emit_memory_access(p->org_op->oper, dst, false, &access, &as))
+		{
+			return false;
+		}
+
+		if(access_pnes_offset == as)
+		{
+			create_rm_bd(rm, pnes_reg, (u32)access);
+
+			if(is_gpr(src->type))
+			{
+				enc_m_r(&rm, to_x64reg(src->type));
+				after();
+			}
+			else if(il_oper_imm == src->type)
+			{
+				enc_m_i(&rm, src->immidiate);
+				after();
+			}
+			else
+			{
+				return false;
+			}
+			
+			mem_commit_flags(&rm, p->commit_flags);
+			return true;
+		}
+		else
+		{
+			return false;
+		}
+	}
+	else
+	{
+		pnes_trap_assert(is_gpr_or_sp(dst->type), "What is this dest opr...?\n");
+
+		if(is_gpr_or_sp(src->type))
+		{
+			pnes_trap_assert(NULL != enc_r_r, "Missing encoder (r <- r)...\n");
+
+			enc_r_r(to_x64reg(dst->type), to_x64reg(src->type));
+			after();
+			reg_commit_flags(to_x64reg(dst->type), p->commit_flags);
+
+			return true;
+		}
+		else if(il_oper_imm == src->type)
+		{
+			pnes_trap_assert(NULL != enc_r_i, "Missing encoder (r <- i)\n");
+
+			enc_r_i(to_x64reg(dst->type), src->immidiate);
+			after();
+			reg_commit_flags(to_x64reg(dst->type), p->commit_flags);
+
+			return true;
+		}
+		else if(il_oper_mem == src->type)
+		{
+			if(!emit_memory_access(p->org_op->oper, src, false, &access, &as))
+			{
+				return false;
+			}
+
+			if(access_pnes_offset == as)
+			{
+				create_rm_bd(rm, pnes_reg, (u32)access);
+
+				if(is_gpr(dst->type))
+				{
+					enc_r_m(to_x64reg(dst->type), &rm);
+					after();
+					reg_commit_flags(to_x64reg(dst->type), p->commit_flags);
+				}
+				else
+				{
+					return false;
+				}
+				return true;
+			}
+		}
+	}
+
+	return false;
+}
+
+static bool write_op_cflag(const instruction_t *p)
+{
+	pnes_trap_assert(0 != p->commit_flags, "No flags to clear\n"); // todo make sure its just one?
+	// mov u8 [pnes+D], 0
+	create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, D));
+	emit_mov_m8_i8(&rm, 0);
 	return true;
 }
 
-static bool encode_x64_ccend(const instruction_t *p)
+static void after_nop(void)
 {
-	u32 on_branch = p->operand[0].addr;
-	u32 on_no_branch = p->operand[1].addr;
+	pnes->x64_valid_flags = 0;
+}
 
-	uint8_t dest_reg = x64_clobber1_reg;
-	uint8_t cond_reg = x64_clobber0_reg;
+static bool write_op_move(const instruction_t *p)
+{
+	return encode_many(p, emit_mov_r8_i8, emit_mov_r8_r8, emit_mov_r8_m8, emit_mov_m8_r8, emit_mov_m8_i8, after_nop);
+}
 
-	uint8_t cmov_rex = 0;
+static void after_add(void)
+{
+	pnes->x64_valid_flags = PNES_FLAG_N | PNES_FLAG_Z;
+}
 
-	if(cond_reg >= 8)
-	{
-		printf("41 ");
-		cond_reg -= 8;
-		cmov_rex |= 0x41;
-	}
+static bool write_op_add(const instruction_t *p)
+{
+	return encode_many(p, emit_add_r8_i8, emit_add_r8_r8, emit_add_r8_m8, emit_add_m8_r8, emit_add_m8_i8, after_add);
+}
 
-	printf("%02X %02X %02X %02X %02X\n", 
-		0xB8 + cond_reg, 
-		on_branch & 0xFF, (on_branch >> 8) & 0xFF,
-		(on_branch >> 16) & 0xFF, (on_branch >> 24) & 0xFF);
+static void after_cmp(void)
+{
+	pnes->x64_valid_flags = PNES_FLAG_N | PNES_FLAG_Z | PNES_FLAG_C;
+}
 
-	if(dest_reg >= 8)
-	{
-		printf("41 ");
-		dest_reg -= 8;
-		cmov_rex |= 0x44;
-	}
+static bool write_op_cmp(const instruction_t *p)
+{
+	return encode_many(p, emit_cmp_r8_i8, emit_cmp_r8_r8, emit_cmp_r8_m8, emit_cmp_m8_r8, emit_cmp_m8_i8, after_cmp);
+}
 
-	printf("%02X %02X %02X %02X %02X\n",
-		0xB8 + dest_reg,
-		on_no_branch & 0xFF, (on_no_branch >> 8) & 0xFF,
-		(on_no_branch >> 16) & 0xFF, (on_no_branch >> 24) & 0xFF);
+extern void bcc_epilogue_bne(void);
+extern void bcc_epilogue_beq(void);
+extern void bcc_epilogue_bcc(void);
+extern void bcc_epilogue_bcs(void);
+extern void bcc_epilogue_bpl(void);
+extern void bcc_epilogue_bmi(void);
+extern void bcc_epilogue_bvc(void);
+extern void bcc_epilogue_bvs(void);
 
-	uint8_t cmov_opcode;
+extern const u32 bcc_epilogue_size;
+
+static bool write_cc_end(const instruction_t *p)
+{
+	const u8 *code;
+	u8 buf[0x200];
+
+	pnes_trap_assert(bcc_epilogue_size < sizeof(buf), "Increase buf...");
 
 	switch(p->org_op->mnem)
 	{
-		case mnem_bcc:
-			cmov_opcode = 0x43; // CMOVAE
-			break;
-		case mnem_bcs:
-			cmov_opcode = 0x42; // CMOVB
-			break;
-		case mnem_beq:
-			cmov_opcode = 0x44; // CMOVZ
-			break;
-		case mnem_bmi:
-			cmov_opcode = 0x48; // CMOVS
-			break;
-		case mnem_bne:
-			cmov_opcode = 0x45; // CMOVNZ
-			break;
-		case mnem_bpl:
-			cmov_opcode = 0x49; // CMOVNS
-			break;
-		case mnem_bvc:
-			cmov_opcode = 0x41; // CMOVNO
-			break;
-		case mnem_bvs:
-			cmov_opcode = 0x40; // CMOVO
-			break;
-		default:
-			pnes_fatal("Impossible CMOV\n");
-			return false;
+		case mnem_bne: code = (void *)bcc_epilogue_bne; break;
+		case mnem_beq: code = (void *)bcc_epilogue_beq; break;
+		case mnem_bcc: code = (void *)bcc_epilogue_bcc; break;
+		case mnem_bcs: code = (void *)bcc_epilogue_bcs; break;
+		case mnem_bpl: code = (void *)bcc_epilogue_bpl; break;
+		case mnem_bmi: code = (void *)bcc_epilogue_bmi; break;
+		case mnem_bvc: code = (void *)bcc_epilogue_bvc; break;
+		case mnem_bvs: code = (void *)bcc_epilogue_bvs; break;
+		default: return false;
 	}
+	
+	memcpy(buf, code, bcc_epilogue_size);
 
-	if(0 != cmov_rex)
-	{
-		printf("%02X ", cmov_rex);
-	}
-	printf("0F %02X %02X\n", cmov_opcode, 
-		(0xC0 | ((dest_reg & 0x07) << 3) | (cond_reg & 0x03)));
-	// MOV [pnes.pc], reg
-	// JMP jit_exec
+	u32 *branch_taken = (u32 *)(buf + 1);
+	u32 *branch_skipped = (u32 *)(buf + 5 + 1);
+
+	pnes_trap_assert(*branch_taken == 0xB00BFACE, "bcc template - first marker missing");
+	pnes_trap_assert(*branch_skipped == 0xB00BFACE, "bcc template - second marker missing");
+
+	*branch_taken = (p->operand->addr == p->org_addr) ? 0xFFFFFFFF : p->operand->addr;
+	*branch_skipped = p->org_addr + 2;
+
+	emit_bytes(buf, bcc_epilogue_size);
+
 	return true;
 }
 
@@ -441,25 +737,29 @@ bool jit_assemble_block(block_t *b)
 {
 	u32 i;
 	const instruction_t *p = b->instr;
+
 	for(i = 0; i < b->num_instr; ++i)
 	{
 		bool rc = true;
 		switch(p->operation)
 		{
 			case op_cflag:
-				// TODO : Track what flags to set.
+				rc = write_op_cflag(p);
 				break;
+			/*
 			case op_sflag:
 				break;
+			*/
 			case op_add:
-				rc = encode_x64(p, add_r_i, NULL, NULL, NULL, NULL);
+				rc = write_op_add(p);
 				break;
 			case op_move:
-				rc = encode_x64(p, mov_r_i, mov_r_r, mov_m_i, mov_m_r, mov_r_m);
+				rc = write_op_move(p);
 				break;
 			case op_cmp:
-				rc = encode_x64(p, cmp_r_i, NULL, NULL, NULL, NULL);
+				rc = write_op_cmp(p);
 				break;
+			/*
 			case op_adc:
 				rc = encode_x64(p, adc_r_i, NULL, NULL, NULL, NULL);
 				break;
@@ -469,8 +769,9 @@ bool jit_assemble_block(block_t *b)
 			case op_nop:
 				rc = nop(p);
 				break;
+			*/
 			case op_ccend:
-				rc = encode_x64_ccend(p);
+				rc = write_cc_end(p);
 				break;
 			default:
 				pnes_fatal("Unsupported operation: 0x%02X\n", p->operation);

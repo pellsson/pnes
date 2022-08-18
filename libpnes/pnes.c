@@ -1,3 +1,3 @@
 #include "pnes.h"
 
-pnes_state_t pnes = {0};
+pnes_state_t *pnes = NULL;

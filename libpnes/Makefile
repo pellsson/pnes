@@ -1,12 +1,10 @@
-SOURCES=pnes.c decode.c emulator.c joy.c apu.c ppu.c cart.c jit.c jit_alloc.c
-SOURCES+=jit_build_x64.c
+SOURCES=pnes.c decode.c emulator.c joy.c apu.c ppu.c cart.c jit.c jit_alloc.c mapper.c
+SOURCES+=jit_build_x64.c jit_exec_x64.asm
 
 include make.platform
 
 # Objects
 OBJDIR=obj
-
-CFLAGS+=$(DEFINES)
 
 ifneq ($(verbose),yes)
 	V=@
@@ -15,14 +13,13 @@ else
 endif
 
 OBJECTS:=$(foreach file, $(SOURCES), $(OBJDIR)/$(basename $(file))$(OBJEXT))
-$(info$(OBJECTS))
 
 .PHONY: all
 .PHONY: clean
 
 # Targets
 
-all: $(TESTBIN) $(LIBPNES)
+all: $(LIBPNES) $(TESTBIN)
 	@echo Test binary successfully built.
 
 $(TESTBIN): $(LIBPNES) $(OBJDIR)/test$(OBJEXT)
@@ -66,6 +63,10 @@ $(LIBPNES): $(OBJDIR) $(OBJECTS)
 $(OBJDIR)/%$(OBJEXT): %.c
 	@echo Compiling $<
 	$(V)$(CC) $(CFLAGS) $(GENDEPS) $< $(COUT)$@ -c
+
+$(OBJDIR)/%$(OBJEXT): asm/%.asm
+	@echo Assembling $<
+	$(V)$(AS) $(AFLAGS) $< -o $@
 
 -include $(OBJDIR)/*.d
 

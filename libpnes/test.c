@@ -57,17 +57,19 @@ static u8 *test_image;
 static size_t test_size;
 static u64 tested_instructions = 0;
 
+extern bool jit_translate_at(u16 addr);
+
 static int run_test()
 {
-	u16 pc_old = pnes.pc;
+	u16 pc_old = pnes->pc;
 	for(;;)
 	{
 #if 0
 		decode_t d;
 		emu_dump();
-		if(!decode_at(&d, pnes.pc))
+		if(!decode_at(&d, pnes->pc))
 		{
-			pnes_errorf("Unable to decode at %04X\n", pnes.pc);
+			pnes_errorf("Unable to decode at %04X\n", pnes->pc);
 			return 99;
 		}
 #endif
@@ -75,32 +77,37 @@ static int run_test()
 		if(d.operand.as_u16 == d.addr &&
 			(oper_jmp == d.op->oper || oper_rel == d.op->oper))
 		{
-			printf("%04X %04X %04X\n", pnes.pc, d.operand.as_u16, d.addr);
-			pnes_errorf("TEST FAILED: Trapped at 0x%04X\n", pnes.pc);
+			printf("%04X %04X %04X\n", pnes->pc, d.operand.as_u16, d.addr);
+			pnes_errorf("TEST FAILED: Trapped at 0x%04X\n", pnes->pc);
 			return 100;
 		}
 		*/
-
-		jit_translate_at(pnes.pc);
-		exit(0);
-		// if(!jit_exec(pnes.pc))
+#if 1
+		jit_translate_at(pnes->pc);
+		if(pnes->pc != 1234)
 		{
-			emu_step();
+			exit(0);
+		}
+		// if(!jit_exec(pnes->pc))
+#endif
+		{
+			// emu_dump();
+			// emu_step();
 			++tested_instructions;
 		}
 
-		if(pnes.pc == pc_old)
+		if(pnes->pc == pc_old)
 		{
-			if(0xAF6D == pnes.pc)
+			if(0xAF6D == pnes->pc)
 			{
-				pnes_logf("Test successful. Stats: %lld instructions, %lld cycles, %lld frames!\n", (long long)tested_instructions, (long long)pnes.cpu_cycles, (long long)pnes.cpu_cycles/29780);
+				pnes_logf("Test successful. Stats: %lld instructions, %lld cycles, %lld frames!\n", (long long)tested_instructions, (long long)pnes->cpu_cycles, (long long)pnes->cpu_cycles/29780);
 				break;
 			}
 
-			pnes_errorf("TEST FAILED: Trapped at 0x%04X\n", pnes.pc);
+			pnes_errorf("TEST FAILED: Trapped at 0x%04X\n", pnes->pc);
 			return 100;
 		}
-		pc_old = pnes.pc;
+		pc_old = pnes->pc;
 	}
 	return 0;
 }
@@ -108,8 +115,8 @@ static int run_test()
 int main()
 {
 	int rc;
-		
-	test_image = read_file("test_data/6502_functional_test.bin", &test_size);
+
+	test_image = read_file("A:\\code\\pnes\\libpnes\\test_data\\6502_functional_test.bin", &test_size);
 
 	if(!test_image)
 	{
@@ -117,28 +124,20 @@ int main()
 		return 123;
 	}
 
-	pnes.prg_bank = 0;
-	pnes.num_prg_banks = 1;
-
-	pnes.jit_pages = calloc(1, sizeof(*pnes.jit_pages) * ((u32)pnes.num_prg_banks) * 0x8000);
-
 	emu_init();
+
+	memcpy(pnes->rom, test_image + 0x400, test_size - 0x400);
+	for(int i = 0; i < 6; ++i)
+	{
+		mapper_write_u8((u16)(0xFFFA + i), *(test_image + (test_size - 6) + i));
+	}
 
 	for(int i = 0; i < 16; ++i)
 	{
-		for(int x = 0; x < (0x8000 / PNES_PAGE_SIZE); ++x)
-		{
-			pnes.page_table[PT_IDX(0x8000) + x] = 
-				calloc(1, sizeof(page_entry_t));
-			memcpy(pnes.page_table[PT_IDX(0x8000) + x]->data, 
-				test_image + 0x400 + (0x400 * x), 0x400);
-		}
-
-		memcpy(pnes.page_table[PT_IDX(0xFFFA)]->data, (test_image + test_size) - 0x400, 0x400);
-		memcpy(pnes.page_table[0]->data, test_image, 0x400);
+		memcpy(pnes->ram, test_image, 0x400);
 		
 		emu_power();
-		pnes.pc = 0x8000;
+		pnes->pc = 0x8000;
 
 		rc = run_test();
 		if(0 != rc)

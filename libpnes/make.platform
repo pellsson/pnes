@@ -8,6 +8,7 @@ ifeq ($(platform),windows)
 	RM=erase
 	MKDIR=mkdir
 	PYTHON=py # Fuck is up with this...?
+	AS=tools\\yasm-1.3.0-win64.exe
 	AR=lib.exe
 	# Tool-flags
 	RMFLAGS=/F /Q
@@ -15,19 +16,22 @@ ifeq ($(platform),windows)
 	ARFLAGS=/NOLOGO
 	AROUT=/OUT:
 	# Compiler flags
+	AFLAGS=-DPNES_WIN -p nasm -f win64 -m amd64
 	GENDEPS=
 	COUT=/Fo
 	OBJEXT=.obj
-	CFLAGS+=/W4 /wd4201 /WX /nologo /D_CRT_SECURE_NO_WARNINGS
+	CFLAGS+=/W4 /wd4201 /WX /nologo /D_CRT_SECURE_NO_WARNINGS /DPNES_WIN
+	# warning C4200: nonstandard extension used: zero-sized array in struct/union
+	CFLAGS+=/wd4200
 	LDFLAGS=/NOLOGO user32.lib
 	ifeq ($(debug),yes)
-		CFLAGS+=/Od /Zi
+		CFLAGS+=/Od /Zi /DPNES_DEBUG
 		LDFLAGS+=/DEBUG
+		AFLAGS+=-DPNES_DEBUG
 	else
 		CFLAGS+=/O2
 	endif
 	LDOUT=/OUT:
-	DEFINES=/DPNES_WIN
 else
 	# Lib name
 	LIBPNES=libpnes.a
@@ -37,23 +41,25 @@ else
 	MKDIR=mkdir
 	PYTHON=python
 	AR=ar
+	AS=yasm
 	# Tool-flags
 	RMFLAGS=-rf
 	MKDIRFLAGS=-p
 	ARFLAGS=-crs
 	AROUT=
 	# Compiler flags
+	CFLAGS+=-DPNES_LNX -Wall -Wextra
+	AFLAGS=-DPNES_LNX -p nasm -f elf64 -m amd64
 	GENDEPS=-MD -MF $(OBJDIR)/$<.d
 	COUT=-o
 	OBJEXT=.o
-	CFLAGS+=-Wall -Wextra
 	ifeq ($(debug),yes)
-		CFLAGS+=-O0 -g
+		CFLAGS+=-O0 -g -DPNES_DEBUG
+		AFLAGS+=-DPNES_DEBUG
 	else
 		CFLAGS+=-O3
 	endif
 	LD=$(CC)
 	LDOUT=-o
 	LDFLAGS=-L. -lpnes -lc
-	DEFINES=-DPNES_LNX
 endif

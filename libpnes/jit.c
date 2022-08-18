@@ -56,6 +56,7 @@ void dump_block(const block_t *b)
 		for(il_oper_type_t reg = il_oper_a; reg < il_oper_num_regs; ++reg)
 		{
 			const il_regcontent_t *r = inst->state.reg + reg;
+#ifndef PNES_WIN
 			if(il_regstate_unchanged == r->state)
 			{
 				printf("\x1b[91m");
@@ -68,10 +69,14 @@ void dump_block(const block_t *b)
 			{
 				printf("\x1b[92m");
 			}
+#endif
 			printf_cols(7, "%s:%s:%02X", oper_to_name[reg], state_to_name[r->state], r->value);
 		}
-
+#ifndef PNES_WIN
 		printf("\x1b[0m\n");
+#else
+		printf("\n");
+#endif
 		++inst;
 	}
 
@@ -185,6 +190,7 @@ static void add_instruction(block_t **block, il_op_t op,
 	p->operand[1].type = src_type;
 	p->operand[1].value = src;
 	p->org_op = d->op;
+	p->commit_flags = d->op->wflags;
 	memcpy(&p->state, cs, sizeof(p->state));
 
 	++b->num_instr;
@@ -490,6 +496,8 @@ static void add_shift_instruction(block_t **b, il_cpustate_t *cs, const decode_t
 	add_instruction(b, opcode, dst.type, dst.value, il_oper_none, 0, d, cs);
 }
 
+#include <windows.h>
+
 bool jit_translate_at(u16 addr)
 {
 	bool success = false;
@@ -504,7 +512,7 @@ bool jit_translate_at(u16 addr)
 		decode_t d;
 		if(!decode_at(&d, addr))
 		{
-			pnes_errorf("Unable to translate at %04x:%04X\n", pnes.prg_bank, addr);
+			pnes_errorf("Unable to translate at %04x:%04X\n", pnes->addr_to_bank_id[addr >> BANK_ADDR_SHIFT], addr);
 			goto cleanup;
 		}
 		//
@@ -523,6 +531,8 @@ bool jit_translate_at(u16 addr)
 			break;
 			case mnem_plp:
 			{
+				// TODO XXX - Not technically true if they were pushed in this block (and unmodified).
+				//            But we need to expand tracking to memory & stack then.
 				set_dirty_nz(&cs);
 				set_dirty_cv(&cs);
 				add_instruction(&b, op_pop, il_oper_p, 0, il_oper_none, 0, &d, &cs);

@@ -72,7 +72,6 @@ typedef struct il_cpustate
 }
 il_cpustate_t;
 
-
 typedef struct il_operand
 {
 	il_oper_type_t type;
@@ -96,6 +95,7 @@ typedef struct instruction
 	il_op_t operation;
 	il_operand_t operand[2];
 	il_cpustate_t state;
+	u8 commit_flags;
 	const opcode_t *org_op;
 }
 instruction_t;
@@ -110,7 +110,6 @@ block_t;
 
 void *jit_alloc(u32 n);
 bool jit_assemble_block(block_t *b);
-
 
 #endif // __JIT_PRIVATE_H_DEF__
 
