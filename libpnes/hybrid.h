@@ -12,4 +12,11 @@
 #define PNES_STRUCT_P(type, name)		type *name;
 #define PNES_STRUCT_P_N(type, name, N)	type *name[N];
 
+// TODO define only if we are targetting x64
+#if PNES_X64
+	#define PNES_STRUCT_V_X64(a, b) PNES_STRUCT_V(a, b)
+#else
+	#define PNES_STRUCT_V_X64(a, b)
+#endif
+
 #endif // __PNES_GENERICS_H_DEF__

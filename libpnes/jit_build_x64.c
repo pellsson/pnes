@@ -3,6 +3,8 @@
 
 #include <stdlib.h>
 
+#include "jit_emit.h"
+
 #define is_gpr(x) ((x) >= il_oper_a && (x) <= il_oper_y)
 #define is_gpr_or_sp(x) ((x) >= il_oper_a && (x) <= il_oper_sp)
 
@@ -46,66 +48,6 @@ static u8 to_x64reg(il_oper_type_t r)
 	}
 
 	pnes_fatal("Impossible register\n");
-}
-
-static u16 swap_u16(u16 n)
-{
-#ifdef PNES_WIN
-	return (u16)_byteswap_ushort((unsigned short)n);
-#else
-	#error write me!
-#endif
-}
-
-static u32 swap_u32(u32 n)
-{
-#ifdef PNES_WIN
-	return (u32)_byteswap_ulong((unsigned long)n);
-#else
-	#error write me!
-#endif
-}
-
-static u64 swap_u64(u64 n)
-{
-#ifdef PNES_WIN
-	return (u64)_byteswap_uint64(n);
-#else
-	#error write me!
-#endif
-}
-
-static void emit_bytes(const u8 *p, u32 n)
-{
-	for(u32 i = 0; i < n; ++i)
-	{
-		printf("%02X\n", p[i]);
-	}
-}
-
-static void emit_u8(u8 v)
-{
-	printf("%02X ", v);
-}
-
-static void emit_u16(u16 v)
-{
-	printf("%04X ", swap_u16(v));
-}
-
-static void emit_u32(u32 v)
-{
-	printf("%08X ", swap_u32(v));
-}
-
-static void emit_u64(u64 v)
-{
-	printf("%llX ", swap_u64(v));
-}
-
-static void emit_end(void)
-{
-	printf("\n");
 }
 
 typedef struct rm_operand
@@ -309,8 +251,6 @@ static void emit_enc_op(u8 op, u8 reg_or_grp, const rm_operand_t *rm, u64 imm, e
 		case 8: emit_u64((u64)imm);	break;
 		default: emit_failed(); break;
 	}
-
-	emit_end();
 }
 
 #define create_rm_r(name, r) \
@@ -326,7 +266,7 @@ static void emit_enc_op(u8 op, u8 reg_or_grp, const rm_operand_t *rm, u64 imm, e
 
 #define create_rm_b(name, b) create_rm_bd(name, b, 0)
 
-#include "gen_x64emit.h"
+#include "gen_emit_x64.h"
 
 static void emit_mov_r64_r64(u8 dst, u8 src)
 {
@@ -367,14 +307,14 @@ static void commit_nz(u8 flags)
 {
 	if(flags & PNES_FLAG_N)
 	{
-		pnes_trap_assert(0 != (PNES_FLAG_N & pnes->x64_valid_flags), "N not defined???\n");
+		pnes_trap_assert(0 != (PNES_FLAG_N & pnes->valid_flags), "N not defined???\n");
 		create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, N));
 		emit_setz_m8(&rm);
 	}
 
 	if(flags & PNES_FLAG_Z)
 	{
-		pnes_trap_assert(0 != (PNES_FLAG_Z & pnes->x64_valid_flags), "Z not defined???\n");
+		pnes_trap_assert(0 != (PNES_FLAG_Z & pnes->valid_flags), "Z not defined???\n");
 		create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, Z));
 		emit_sets_m8(&rm);
 	}
@@ -384,14 +324,14 @@ static void commit_vc(u8 flags)
 {
 	if(flags & PNES_FLAG_C)
 	{
-		pnes_trap_assert(0 != (PNES_FLAG_C & pnes->x64_valid_flags), "Instruction must set C!\n");
+		pnes_trap_assert(0 != (PNES_FLAG_C & pnes->valid_flags), "Instruction must set C!\n");
 		create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, C));
 		emit_setc_m8(&rm);
 	}
 
 	if(flags & PNES_FLAG_V)
 	{
-		pnes_trap_assert(0 != (PNES_FLAG_V & pnes->x64_valid_flags), "Instruction must set V!\n");
+		pnes_trap_assert(0 != (PNES_FLAG_V & pnes->valid_flags), "Instruction must set V!\n");
 		create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, V));
 		emit_seto_m8(&rm);
 	}
@@ -406,10 +346,10 @@ static void reg_commit_flags(u8 reg, u8 flags)
 
 	commit_vc(flags);
 	
-	if((PNES_FLAG_N | PNES_FLAG_Z) != (pnes->x64_valid_flags & (PNES_FLAG_N | PNES_FLAG_Z)))
+	if((PNES_FLAG_N | PNES_FLAG_Z) != (pnes->valid_flags & (PNES_FLAG_N | PNES_FLAG_Z)))
 	{
 		emit_or_r8_r8(reg, reg);
-		pnes->x64_valid_flags = PNES_FLAG_N | PNES_FLAG_Z;
+		pnes->valid_flags = PNES_FLAG_N | PNES_FLAG_Z;
 	}
 
 	commit_nz(flags);
@@ -424,10 +364,10 @@ static void mem_commit_flags(const rm_operand_t *rm, u8 flags)
 	
 	commit_vc(flags);
 
-	if((PNES_FLAG_N | PNES_FLAG_Z) != (pnes->x64_valid_flags & (PNES_FLAG_N | PNES_FLAG_Z)))
+	if((PNES_FLAG_N | PNES_FLAG_Z) != (pnes->valid_flags & (PNES_FLAG_N | PNES_FLAG_Z)))
 	{
 		emit_cmp_m8_i8(rm, 0);
-		pnes->x64_valid_flags = PNES_FLAG_N | PNES_FLAG_Z;
+		pnes->valid_flags = PNES_FLAG_N | PNES_FLAG_Z;
 	}
 
 	commit_nz(flags);
@@ -658,7 +598,7 @@ static bool write_op_cflag(const instruction_t *p)
 
 static void after_nop(void)
 {
-	pnes->x64_valid_flags = 0;
+	pnes->valid_flags = 0;
 }
 
 static bool write_op_move(const instruction_t *p)
@@ -668,7 +608,7 @@ static bool write_op_move(const instruction_t *p)
 
 static void after_add(void)
 {
-	pnes->x64_valid_flags = PNES_FLAG_N | PNES_FLAG_Z;
+	pnes->valid_flags = PNES_FLAG_N | PNES_FLAG_Z;
 }
 
 static bool write_op_add(const instruction_t *p)
@@ -678,7 +618,7 @@ static bool write_op_add(const instruction_t *p)
 
 static void after_cmp(void)
 {
-	pnes->x64_valid_flags = PNES_FLAG_N | PNES_FLAG_Z | PNES_FLAG_C;
+	pnes->valid_flags = PNES_FLAG_N | PNES_FLAG_Z | PNES_FLAG_C;
 }
 
 static bool write_op_cmp(const instruction_t *p)
@@ -733,14 +673,76 @@ static bool write_cc_end(const instruction_t *p)
 	return true;
 }
 
-bool jit_assemble_block(block_t *b)
+void jit_prologue(void);
+void jit_prologue_end(void);
+
+static void write_prologue(void)
+{
+	const u8 * const start = (u8 *)jit_prologue;
+	const u8 * const end = (u8 *)jit_prologue_end;
+
+	u32 size = (u32)(end - start);
+
+	emit_bytes(start, size);
+}
+
+static jit_page_t *insert_jit_block(const block_t *b, u8 *code)
+{
+	pnes_trap_assert(b->addr >= 0x8000, "out of bounds...");
+	u16 offset = (b->addr - 0x8000);
+
+	jit_page_t *page = malloc(sizeof(jit_page_t));
+
+	if(NULL == page)
+	{
+		return NULL;
+	}
+
+	memset(page, 0, sizeof(*page));
+
+	page->addr = b->addr;
+	page->code = code; // const?
+	page->cycles = 0x1337;
+	page->flags = 0;
+
+	pnes->jit_cache[b->addr] = code;
+
+	jit_page_t **find = &pnes->jit_pages[JIT_PAGE_INDEX(b->bank_id, offset)];
+
+	for(;;)
+	{
+		if(NULL == *find)
+		{
+			*find = page;
+			break;
+		}
+
+		find = (jit_page_t **)&(*find)->next;
+	}
+
+	return page;
+}
+
+jit_page_t *jit_assemble_block(block_t *b)
 {
 	u32 i;
 	const instruction_t *p = b->instr;
 
+	pnes_trap_assert(0 != b->num_instr, "Nah?? Or?? Wat???");
+
+	emit_new_block();
+	write_prologue();
+	
 	for(i = 0; i < b->num_instr; ++i)
 	{
 		bool rc = true;
+
+		if(pnes->emitter.error)
+		{
+			pnes_fatal("Emitter errored: %d\n", pnes->emitter.error);
+			return NULL;
+		}
+
 		switch(p->operation)
 		{
 			case op_cflag:
@@ -775,15 +777,17 @@ bool jit_assemble_block(block_t *b)
 				break;
 			default:
 				pnes_fatal("Unsupported operation: 0x%02X\n", p->operation);
+				return NULL;
 		}
 		if(!rc)
 		{
 			pnes_fatal("Unsupported operand: 0x%02X\n", p->operation);
+			return NULL;
 		}
 		++p;
 	}
 
-	return true;	
+	return insert_jit_block(b, emit_finish_block(NULL));
 }
 
 

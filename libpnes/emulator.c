@@ -256,7 +256,8 @@ pnes_inline static void update_cv(u8 x, u8 y, s16 r)
 
 #include "gen_emulator.h"
 
-extern void *jit_find_branch;
+extern void jit_find_branch(void);
+extern void jit_exit_requested(void);
 
 bool emu_init(void)
 {
@@ -270,6 +271,7 @@ bool emu_init(void)
 	pnes->mapper_id = 0;
 	pnes->num_prg_banks = 1;
 	pnes->jit_func_find_branch = jit_find_branch;
+	pnes->jit_func_exit_requested = jit_exit_requested;
 
 	return true;
 }

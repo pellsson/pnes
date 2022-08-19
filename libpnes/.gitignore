@@ -1,4 +1,9 @@
 __pycache__
+gen_decode.h
+gen_emit_x64.h
+gen_emulator.h
+gen_lookups.h
+gen_types.h
 obj/
 test
 *.id0

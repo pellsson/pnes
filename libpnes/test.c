@@ -83,12 +83,7 @@ static int run_test()
 		}
 		*/
 #if 1
-		jit_translate_at(pnes->pc);
-		if(pnes->pc != 1234)
-		{
-			exit(0);
-		}
-		// if(!jit_exec(pnes->pc))
+		if(!jit_exec(pnes->pc))
 #endif
 		{
 			// emu_dump();
@@ -115,6 +110,8 @@ static int run_test()
 int main()
 {
 	int rc;
+
+	exec_init();
 
 	test_image = read_file("A:\\code\\pnes\\libpnes\\test_data\\6502_functional_test.bin", &test_size);
 

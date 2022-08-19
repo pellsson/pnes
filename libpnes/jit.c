@@ -154,11 +154,13 @@ static void set_dirty_cv(il_cpustate_t *cs)
 
 #define DEFAULT_NUM_INSTR 8 
 
-static block_t *create_block(void)
+static block_t *create_block(u16 addr)
 {
 	block_t *b = malloc(sizeof(*b) + sizeof(b->instr[0]) * DEFAULT_NUM_INSTR);
 	memset(b, 0, sizeof(*b));
 	b->alloc_instr = DEFAULT_NUM_INSTR;
+	b->bank_id = pnes->addr_to_bank_id[addr >> BANK_ADDR_SHIFT];
+	b->addr = addr;
 	return b;
 }
 
@@ -496,13 +498,11 @@ static void add_shift_instruction(block_t **b, il_cpustate_t *cs, const decode_t
 	add_instruction(b, opcode, dst.type, dst.value, il_oper_none, 0, d, cs);
 }
 
-#include <windows.h>
-
-bool jit_translate_at(u16 addr)
+static jit_page_t *jit_translate_at(u16 addr)
 {
-	bool success = false;
+	jit_page_t *page = NULL;
 
-	block_t *b = create_block();
+	block_t *b = create_block(addr);
 
 	il_cpustate_t cs;
 	memset(&cs, 0, sizeof(cs));
@@ -644,10 +644,58 @@ end_of_block:
 	dump_block(b);
 	// jit_optimize(&b);
 	// 
-	jit_assemble_block(b);
-
+	page = jit_assemble_block(b);
 cleanup:
 	free(b);
-	return success;
+	return page;
+}
+
+static jit_page_t *get_jit_page(u8 bank, u16 addr)
+{
+	pnes_trap_assert(addr >= 0x8000, "wat?");
+	return pnes->jit_pages[JIT_PAGE_INDEX(bank, addr - 0x8000)];
+}
+
+static jit_page_t *get_curr_jit_page(u16 addr)
+{
+	u8 bank = pnes->addr_to_bank_id[addr >> BANK_ADDR_SHIFT];
+	return get_jit_page(bank, addr);
+}
+
+typedef u32 (*jit_code_proto)(pnes_state_t *state);
+
+u32 jit_enter(jit_code_proto code);
+
+static bool run_jit_code(jit_code_proto jit)
+{
+	jit_enter(jit);
+	return true;
+}
+
+bool jit_exec(u16 addr)
+{
+	jit_page_t *page;
+	jit_code_proto jit = (jit_code_proto)pnes->jit_cache[addr];
+
+	if(jit)
+	{
+		return run_jit_code(jit);
+	}
+
+	for(jit_page_t *next = get_curr_jit_page(addr); next; next = next->next)
+	{
+		if(next->addr == addr)
+		{
+			return run_jit_code((jit_code_proto)next->code);
+		}
+	}
+
+	if(NULL == (page = jit_translate_at(addr)))
+	{
+		pnes_errorf("Unable to translate %04X\n", addr);
+		return false;
+	}
+
+	return run_jit_code((jit_code_proto)page->code);
 }
 

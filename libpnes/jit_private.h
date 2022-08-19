@@ -104,12 +104,15 @@ typedef struct block
 {
 	u32 num_instr;
 	u32 alloc_instr;
+	u8 bank_id;
+	u16 addr;
 	instruction_t instr[0];
 }
 block_t;
 
-void *jit_alloc(u32 n);
-bool jit_assemble_block(block_t *b);
+#define JIT_PAGE_INDEX(bank, rom_offset) (bank * JIT_SLOTS_PER_BANK) + (rom_offset / JIT_BUCKET_SIZE)
+
+jit_page_t *jit_assemble_block(block_t *b);
 
 #endif // __JIT_PRIVATE_H_DEF__
 

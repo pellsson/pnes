@@ -35,5 +35,11 @@ endstruc
 %define PNES_STRUCT_P(type, name)       PNES_STRUCT_V(ptr, name)
 %define PNES_STRUCT_P_N(type, name, N)  PNES_STRUCT_V_N(ptr, name, N)
 
+%ifdef PNES_X64
+    %define PNES_STRUCT_V_X64(type, name)       PNES_STRUCT_V(type, name)
+%else
+    %define PNES_STRUCT_V_X64(type, name)
+%endif
+
 %endif ; __PNES_HYBRID_INC_DEF__
 

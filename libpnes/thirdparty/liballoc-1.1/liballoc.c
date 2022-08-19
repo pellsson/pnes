@@ -1,4 +1,7 @@
-#include <liballoc.h>
+#include "liballoc.h"
+
+#include <stdlib.h>
+#include <string.h>
 
 /**  Durand's Amazing Super Duper Memory functions.  */
 
@@ -15,6 +18,41 @@
 #define USE_CASE4
 #define USE_CASE5
 
+#ifdef PNES_WIN
+#include <windows.h>
+
+static CRITICAL_SECTION section;
+
+void exec_init(void)
+{
+	InitializeCriticalSection(&section);
+}
+
+static void liballoc_lock(void)
+{
+	EnterCriticalSection(&section);
+}
+
+static void liballoc_unlock(void)
+{
+	LeaveCriticalSection(&section);	
+}
+
+static void liballoc_free(void *p, size_t n)
+{
+	VirtualFree(p, 0, MEM_RELEASE);
+}
+
+
+extern void *liballoc_alloc(size_t n)
+{
+	return VirtualAlloc(NULL, n, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+}
+
+
+#else
+#error write me
+#endif
 
 /** This macro will conveniently align our pointer upwards */
 #define ALIGN( ptr )													\
@@ -48,7 +86,7 @@
 #define LIBALLOC_MAGIC	0xc001c0de
 #define LIBALLOC_DEAD	0xdeaddead
 
-#if defined DEBUG || defined INFO
+#if defined EXEC_DEBUG || defined EXEC_INFO
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -98,50 +136,10 @@ static long long l_warningCount = 0;		///< Number of warnings encountered
 static long long l_errorCount = 0;			///< Number of actual errors
 static long long l_possibleOverruns = 0;	///< Number of possible overruns
 
-
-
-
-
-// ***********   HELPER FUNCTIONS  *******************************
-
-static void *liballoc_memset(void* s, int c, size_t n)
-{
-	unsigned int i;
-	for ( i = 0; i < n ; i++)
-		((char*)s)[i] = c;
-	
-	return s;
-}
-static void* liballoc_memcpy(void* s1, const void* s2, size_t n)
-{
-  char *cdest;
-  char *csrc;
-  unsigned int *ldest = (unsigned int*)s1;
-  unsigned int *lsrc  = (unsigned int*)s2;
-
-  while ( n >= sizeof(unsigned int) )
-  {
-      *ldest++ = *lsrc++;
-	  n -= sizeof(unsigned int);
-  }
-
-  cdest = (char*)ldest;
-  csrc  = (char*)lsrc;
-  
-  while ( n > 0 )
-  {
-      *cdest++ = *csrc++;
-	  n -= 1;
-  }
-  
-  return s1;
-}
- 
-
-#if defined DEBUG || defined INFO
+#if defined EXEC_DEBUG || defined EXEC_INFO
 static void liballoc_dump()
 {
-#ifdef DEBUG
+#ifdef EXEC_DEBUG
 	struct liballoc_major *maj = l_memRoot;
 	struct liballoc_minor *min = NULL;
 #endif
@@ -153,7 +151,7 @@ static void liballoc_dump()
 	printf( "liballoc: Error count: %i\n", l_errorCount );
 	printf( "liballoc: Possible overruns: %i\n", l_possibleOverruns );
 
-#ifdef DEBUG
+#ifdef EXEC_DEBUG
 		while ( maj != NULL )
 		{
 			printf( "liballoc: %x: total = %i, used = %i\n",
@@ -207,7 +205,7 @@ static struct liballoc_major *allocate_new_page( unsigned int size )
 		if ( maj == NULL ) 
 		{
 			l_warningCount += 1;
-			#if defined DEBUG || defined INFO
+			#if defined EXEC_DEBUG || defined EXEC_INFO
 			printf( "liballoc: WARNING: liballoc_alloc( %i ) return NULL\n", st );
 			FLUSH();
 			#endif
@@ -223,7 +221,7 @@ static struct liballoc_major *allocate_new_page( unsigned int size )
 
 		l_allocated += maj->size;
 
-		#ifdef DEBUG
+		#ifdef EXEC_DEBUG
 		printf( "liballoc: Resource allocated %x of %i pages (%i bytes) for %i size.\n", maj, st, maj->size, size );
 
 		printf( "liballoc: Total memory usage = %i KB\n",  (int)((l_allocated / (1024))) );
@@ -262,7 +260,7 @@ void *PREFIX(malloc)(size_t req_size)
 	if ( size == 0 )
 	{
 		l_warningCount += 1;
-		#if defined DEBUG || defined INFO
+		#if defined EXEC_DEBUG || defined EXEC_INFO
 		printf( "liballoc: WARNING: alloc( 0 ) called from %x\n",
 							__builtin_return_address(0) );
 		FLUSH();
@@ -274,8 +272,8 @@ void *PREFIX(malloc)(size_t req_size)
 
 	if ( l_memRoot == NULL )
 	{
-		#if defined DEBUG || defined INFO
-		#ifdef DEBUG
+		#if defined EXEC_DEBUG || defined EXEC_INFO
+		#ifdef EXEC_DEBUG
 		printf( "liballoc: initialization of liballoc " VERSION "\n" );
 		#endif
 		atexit( liballoc_dump );
@@ -287,21 +285,21 @@ void *PREFIX(malloc)(size_t req_size)
 		if ( l_memRoot == NULL )
 		{
 		  liballoc_unlock();
-		  #ifdef DEBUG
+		  #ifdef EXEC_DEBUG
 		  printf( "liballoc: initial l_memRoot initialization failed\n", p); 
 		  FLUSH();
 		  #endif
 		  return NULL;
 		}
 
-		#ifdef DEBUG
+		#ifdef EXEC_DEBUG
 		printf( "liballoc: set up first memory major %x\n", l_memRoot );
 		FLUSH();
 		#endif
 	}
 
 
-	#ifdef DEBUG
+	#ifdef EXEC_DEBUG
 	printf( "liballoc: %x PREFIX(malloc)( %i ): ", 
 					__builtin_return_address(0),
 					size );
@@ -343,7 +341,7 @@ void *PREFIX(malloc)(size_t req_size)
 		// CASE 1:  There is not enough space in this major block.
 		if ( diff < (size + sizeof( struct liballoc_minor )) )
 		{
-			#ifdef DEBUG
+			#ifdef EXEC_DEBUG
 			printf( "CASE 1: Insufficient space in block %x\n", maj);
 			FLUSH();
 			#endif
@@ -397,7 +395,7 @@ void *PREFIX(malloc)(size_t req_size)
 
 			ALIGN( p );
 			
-			#ifdef DEBUG
+			#ifdef EXEC_DEBUG
 			printf( "CASE 2: returning %x\n", p); 
 			FLUSH();
 			#endif
@@ -433,7 +431,7 @@ void *PREFIX(malloc)(size_t req_size)
 			p = (void*)((uintptr_t)(maj->first) + sizeof( struct liballoc_minor ));
 			ALIGN( p );
 
-			#ifdef DEBUG
+			#ifdef EXEC_DEBUG
 			printf( "CASE 3: returning %x\n", p); 
 			FLUSH();
 			#endif
@@ -480,7 +478,7 @@ void *PREFIX(malloc)(size_t req_size)
 						p = (void*)((uintptr_t)min + sizeof( struct liballoc_minor ));
 						ALIGN( p );
 
-						#ifdef DEBUG
+						#ifdef EXEC_DEBUG
 						printf( "CASE 4.1: returning %x\n", p); 
 						FLUSH();
 						#endif
@@ -522,7 +520,7 @@ void *PREFIX(malloc)(size_t req_size)
 						ALIGN( p );
 
 
-						#ifdef DEBUG
+						#ifdef EXEC_DEBUG
 						printf( "CASE 4.2: returning %x\n", p); 
 						FLUSH();
 						#endif
@@ -543,7 +541,7 @@ void *PREFIX(malloc)(size_t req_size)
 		// CASE 5: Block full! Ensure next block and loop.
 		if ( maj->next == NULL ) 
 		{
-			#ifdef DEBUG
+			#ifdef EXEC_DEBUG
 			printf( "CASE 5: block full\n");
 			FLUSH();
 			#endif
@@ -571,11 +569,11 @@ void *PREFIX(malloc)(size_t req_size)
 	
 	liballoc_unlock();		// release the lock
 
-	#ifdef DEBUG
+	#ifdef EXEC_DEBUG
 	printf( "All cases exhausted. No memory available.\n");
 	FLUSH();
 	#endif
-	#if defined DEBUG || defined INFO
+	#if defined EXEC_DEBUG || defined EXEC_INFO
 	printf( "liballoc: WARNING: PREFIX(malloc)( %i ) returning NULL.\n", size);
 	liballoc_dump();
 	FLUSH();
@@ -599,7 +597,7 @@ void PREFIX(free)(void *ptr)
 	if ( ptr == NULL ) 
 	{
 		l_warningCount += 1;
-		#if defined DEBUG || defined INFO
+		#if defined EXEC_DEBUG || defined EXEC_INFO
 		printf( "liballoc: WARNING: PREFIX(free)( NULL ) called from %x\n",
 							__builtin_return_address(0) );
 		FLUSH();
@@ -611,9 +609,7 @@ void PREFIX(free)(void *ptr)
 
 	liballoc_lock();		// lockit
 
-
 	min = (struct liballoc_minor*)((uintptr_t)ptr - sizeof( struct liballoc_minor ));
-
 	
 	if ( min->magic != LIBALLOC_MAGIC ) 
 	{
@@ -627,7 +623,7 @@ void PREFIX(free)(void *ptr)
 		   )
 		{
 			l_possibleOverruns += 1;
-			#if defined DEBUG || defined INFO
+			#if defined EXEC_DEBUG || defined EXEC_INFO
 			printf( "liballoc: ERROR: Possible 1-3 byte overrun for magic %x != %x\n",
 								min->magic,
 								LIBALLOC_MAGIC );
@@ -638,7 +634,7 @@ void PREFIX(free)(void *ptr)
 						
 		if ( min->magic == LIBALLOC_DEAD )
 		{
-			#if defined DEBUG || defined INFO
+			#if defined EXEC_DEBUG || defined EXEC_INFO
 			printf( "liballoc: ERROR: multiple PREFIX(free)() attempt on %x from %x.\n", 
 									ptr,
 									__builtin_return_address(0) );
@@ -647,7 +643,7 @@ void PREFIX(free)(void *ptr)
 		}
 		else
 		{
-			#if defined DEBUG || defined INFO
+			#if defined EXEC_DEBUG || defined EXEC_INFO
 			printf( "liballoc: ERROR: Bad PREFIX(free)( %x ) called from %x\n",
 								ptr,
 								__builtin_return_address(0) );
@@ -660,7 +656,7 @@ void PREFIX(free)(void *ptr)
 		return;
 	}
 
-	#ifdef DEBUG
+	#ifdef EXEC_DEBUG
 	printf( "liballoc: %x PREFIX(free)( %x ): ", 
 				__builtin_return_address( 0 ),
 				ptr );
@@ -708,7 +704,7 @@ void PREFIX(free)(void *ptr)
 	}
 	
 
-	#ifdef DEBUG
+	#ifdef EXEC_DEBUG
 	printf( "OK\n");
 	FLUSH();
 	#endif
@@ -729,7 +725,7 @@ void* PREFIX(calloc)(size_t nobj, size_t size)
        
        p = PREFIX(malloc)( real_size );
 
-       liballoc_memset( p, 0, real_size );
+       memset( p, 0, real_size );
 
        return p;
 }
@@ -773,7 +769,7 @@ void*   PREFIX(realloc)(void *p, size_t size)
 			   )
 			{
 				l_possibleOverruns += 1;
-				#if defined DEBUG || defined INFO
+				#if defined EXEC_DEBUG || defined EXEC_INFO
 				printf( "liballoc: ERROR: Possible 1-3 byte overrun for magic %x != %x\n",
 									min->magic,
 									LIBALLOC_MAGIC );
@@ -784,7 +780,7 @@ void*   PREFIX(realloc)(void *p, size_t size)
 							
 			if ( min->magic == LIBALLOC_DEAD )
 			{
-				#if defined DEBUG || defined INFO
+				#if defined EXEC_DEBUG || defined EXEC_INFO
 				printf( "liballoc: ERROR: multiple PREFIX(free)() attempt on %x from %x.\n", 
 										ptr,
 										__builtin_return_address(0) );
@@ -793,7 +789,7 @@ void*   PREFIX(realloc)(void *p, size_t size)
 			}
 			else
 			{
-				#if defined DEBUG || defined INFO
+				#if defined EXEC_DEBUG || defined EXEC_INFO
 				printf( "liballoc: ERROR: Bad PREFIX(free)( %x ) called from %x\n",
 									ptr,
 									__builtin_return_address(0) );
@@ -821,7 +817,7 @@ void*   PREFIX(realloc)(void *p, size_t size)
 
 	// If we got here then we're reallocating to a block bigger than us.
 	ptr = PREFIX(malloc)( size );					// We need to allocate new memory
-	liballoc_memcpy( ptr, p, real_size );
+	memcpy( ptr, p, real_size );
 	PREFIX(free)( p );
 
 	return ptr;

@@ -4,6 +4,8 @@
 #include "types.h"
 #include "gen_types.h"
 
+#include "thirdparty/liballoc-1.1/liballoc.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +24,10 @@
 	#define pnes_trap()			asm("int3")
 #else
 	#error Must define what platform to build for
+#endif
+
+#ifndef PNES_X64
+	#error Must defined what architecture to jit for.
 #endif
 
 #define pnes_trap_assert(cond, ...) \
@@ -127,7 +133,6 @@ u8 *mapper_get_page(u16 addr, u8 *flags);
 u8 emu_read_u8(u16 addr);
 u16 emu_read_u16(u16 addr);
 
-void jit_init(void);
 bool jit_exec(u16 addr);
 
 #endif // __PNES_H_DEF__
