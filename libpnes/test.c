@@ -94,7 +94,7 @@ static int run_test()
 
 		if(pnes->pc == pc_old)
 		{
-			if(0xAF6D == pnes->pc || 0xAF30 == pnes->pc)
+			if(0xAF6D == pnes->pc  || 0xAE30 == pnes->pc)
 			{
 				pnes_logf("Test successful. Stats: %lld instructions, %lld cycles, %lld frames!\n", (long long)tested_instructions, (long long)pnes->cpu_cycles, (long long)pnes->cpu_cycles/29780);
 				break;
@@ -114,7 +114,7 @@ int main()
 
 	exec_init();
 
-	test_image = read_file("A:\\code\\pnes\\libpnes\\test_data\\test_no_selfmod.bin", &test_size);
+	test_image = read_file("test_data/test_no_selfmod.bin", &test_size);
 
 	if(!test_image)
 	{
@@ -124,11 +124,7 @@ int main()
 
 	emu_init();
 
-	memcpy(pnes->rom, test_image + 0x400, test_size - 0x400);
-	for(int i = 0; i < 6; ++i)
-	{
-		mapper_write_u8((u16)(0xFFFA + i), *(test_image + (test_size - 6) + i));
-	}
+	memcpy(pnes->rom, test_image + 0x8000, test_size - 0x8000);
 
 	for(int i = 0; i < 16; ++i)
 	{

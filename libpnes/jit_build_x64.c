@@ -76,12 +76,8 @@ emit_flags_t;
 
 static void emit_failed(void)
 {
-	pnes_fatal("No emit :(((\n");
-}
-
-static bool emit_status(void)
-{
-	return true;
+	pnes->emitter.error = 1;
+	pnes_errorf("Failed to emit...");
 }
 
 static void emit_enc_op(u8 op, u8 reg_or_grp, const rm_operand_t *rm, u64 imm, emit_flags_t flags)

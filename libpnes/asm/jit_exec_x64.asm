@@ -26,7 +26,23 @@ bits 64
 	%define sp_regb r14b
 
 %else
-	%error write me!
+	%define arg0_reg rdi
+	%define arg1_reg rsi
+
+	%define clobber0_reg rax
+	%define clobber1_reg rcx
+	%define clobber2_reg rdx
+
+	%define a_reg rbx
+	%define x_reg r12
+	%define y_reg r13
+	%define sp_reg r14
+	%define pnes_reg r15
+
+	%define a_regb bl
+	%define x_regb r12b
+	%define y_regb r13b
+	%define sp_regb r14b
 %endif
 
 extern pnes

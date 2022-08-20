@@ -79,7 +79,8 @@ for op in table:
 				rm_name = ('dst' if op.opr0 in ['Eb'] else 'src')
 				arg = (a0 if op.opr0 in ['Eb'] else a1)
 				if arg == 'r8':
-					s += '\trm_operand_t rm = { %s };\n' % (rm_name)
+					s += '\trm_operand_t rm;\n'
+					s += '\trm.base = %s;\n' % (rm_name)
 					rm_name = '&rm'
 				else:
 					flags.append('EMIT_MEM')

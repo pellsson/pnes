@@ -60,6 +60,7 @@ else
 	GENDEPS=-MD -MF $(OBJDIR)/$<.d
 	COUT=-o
 	OBJEXT=.o
+	CFLAGS+=-Wno-unused-function
 	ifeq ($(debug),yes)
 		CFLAGS+=-O0 -g
 		DEFINES+=PNES_DEBUG

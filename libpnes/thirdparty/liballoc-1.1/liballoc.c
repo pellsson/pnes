@@ -2,6 +2,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 
 /**  Durand's Amazing Super Duper Memory functions.  */
 
@@ -49,9 +50,39 @@ extern void *liballoc_alloc(size_t n)
 	return VirtualAlloc(NULL, n, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
 }
 
-
 #else
-#error write me
+
+#include <pthread.h>
+#include <unistd.h>
+#include <sys/mman.h>
+
+static pthread_mutex_t mutex;
+
+void exec_init(void)
+{
+	pthread_mutex_init(&mutex, NULL);
+}
+
+static void liballoc_lock(void)
+{
+	pthread_mutex_lock(&mutex);
+}
+
+static void liballoc_unlock(void)
+{
+	pthread_mutex_unlock(&mutex);
+}
+
+static void liballoc_free(void *p, size_t n)
+{
+	munmap(p, n);
+}
+
+extern void *liballoc_alloc(size_t n)
+{
+	return mmap(0, n, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+}
+
 #endif
 
 /** This macro will conveniently align our pointer upwards */
