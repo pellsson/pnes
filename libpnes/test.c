@@ -62,6 +62,7 @@ extern bool jit_translate_at(u16 addr);
 static int run_test()
 {
 	u16 pc_old = pnes->pc;
+
 	for(;;)
 	{
 #if 0
@@ -82,18 +83,18 @@ static int run_test()
 			return 100;
 		}
 		*/
-#if 1
-		if(!jit_exec(pnes->pc))
+#if 0
+		if(!jit_exec())
 #endif
 		{
 			// emu_dump();
-			// emu_step();
+			emu_step();
 			++tested_instructions;
 		}
 
 		if(pnes->pc == pc_old)
 		{
-			if(0xAF6D == pnes->pc)
+			if(0xAF6D == pnes->pc || 0xAF30 == pnes->pc)
 			{
 				pnes_logf("Test successful. Stats: %lld instructions, %lld cycles, %lld frames!\n", (long long)tested_instructions, (long long)pnes->cpu_cycles, (long long)pnes->cpu_cycles/29780);
 				break;
@@ -113,7 +114,7 @@ int main()
 
 	exec_init();
 
-	test_image = read_file("A:\\code\\pnes\\libpnes\\test_data\\6502_functional_test.bin", &test_size);
+	test_image = read_file("A:\\code\\pnes\\libpnes\\test_data\\test_no_selfmod.bin", &test_size);
 
 	if(!test_image)
 	{

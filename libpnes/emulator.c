@@ -270,8 +270,8 @@ bool emu_init(void)
 
 	pnes->mapper_id = 0;
 	pnes->num_prg_banks = 1;
-	pnes->jit_func_find_branch = jit_find_branch;
-	pnes->jit_func_exit_requested = jit_exit_requested;
+	pnes->jit_func_find_branch = (void *)jit_find_branch;
+	pnes->jit_func_exit_requested = (void *)jit_exit_requested;
 
 	return true;
 }

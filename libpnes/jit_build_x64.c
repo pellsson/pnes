@@ -303,6 +303,11 @@ static void emit_seto_m8(const rm_operand_t *rm)
 	emit_enc_op(0x90, 0, rm, 0, EMIT_MEM | EMIT_USE_GROUP | EMIT_OP_EXT);
 }
 
+static void emit_clc(void)
+{
+	emit_u8(0xF8);
+}
+
 static void commit_nz(u8 flags)
 {
 	if(flags & PNES_FLAG_N)
@@ -397,13 +402,15 @@ static pnes_inline bool emit_memory_access(oper_t type, const il_operand_t *opr,
 		if(opr->addr < 0x2000)
 		{
 			//
-			// Calculate offset to byte inside the ram section and return it as pointer
+			// Calculate offset to byte inside the ram section and return it an offset
 			//
 			*strategy = access_pnes_offset;
 			*access = pnes_offsetof(pnes_state_t, ram) + (opr->addr & 0x7FF);
 
 			return true;
 		}
+
+		return false;
 		//
 		// TODO : Rom and IO
 		//
@@ -486,13 +493,29 @@ static pnes_inline bool emit_memory_access(oper_t type, const il_operand_t *opr,
 	return false;
 }
 
+static void load_flags(const instruction_t *p)
+{
+	u8 rflags = p->org_op->rflags;
+
+	if((rflags & PNES_FLAG_C) && !(pnes->valid_flags & PNES_FLAG_C))
+	{
+		create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, C));
+		emit_mov_r8_m8(clobber2_reg, &rm);
+		emit_shl_r8_i8(clobber2_reg, 8);
+	}
+	if(rflags & (PNES_FLAG_V | PNES_FLAG_N | PNES_FLAG_Z))
+	{
+		pnes_fatal("solve");
+	}
+}
+
 typedef void (*enc_nomem)(u8, u8);
 typedef void (*enc_nomem)(u8, u8);
 typedef void (*enc_dstmem)(const rm_operand_t *rm, u8);
 typedef void (*enc_srcmem)(u8, const rm_operand_t *rm);
-typedef void (*enc_after)(void);
+typedef void (*enc_ba)(void);
 
-static bool encode_many(const instruction_t *p, enc_nomem enc_r_i, enc_nomem enc_r_r, enc_srcmem enc_r_m, enc_dstmem enc_m_r, enc_dstmem enc_m_i, enc_after after)
+static bool encode_many(const instruction_t *p, enc_nomem enc_r_i, enc_nomem enc_r_r, enc_srcmem enc_r_m, enc_dstmem enc_m_r, enc_dstmem enc_m_i, enc_ba after)
 {
 	access_strategy_t as;
 	u64 access;
@@ -502,7 +525,7 @@ static bool encode_many(const instruction_t *p, enc_nomem enc_r_i, enc_nomem enc
 
 	if(il_oper_mem == dst->type)
 	{
-		if(!emit_memory_access(p->org_op->oper, dst, false, &access, &as))
+		if(!emit_memory_access(p->org_op->oper, dst, true, &access, &as))
 		{
 			return false;
 		}
@@ -513,11 +536,13 @@ static bool encode_many(const instruction_t *p, enc_nomem enc_r_i, enc_nomem enc
 
 			if(is_gpr(src->type))
 			{
+				load_flags(p);
 				enc_m_r(&rm, to_x64reg(src->type));
 				after();
 			}
 			else if(il_oper_imm == src->type)
 			{
+				load_flags(p);
 				enc_m_i(&rm, src->immidiate);
 				after();
 			}
@@ -541,7 +566,7 @@ static bool encode_many(const instruction_t *p, enc_nomem enc_r_i, enc_nomem enc
 		if(is_gpr_or_sp(src->type))
 		{
 			pnes_trap_assert(NULL != enc_r_r, "Missing encoder (r <- r)...\n");
-
+			load_flags(p);
 			enc_r_r(to_x64reg(dst->type), to_x64reg(src->type));
 			after();
 			reg_commit_flags(to_x64reg(dst->type), p->commit_flags);
@@ -551,7 +576,7 @@ static bool encode_many(const instruction_t *p, enc_nomem enc_r_i, enc_nomem enc
 		else if(il_oper_imm == src->type)
 		{
 			pnes_trap_assert(NULL != enc_r_i, "Missing encoder (r <- i)\n");
-
+			load_flags(p);
 			enc_r_i(to_x64reg(dst->type), src->immidiate);
 			after();
 			reg_commit_flags(to_x64reg(dst->type), p->commit_flags);
@@ -571,6 +596,7 @@ static bool encode_many(const instruction_t *p, enc_nomem enc_r_i, enc_nomem enc
 
 				if(is_gpr(dst->type))
 				{
+					load_flags(p);
 					enc_r_m(to_x64reg(dst->type), &rm);
 					after();
 					reg_commit_flags(to_x64reg(dst->type), p->commit_flags);
@@ -590,30 +616,59 @@ static bool encode_many(const instruction_t *p, enc_nomem enc_r_i, enc_nomem enc
 static bool write_op_cflag(const instruction_t *p)
 {
 	pnes_trap_assert(0 != p->commit_flags, "No flags to clear\n"); // todo make sure its just one?
-	// mov u8 [pnes+D], 0
-	create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, D));
-	emit_mov_m8_i8(&rm, 0);
+	pnes_trap_assert(0 == (p->commit_flags & (PNES_FLAG_N | PNES_FLAG_Z)), "Impossible?");
+
+	if(PNES_FLAG_D & p->commit_flags)
+	{
+		create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, D));
+		emit_mov_m8_i8(&rm, 0);
+	}
+	if(PNES_FLAG_I & p->commit_flags)
+	{
+		create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, I));
+		emit_mov_m8_i8(&rm, 0);
+	}
+	if(PNES_FLAG_C & p->commit_flags)
+	{
+		emit_clc();
+		pnes->valid_flags |= PNES_FLAG_C;
+		if(p->commit_flags & PNES_FLAG_C)
+		{
+			create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, C));
+			emit_setc_m8(&rm);
+		}
+	}
+	if(PNES_FLAG_V & p->commit_flags)
+	{
+		//
+		// Dont commit any x64 code here to clear native V.
+		// If it is a BVc jump, then V is loaded at exit.
+		// If used for BIT, then BIT internally handles V-loads.
+		//
+		create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, V));
+		emit_mov_m8_i8(&rm, 0);
+	}
+
 	return true;
 }
 
-static void after_nop(void)
+static void after_default(void)
 {
-	pnes->valid_flags = 0;
 }
 
 static bool write_op_move(const instruction_t *p)
 {
-	return encode_many(p, emit_mov_r8_i8, emit_mov_r8_r8, emit_mov_r8_m8, emit_mov_m8_r8, emit_mov_m8_i8, after_nop);
+	return encode_many(p, emit_mov_r8_i8, emit_mov_r8_r8, emit_mov_r8_m8, emit_mov_m8_r8, emit_mov_m8_i8, after_default);
 }
 
-static void after_add(void)
+static void after_set_nz(void)
 {
 	pnes->valid_flags = PNES_FLAG_N | PNES_FLAG_Z;
 }
 
 static bool write_op_add(const instruction_t *p)
 {
-	return encode_many(p, emit_add_r8_i8, emit_add_r8_r8, emit_add_r8_m8, emit_add_m8_r8, emit_add_m8_i8, after_add);
+	return encode_many(p, emit_add_r8_i8, emit_add_r8_r8, emit_add_r8_m8, emit_add_m8_r8, emit_add_m8_i8, after_set_nz);
 }
 
 static void after_cmp(void)
@@ -624,6 +679,27 @@ static void after_cmp(void)
 static bool write_op_cmp(const instruction_t *p)
 {
 	return encode_many(p, emit_cmp_r8_i8, emit_cmp_r8_r8, emit_cmp_r8_m8, emit_cmp_m8_r8, emit_cmp_m8_i8, after_cmp);
+}
+
+static bool write_op_nop(const instruction_t *p)
+{
+	(void)p;
+	return true;
+}
+
+static void after_adc(void)
+{
+	pnes->valid_flags = PNES_FLAG_V | PNES_FLAG_C | PNES_FLAG_N | PNES_FLAG_Z;
+}
+
+static bool write_op_adc(const instruction_t *p)
+{
+	return encode_many(p, emit_adc_r8_i8, emit_adc_r8_r8, emit_adc_r8_m8, emit_adc_m8_r8, emit_adc_m8_i8, after_adc);
+}
+
+static bool write_op_xor(const instruction_t *p)
+{
+	return encode_many(p, emit_adc_r8_i8, emit_adc_r8_r8, emit_adc_r8_m8, emit_adc_m8_r8, emit_adc_m8_i8, after_set_nz);
 }
 
 extern void bcc_epilogue_bne(void);
@@ -642,19 +718,56 @@ static bool write_cc_end(const instruction_t *p)
 	const u8 *code;
 	u8 buf[0x200];
 
+	u8 rflags = p->org_op->rflags;
+	mnem_t mnem = p->org_op->mnem;
+
 	pnes_trap_assert(bcc_epilogue_size < sizeof(buf), "Increase buf...");
 
-	switch(p->org_op->mnem)
+	if(0 == (pnes->valid_flags & rflags))
 	{
-		case mnem_bne: code = (void *)bcc_epilogue_bne; break;
-		case mnem_beq: code = (void *)bcc_epilogue_beq; break;
-		case mnem_bcc: code = (void *)bcc_epilogue_bcc; break;
-		case mnem_bcs: code = (void *)bcc_epilogue_bcs; break;
-		case mnem_bpl: code = (void *)bcc_epilogue_bpl; break;
-		case mnem_bmi: code = (void *)bcc_epilogue_bmi; break;
-		case mnem_bvc: code = (void *)bcc_epilogue_bvc; break;
-		case mnem_bvs: code = (void *)bcc_epilogue_bvs; break;
-		default: return false;
+		if(rflags & PNES_FLAG_C)
+		{
+			create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, C));
+			emit_cmp_m8_i8(&rm, 0);
+			code = (u8 *)((mnem == mnem_bcc) ? bcc_epilogue_beq : bcc_epilogue_bne);
+		}
+		else if(rflags & PNES_FLAG_Z)
+		{
+			create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, Z));
+			emit_cmp_m8_i8(&rm, 0);
+			code = (u8 *)((mnem == mnem_bne) ? bcc_epilogue_beq : bcc_epilogue_bne);
+		}
+		else if(rflags & PNES_FLAG_V)
+		{
+			create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, V));
+			emit_cmp_m8_i8(&rm, 0);
+			code = (u8 *)((mnem == mnem_bvc) ? bcc_epilogue_beq : bcc_epilogue_bne);
+		}
+		else if(rflags & PNES_FLAG_N)
+		{
+			create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, N));
+			emit_cmp_m8_i8(&rm, 0);
+			code = (u8 *)((mnem == mnem_bpl) ? bcc_epilogue_beq : bcc_epilogue_bne);
+		}
+		else
+		{
+			pnes_fatal("what flag?");
+		}
+	}
+	else
+	{
+		switch(mnem)
+		{
+			case mnem_bne: code = (void *)bcc_epilogue_bne; break;
+			case mnem_beq: code = (void *)bcc_epilogue_beq; break;
+			case mnem_bcc: code = (void *)bcc_epilogue_bcc; break;
+			case mnem_bcs: code = (void *)bcc_epilogue_bcs; break;
+			case mnem_bpl: code = (void *)bcc_epilogue_bpl; break;
+			case mnem_bmi: code = (void *)bcc_epilogue_bmi; break;
+			case mnem_bvc: code = (void *)bcc_epilogue_bvc; break;
+			case mnem_bvs: code = (void *)bcc_epilogue_bvs; break;
+			default: return false;
+		}
 	}
 	
 	memcpy(buf, code, bcc_epilogue_size);
@@ -739,8 +852,7 @@ jit_page_t *jit_assemble_block(block_t *b)
 
 		if(pnes->emitter.error)
 		{
-			pnes_fatal("Emitter errored: %d\n", pnes->emitter.error);
-			return NULL;
+			pnes_fatal("Errored :((\n");
 		}
 
 		switch(p->operation)
@@ -761,30 +873,31 @@ jit_page_t *jit_assemble_block(block_t *b)
 			case op_cmp:
 				rc = write_op_cmp(p);
 				break;
-			/*
 			case op_adc:
-				rc = encode_x64(p, adc_r_i, NULL, NULL, NULL, NULL);
+				rc = write_op_adc(p);
 				break;
 			case op_xor:
-				rc = encode_x64(p, xor_r_i, NULL, NULL, NULL, NULL);
+				rc = write_op_xor(p);
 				break;
 			case op_nop:
-				rc = nop(p);
+				rc = write_op_nop(p);
 				break;
-			*/
 			case op_ccend:
 				rc = write_cc_end(p);
 				break;
 			default:
 				pnes_fatal("Unsupported operation: 0x%02X\n", p->operation);
-				return NULL;
 		}
 		if(!rc)
 		{
 			pnes_fatal("Unsupported operand: 0x%02X\n", p->operation);
-			return NULL;
 		}
 		++p;
+	}
+
+	if(pnes->emitter.error)
+	{
+		pnes_fatal("Errored 2 :((\n");
 	}
 
 	return insert_jit_block(b, emit_finish_block(NULL));

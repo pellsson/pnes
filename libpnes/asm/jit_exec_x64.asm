@@ -1,6 +1,9 @@
+bits 64
+
 %include 'types.inc'
 %include 'hybrid.inc'
 %include '../pnes.hybrid'
+
 %ifdef PNES_WIN
 	%define arg0_reg rcx
 	%define arg1_reg rdx
@@ -34,6 +37,24 @@ global jit_enter
 global jit_prologue
 global jit_prologue_end
 global jit_exit_requested
+
+%macro shift_by_pow2 3
+	%assign shift 0
+	%assign found 0
+	%rep 64
+		%if %3 & (1 << shift)
+			%if found
+				%error Size must be a power of two...
+			%endif
+			%if shift == 0
+				%error You probably did something wrong? mul/div by 1?
+			%endif
+			%1 %2, shift
+			%assign found 1
+		%endif
+		%assign shift shift+1
+	%endrep
+%endmacro
 
 %macro create_branch_template 2
 	global bcc_epilogue_%1
@@ -85,10 +106,12 @@ jit_find_branch:
 @@not_infinite:
 		mov ecx, edx
 		shr ecx, BANK_ADDR_SHIFT
-		movzx eax, byte [pnes_reg + rcx + pnes_state_t.addr_to_bank_id]
-		mov ecx, (8 * JIT_SLOTS_PER_BANK)
-		mul rcx
-		mov rax, qword [pnes_reg + rax + pnes_state_t.jit_pages]
+		movzx ecx, byte [pnes_reg + rcx + pnes_state_t.addr_to_bank_id]
+		shift_by_pow2 shl, ecx, JIT_SLOTS_PER_BANK
+		mov eax, edx
+		shift_by_pow2 shr, eax, JIT_BUCKET_SIZE
+		add eax, ecx
+		mov rax, qword [pnes_reg + rax * 8 + pnes_state_t.jit_pages]
 @@check_next:
 		or rax, rax
 		jz @@jit_exit_not_translated
@@ -129,4 +152,3 @@ jit_enter:
 		movzx y_reg, byte [pnes_reg + pnes_state_t.y]
 		movzx sp_reg, byte [pnes_reg + pnes_state_t.sp]
 		jmp arg0_reg
-

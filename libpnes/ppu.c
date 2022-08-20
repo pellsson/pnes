@@ -2,7 +2,7 @@
 
 u8 ppu_read_u8(u16 reg)
 {
-	pnes_errorf("ppu_read_reg(%d)\n", reg);
+	pnes_errorf("ppu_read_reg(%d) (last pc: %04X)\n", reg, pnes->pc);
 	return 0;
 }
 

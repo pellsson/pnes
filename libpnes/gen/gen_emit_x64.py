@@ -10,21 +10,26 @@ class opcode:
 table = [
 	opcode('add', 0x00, None, 'Eb', 'Gb'),
 	opcode('add', 0x02, None, 'Gb', 'Eb'),
-	opcode('or', 0x08, None, 'Eb', 'Gb'),
-	opcode('or', 0x0A, None, 'Gb', 'Eb'),
+	opcode('or',  0x08, None, 'Eb', 'Gb'),
+	opcode('or',  0x0A, None, 'Gb', 'Eb'),
+	opcode('adc', 0x10, None, 'Eb', 'Gb'),
+	opcode('adc', 0x12, None, 'Gb', 'Eb'),
+	opcode('xor', 0x30, None, 'Eb', 'Gb'),
+	opcode('xor', 0x32, None, 'Gb', 'Eb'),
 	opcode('cmp', 0x38, None, 'Eb', 'Gb'),
 	opcode('cmp', 0x3A, None, 'Gb', 'Eb'),
 	opcode('mov', 0x88, None, 'Eb', 'Gb'),
 	opcode('mov', 0x8A, None, 'Gb', 'Eb'),
 	opcode('mov', 0xC6, 0, 'Eb', 'Ib'),
 	opcode('add', 0x80, 0, 'Eb', 'Ib'),
-	opcode('or', 0x80, 1, 'Eb', 'Ib'),
+	opcode('or',  0x80, 1, 'Eb', 'Ib'),
 	opcode('adc', 0x80, 2, 'Eb', 'Ib'),
 	opcode('sbb', 0x80, 3, 'Eb', 'Ib'),
 	opcode('and', 0x80, 4, 'Eb', 'Ib'),
 	opcode('sub', 0x80, 5, 'Eb', 'Ib'),
 	opcode('xor', 0x80, 6, 'Eb', 'Ib'),
 	opcode('cmp', 0x80, 7, 'Eb', 'Ib'),
+	opcode('shl', 0xC0, 4, 'Eb', 'Ib')
 ]
 
 Eb_VARIANTS = [ 'r8', 'm8' ]

@@ -668,12 +668,33 @@ u32 jit_enter(jit_code_proto code);
 
 static bool run_jit_code(jit_code_proto jit)
 {
-	jit_enter(jit);
+	u32 reason;
+	jit_page_t *page;
+
+	for(;;)
+	{
+		reason = jit_enter(jit);
+		if(JIT_EXIT_NOT_TRANSLATED == reason)
+		{
+			if(NULL == (page = jit_translate_at(pnes->pc)))
+			{
+				return false;
+			}
+
+			jit = (jit_code_proto)page->code;
+		}
+		else
+		{
+			break;
+		}
+	}
 	return true;
 }
 
-bool jit_exec(u16 addr)
+bool jit_exec(void)
 {
+	u16 addr = pnes->pc;
+
 	jit_page_t *page;
 	jit_code_proto jit = (jit_code_proto)pnes->jit_cache[addr];
 

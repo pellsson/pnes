@@ -63,8 +63,12 @@ typedef void (*page_write_u8_proto)(u16, u8);
 #define pnes_offsetof(t, m) ((u32)(uptr)(&(((const t *)0)->m)))
 #define pnes_countof(x) ((u32)(sizeof((x)) / sizeof(x[0])))
 
+#pragma pack(push, 1)
+
 #include "hybrid.h"
 #include "pnes.hybrid"
+
+#pragma pack(pop)
 
 extern pnes_state_t *pnes;
 
@@ -133,7 +137,7 @@ u8 *mapper_get_page(u16 addr, u8 *flags);
 u8 emu_read_u8(u16 addr);
 u16 emu_read_u16(u16 addr);
 
-bool jit_exec(u16 addr);
+bool jit_exec(void);
 
 #endif // __PNES_H_DEF__
 
