@@ -27,14 +27,23 @@
 #define clobber0_reg rax
 #define clobber1_reg rcx
 #define clobber2_reg rdx
-//
-// These must ALL be in non-volatile registers and synced with jit_exec_x64.asm
-//
-#define a_reg rbx 
-#define x_reg r12
-#define y_reg r13
-#define sp_reg r14
-#define pnes_reg rdi
+
+#ifdef PNES_WIN
+	//
+	// These must ALL be in non-volatile registers and synced with jit_exec_x64.asm
+	//
+	#define a_reg rbx 
+	#define x_reg r12
+	#define y_reg r13
+	#define sp_reg r14
+	#define pnes_reg rdi
+#else
+	#define a_reg rbx
+	#define x_reg r12
+	#define y_reg r13
+	#define sp_reg r14
+	#define pnes_reg r15
+#endif
 
 static u8 to_x64reg(il_oper_type_t r)
 {

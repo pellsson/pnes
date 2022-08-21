@@ -24,7 +24,6 @@ bits 64
 	%define x_regb r12b
 	%define y_regb r13b
 	%define sp_regb r14b
-
 %else
 	%define arg0_reg rdi
 	%define arg1_reg rsi
