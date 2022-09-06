@@ -734,7 +734,7 @@ static bool write_cc_end(const instruction_t *p)
 		{
 			create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, C));
 			emit_cmp_m8_i8(&rm, 0);
-			code = (u8 *)((mnem == mnem_bcc) ? bcc_epilogue_beq : bcc_epilogue_bne);
+			code = (u8 *)((mnem == mnem_bcc) ? bcc_epilogue_bne : bcc_epilogue_beq);
 		}
 		else if(rflags & PNES_FLAG_Z)
 		{
@@ -746,13 +746,13 @@ static bool write_cc_end(const instruction_t *p)
 		{
 			create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, V));
 			emit_cmp_m8_i8(&rm, 0);
-			code = (u8 *)((mnem == mnem_bvc) ? bcc_epilogue_beq : bcc_epilogue_bne);
+			code = (u8 *)((mnem == mnem_bvc) ? bcc_epilogue_bne : bcc_epilogue_beq);
 		}
 		else if(rflags & PNES_FLAG_N)
 		{
 			create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, N));
 			emit_cmp_m8_i8(&rm, 0);
-			code = (u8 *)((mnem == mnem_bpl) ? bcc_epilogue_beq : bcc_epilogue_bne);
+			code = (u8 *)((mnem == mnem_bpl) ? bcc_epilogue_bne : bcc_epilogue_beq);
 		}
 		else
 		{
@@ -787,6 +787,26 @@ static bool write_cc_end(const instruction_t *p)
 	*branch_skipped = p->org_addr + 2;
 
 	emit_bytes(buf, bcc_epilogue_size);
+
+	return true;
+}
+
+static bool write_op_push(const instruction_t *p)
+{
+	if(il_oper_a == p->operand[1].type)
+	{
+		rm_operand_t rm;
+		rm.base = pnes_reg;
+		rm.disp = (pnes_offsetof(pnes_state_t, ram) + 0x100);
+		rm.index = sp_reg;
+		rm.scale = 1;
+		emit_mov_m8_r8(&rm, a_reg);
+		emit_dec_r8(sp_reg);
+	}
+	else
+	{
+		pnes_fatal("Implement?");
+	}
 
 	return true;
 }
@@ -886,6 +906,9 @@ jit_page_t *jit_assemble_block(block_t *b)
 				break;
 			case op_nop:
 				rc = write_op_nop(p);
+				break;
+			case op_push:
+				rc = write_op_push(p);
 				break;
 			case op_ccend:
 				rc = write_cc_end(p);
