@@ -3,8 +3,6 @@
 
 #include "pnes.h"
 
-#define EMIT_GROW_BY 32
-
 static void emit_new_block(void)
 {
 	code_emitter_t *ce = &pnes->emitter;
@@ -18,6 +16,13 @@ static u8 *emit_finish_block(u64 *size)
 	code_emitter_t *ce = &pnes->emitter;
 
 	pnes_trap_assert(0 == ce->error && 0 != ce->code, "Bad state.");
+	//
+	// Shrink to minimum size.
+	//
+	if(ce->code != pheap_realloc(pnes->exec, ce->code, ce->offset))
+	{
+		pnes_fatal("pheap borked itself :(\n");
+	}
 
 	code = ce->code;
 
@@ -29,6 +34,8 @@ static u8 *emit_finish_block(u64 *size)
 	memset(&pnes->emitter, 0, sizeof(pnes->emitter));
 	return code;
 }
+
+#define EMIT_GROW_BY 32
 
 static bool realloc_emitter(u64 n)
 {
@@ -49,14 +56,14 @@ static bool realloc_emitter(u64 n)
 	
 	if((n - bytes_left) > EMIT_GROW_BY)
 	{
-		new_size = ce->allocated + (n - bytes_left);
+		new_size = (ce->allocated + (n - bytes_left)) + EMIT_GROW_BY;
 	}
 	else
 	{
 		new_size = ce->allocated + EMIT_GROW_BY;
 	}
 
-	if(NULL == (new_code = exec_realloc(ce->code, new_size)))
+	if(NULL == (new_code = pheap_realloc(pnes->exec, ce->code, new_size)))
 	{
 		ce->error = 1;
 		return false;

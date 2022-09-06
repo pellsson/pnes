@@ -1,5 +1,6 @@
 #include "pnes.h"
 #include "jit_private.h"
+#include "gen_lookups.h"
 
 #include <stdlib.h>
 
@@ -156,7 +157,7 @@ static void emit_enc_op(u8 op, u8 reg_or_grp, const rm_operand_t *rm, u64 imm, e
 				rex |= 0x41;
 			}
 
-			sib |= (rm->index >> 3) & 0x07;
+			sib |= ((rm->index & 0x07) << 3);
 			if(rm->index >= 8)
 			{
 				rex |= 0x42;
@@ -262,16 +263,31 @@ static void emit_enc_op(u8 op, u8 reg_or_grp, const rm_operand_t *rm, u64 imm, e
 	rm_operand_t name; \
 	name.base = r;
 
-#define create_rm_bd(name, b, d) \
-	rm_operand_t name; \
+#define set_rm_bd(name, b, d) \
 	name.base = b; \
 	name.index = emit_no_reg; \
 	name.scale = 0; \
-	name.disp = d;
+	name.disp = d	
+
+#define create_rm_bd(name, b, d) \
+	rm_operand_t name; \
+	set_rm_bd(name, b, d)
 
 #define create_rm_b(name, b) create_rm_bd(name, b, 0)
 
 #include "gen_emit_x64.h"
+
+static void emit_movzx_r64_m8(u8 dst, const rm_operand_t *rm)
+{
+	emit_enc_op(0xB6, dst, rm, 0, EMIT_OPERAND_64 | EMIT_OP_EXT | EMIT_MEM);
+}
+
+static void emit_mov_r64_i64(u8 dst, u64 imm)
+{
+	emit_u8(dst >= 0x08 ? 0x49 : 0x48);
+	emit_u8(0xB8 + (dst & 0x07));
+	emit_u64(imm);
+}
 
 static void emit_mov_r64_r64(u8 dst, u8 src)
 {
@@ -279,9 +295,14 @@ static void emit_mov_r64_r64(u8 dst, u8 src)
 	emit_enc_op(0x8B, dst, &rm, 0, EMIT_OPERAND_64);
 }
 
-static void emit_mov_r64_m64(u8 dst, const rm_operand_t *rm)
+static void emit_mov_m64_r64(const rm_operand_t *rm, u8 dst)
 {
-	emit_enc_op(0x8B, dst, rm, 0, EMIT_OPERAND_64);
+	emit_enc_op(0x89, dst, rm, 0, EMIT_OPERAND_64 | EMIT_MEM);
+}
+
+static void emit_mov_r64_m64(u8 src, const rm_operand_t *rm)
+{
+	emit_enc_op(0x8B, src, rm, 0, EMIT_OPERAND_64 | EMIT_MEM);
 }
 
 static void emit_lea_r64_m64(u8 dst, const rm_operand_t *rm)
@@ -313,20 +334,25 @@ static void emit_clc(void)
 	emit_u8(0xF8);
 }
 
+static void emit_cmc(void)
+{
+	emit_u8(0xF5);
+}
+
 static void commit_nz(u8 flags)
 {
 	if(flags & PNES_FLAG_N)
 	{
 		pnes_trap_assert(0 != (PNES_FLAG_N & pnes->valid_flags), "N not defined???\n");
 		create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, N));
-		emit_setz_m8(&rm);
+		emit_sets_m8(&rm);
 	}
 
 	if(flags & PNES_FLAG_Z)
 	{
 		pnes_trap_assert(0 != (PNES_FLAG_Z & pnes->valid_flags), "Z not defined???\n");
 		create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, Z));
-		emit_sets_m8(&rm);
+		emit_setz_m8(&rm);
 	}
 }
 
@@ -678,6 +704,7 @@ static bool write_op_add(const instruction_t *p)
 
 static void after_cmp(void)
 {
+	emit_cmc();
 	pnes->valid_flags = PNES_FLAG_N | PNES_FLAG_Z | PNES_FLAG_C;
 }
 
@@ -734,7 +761,7 @@ static bool write_cc_end(const instruction_t *p)
 		{
 			create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, C));
 			emit_cmp_m8_i8(&rm, 0);
-			code = (u8 *)((mnem == mnem_bcc) ? bcc_epilogue_bne : bcc_epilogue_beq);
+			code = (u8 *)((mnem == mnem_bcc) ? bcc_epilogue_beq : bcc_epilogue_bne);
 		}
 		else if(rflags & PNES_FLAG_Z)
 		{
@@ -746,13 +773,13 @@ static bool write_cc_end(const instruction_t *p)
 		{
 			create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, V));
 			emit_cmp_m8_i8(&rm, 0);
-			code = (u8 *)((mnem == mnem_bvc) ? bcc_epilogue_bne : bcc_epilogue_beq);
+			code = (u8 *)((mnem == mnem_bvc) ? bcc_epilogue_beq : bcc_epilogue_bne);
 		}
 		else if(rflags & PNES_FLAG_N)
 		{
 			create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, N));
 			emit_cmp_m8_i8(&rm, 0);
-			code = (u8 *)((mnem == mnem_bpl) ? bcc_epilogue_bne : bcc_epilogue_beq);
+			code = (u8 *)((mnem == mnem_bpl) ? bcc_epilogue_beq : bcc_epilogue_bne);
 		}
 		else
 		{
@@ -793,19 +820,84 @@ static bool write_cc_end(const instruction_t *p)
 
 static bool write_op_push(const instruction_t *p)
 {
+	rm_operand_t rm_sp;
+	rm_sp.base = pnes_reg;
+	rm_sp.disp = (pnes_offsetof(pnes_state_t, ram) + 0x100);
+	rm_sp.index = sp_reg;
+	rm_sp.scale = 1;
+
 	if(il_oper_a == p->operand[1].type)
 	{
-		rm_operand_t rm;
-		rm.base = pnes_reg;
-		rm.disp = (pnes_offsetof(pnes_state_t, ram) + 0x100);
-		rm.index = sp_reg;
-		rm.scale = 1;
-		emit_mov_m8_r8(&rm, a_reg);
-		emit_dec_r8(sp_reg);
+		emit_mov_m8_r8(&rm_sp, a_reg);
+	}
+	else if(il_oper_p == p->operand[1].type)
+	{
+		create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, N));
+		emit_mov_r8_m8(clobber0_reg, &rm);
+		emit_add_r8_r8(clobber0_reg, clobber0_reg); // mov bit up if set
+		set_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, V));
+		emit_or_r8_m8(clobber0_reg, &rm);
+		emit_shl_r8_i8(clobber0_reg, 3);
+		set_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, D));
+		emit_or_r8_m8(clobber0_reg, &rm);
+		emit_or_r8_i8(clobber0_reg, 0x06);
+		emit_add_r8_r8(clobber0_reg, clobber0_reg); // mov all bit up if set
+		set_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, I));
+		emit_or_r8_m8(clobber0_reg, &rm);
+		emit_add_r8_r8(clobber0_reg, clobber0_reg); // mov all bit up if set
+		set_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, Z));
+		emit_or_r8_m8(clobber0_reg, &rm);
+		emit_add_r8_r8(clobber0_reg, clobber0_reg); // mov all bit up if set
+		set_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, C));
+		emit_or_r8_m8(clobber0_reg, &rm);
+		emit_mov_m8_r8(&rm_sp, clobber0_reg);
+
+		pnes->valid_flags = 0;
 	}
 	else
 	{
 		pnes_fatal("Implement?");
+	}
+
+	emit_dec_r8(sp_reg);
+	pnes->valid_flags &= ~PNES_FLAG_C; // All but CF invalidated by the x64 dec
+	return true;
+}
+
+static bool write_op_pop(const instruction_t *p)
+{
+	rm_operand_t rm_sp;
+	rm_sp.base = pnes_reg;
+	rm_sp.disp = (pnes_offsetof(pnes_state_t, ram) + 0x100);
+	rm_sp.index = sp_reg;
+	rm_sp.scale = 1;
+
+	emit_inc_r8(sp_reg);
+	pnes->valid_flags &= ~PNES_FLAG_C; // All but CF invalidated by the x64 inc
+
+	if(il_oper_a == p->operand[0].type)
+	{
+		emit_mov_r8_m8(a_reg, &rm_sp);
+	}
+	else if(il_oper_p == p->operand[0].type)
+	{
+		rm_operand_t rm;
+		rm.base = clobber0_reg;
+		rm.index = clobber1_reg;
+		rm.scale = 8;
+		rm.disp = 0;
+
+		emit_mov_r64_i64(clobber0_reg, (uintptr_t)plp_to_pnes);
+		emit_movzx_r64_m8(clobber1_reg, &rm_sp);
+		emit_mov_r64_m64(clobber0_reg, &rm);
+		set_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, C)); // C is first flag
+		emit_mov_m64_r64(&rm, clobber0_reg);
+
+		pnes->valid_flags = 0; // nah
+	}
+	else
+	{
+		pnes_fatal("Implement more pops");
 	}
 
 	return true;
@@ -909,6 +1001,9 @@ jit_page_t *jit_assemble_block(block_t *b)
 				break;
 			case op_push:
 				rc = write_op_push(p);
+				break;
+			case op_pop:
+				rc = write_op_pop(p);
 				break;
 			case op_ccend:
 				rc = write_cc_end(p);

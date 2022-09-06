@@ -21,6 +21,10 @@ struc ptr
     .value resq 1
 endstruc
 
+struc pheap_t
+    .value resq 1
+endstruc
+
 %define page_read_u8_proto  ptr
 %define page_write_u8_proto ptr
 

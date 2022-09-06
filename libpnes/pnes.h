@@ -1,10 +1,10 @@
 #ifndef __PNES_H_DEF__
 #define __PNES_H_DEF__
 
+#include "pheap/pheap.h"
+
 #include "types.h"
 #include "gen_types.h"
-
-#include "thirdparty/liballoc-1.1/liballoc.h"
 
 #include <stdio.h>
 #include <stdlib.h>

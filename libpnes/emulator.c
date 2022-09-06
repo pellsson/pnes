@@ -268,6 +268,14 @@ bool emu_init(void)
 
 	memset(pnes, 0, sizeof(*pnes));
 
+	pnes->exec = pheap_create(PHEAP_FLAG_EXEC);
+
+	if(NULL == pnes->exec)
+	{
+		free(pnes);
+		return false;
+	}
+
 	pnes->mapper_id = 0;
 	pnes->num_prg_banks = 1;
 	pnes->jit_func_find_branch = (void *)jit_find_branch;

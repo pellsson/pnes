@@ -5,6 +5,7 @@ gen_emulator.h
 gen_lookups.h
 gen_types.h
 obj/
+pheap/
 test
 *.id0
 *.id1
