@@ -29,7 +29,10 @@ table = [
 	opcode('sub', 0x80, 5, 'Eb', 'Ib'),
 	opcode('xor', 0x80, 6, 'Eb', 'Ib'),
 	opcode('cmp', 0x80, 7, 'Eb', 'Ib'),
-	opcode('shl', 0xC0, 4, 'Eb', 'Ib')
+	opcode('shl', 0xC0, 4, 'Eb', 'Ib'),
+	opcode('shl', 0xC0, 4, 'Eb', 'Ib'),
+	opcode('inc', 0xFE, 0, 'Eb', None),
+	opcode('dec', 0xFE, 1, 'Eb', None),
 ]
 
 Eb_VARIANTS = [ 'r8', 'm8' ]
@@ -43,6 +46,8 @@ def variants(s):
 		return Ib_VARIANTS
 	elif 'Gb' == s:
 		return Gb_VARAINTS
+	elif None == s:
+		return ['none']
 	raise Exception('nah')
 
 def get_param(s, dst):
@@ -57,11 +62,16 @@ gen = []
 for op in table:
 	for a0 in variants(op.opr0):
 		for a1 in variants(op.opr1):
-			func_name = 'emit_%s_%s_%s' % (op.mnem, a0, a1)
+			func_name = 'emit_%s_%s' % (op.mnem, a0)
+			if a1 != 'none':
+				func_name += '_%s' % (a1)
 			if func_name in used:
 				continue
 			used.add(func_name)
-			s = 'static void %s(%s, %s)\n' % (func_name, get_param(a0, True), get_param(a1, False))
+			s = 'static void %s(%s' % (func_name, get_param(a0, True))
+			if a1 != 'none':
+				s += ', %s' % (get_param(a1, False))
+			s += ')\n'
 			s += '{\n'
 			flags = []
 			if op.ext:
