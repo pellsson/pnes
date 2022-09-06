@@ -83,7 +83,7 @@ static int run_test()
 			return 100;
 		}
 		*/
-#if 0
+#if 1
 		if(!jit_exec())
 #endif
 		{
@@ -113,8 +113,12 @@ int main()
 	int rc;
 
 	exec_init();
-
+#ifdef PNES_WIN
+	// test_image = read_file("test_data\\test_no_selfmod.bin", &test_size);
+	test_image = read_file("A:\\code\\pnes\\libpnes\\test_data\\test_no_selfmod.bin", &test_size);
+#else
 	test_image = read_file("test_data/test_no_selfmod.bin", &test_size);
+#endif
 
 	if(!test_image)
 	{
