@@ -65,6 +65,9 @@ typedef void (*page_write_u8_proto)(u16, u8);
 
 #pragma pack(push, 1)
 
+typedef u8 (*read_cb)(u16 addr);
+typedef void (*write_cb)(u16 addr, u8 v);
+
 #include "hybrid.h"
 #include "pnes.hybrid"
 
@@ -111,31 +114,30 @@ decode_t;
 #define pnes_logf(...)		printf("[LOG] " __VA_ARGS__)
 #define pnes_errorf(...)	printf("[ERR] " __VA_ARGS__)
 
-u8 joy_read_pad(u32 pad);
-void joy_strobe_pad(u32 pad, u8 value);
+#define pnes_page_idx(addr) ((addr) >> PAGE_SHIFT)
+#define pnes_page(addr) pnes->page_table[pnes_page_idx((addr))]
 
-u8 apu_read_u8(u16 addr);
-void apu_write_u8(u16 addr, u8 v);
+bool pnes_initialize(void);
+void pnes_power(void);
+void pnes_raise_brk(void);
 
-u8 ppu_read_u8(u16 reg);
-void ppu_write_u8(u16 reg, u8 v);
-void ppu_dma_oam(u8 v);
+u8 pnes_read_u8(u16 addr);
+u16 pnes_read_u16(u16 addr);
+void pnes_write_u8(u16 addr, u8 v);
+
+void pnes_dump(void);
+
+u8 ppu_read_u8(u16 addr);
+void ppu_write_u8(u16 addr, u8 v);
+
+u8 io_read_u8(u16 addr);
+void io_write_u8(u16 addr, u8 v);
+
+void pnes_emu_step(void);
 
 bool decode_at(decode_t *dis, u16 addr);
 const char *decode_get_disasm(const decode_t *dis);
 const char *decode_at_get_disasm(decode_t *dis, u16 addr);
-
-bool emu_init(void);
-void emu_power(void);
-void emu_step(void);
-void emu_dump(void);
-
-void mapper_write_u8(u16 addr, u8 v);
-u8 mapper_read_u8(u16 addr);
-u8 *mapper_get_page(u16 addr, u8 *flags);
-
-u8 emu_read_u8(u16 addr);
-u16 emu_read_u16(u16 addr);
 
 bool jit_exec(void);
 

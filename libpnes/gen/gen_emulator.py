@@ -11,7 +11,7 @@ def dispatch_function(op):
 	s += '{\n'
 	s += '\tDECODE_%s();\n' % (op['operand'])
 	if op['mnem'] not in ['STA','STX','STY'] and op['operand'] in ['ZPG', 'ZPG_X', 'ZPG_Y', 'ABS', 'ABS_X', 'ABS_Y', 'IND_X', 'IND_Y']:
-		s += '\tu8 v = read_u8(addr);\n'
+		s += '\tu8 v = pnes_read_u8(addr);\n'
 	s += '\tEXECUTE_%s();\n' % (op['mnem'])
 	if op['mnem'] in ['ASL', 'LSR', 'ROL', 'ROR']:
 		s += '\tWRITEBACK_SHIFT_%s();\n' % ('ACC' if 'ACC' == op['operand'] else 'MEM')

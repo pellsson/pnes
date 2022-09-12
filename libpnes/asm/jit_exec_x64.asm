@@ -53,7 +53,7 @@ global jit_prologue
 global jit_prologue_end
 global jit_exit_requested
 
-%macro shift_by_pow2 3
+%macro _divmul_by_pow2shift 3
 	%assign shift 0
 	%assign found 0
 	%rep 64
@@ -69,6 +69,14 @@ global jit_exit_requested
 		%endif
 		%assign shift shift+1
 	%endrep
+%endmacro
+
+%macro mul_by_power2 2
+	_divmul_by_pow2shift shl, %1, %2
+%endmacro
+
+%macro div_by_power2 2
+	_divmul_by_pow2shift shr, %1, %2
 %endmacro
 
 %macro create_branch_template 2
@@ -100,6 +108,21 @@ create_branch_template bmi, cmovs
 create_branch_template bvc, cmovno
 create_branch_template bvs, cmovo
 
+global jmp_epilogue
+global jmp_epilogue_size
+
+jmp_epilogue:
+		mov rax, [pnes_reg + pnes_state_t.jit_cache + rdx]
+		or rax, rax
+		jz @@check_jit_table
+		jmp rax
+	@@check_jit_table:
+		jmp [pnes_reg + pnes_state_t.jit_func_find_branch]
+jmp_epilogue_end:
+
+jmp_epilogue_size: dd (jmp_epilogue_end - jmp_epilogue)
+
+
 jit_prologue:
 		cmp byte [pnes_reg + pnes_state_t.exit_status], 0
 		jz @@gogo
@@ -120,18 +143,18 @@ jit_find_branch:
 		jmp jit_exit
 @@not_infinite:
 		mov ecx, edx
-		shr ecx, BANK_ADDR_SHIFT
+		shr ecx, PAGE_SHIFT
 		movzx ecx, byte [pnes_reg + rcx + pnes_state_t.addr_to_bank_id]
-		shift_by_pow2 shl, ecx, JIT_SLOTS_PER_BANK
+		mul_by_power2 ecx, JIT_SLOTS_PER_BANK
 		mov eax, edx
-		shift_by_pow2 shr, eax, JIT_BUCKET_SIZE
+		div_by_power2 eax, JIT_BUCKET_SIZE
 		add eax, ecx
 		mov rax, qword [pnes_reg + rax * 8 + pnes_state_t.jit_pages]
 @@check_next:
 		or rax, rax
 		jz @@jit_exit_not_translated
 		mov ecx, dword [rax + jit_page_t.addr]
-		cmp edx, edx
+		cmp ecx, edx
 		jnz @@next_translated
 		jmp [rax + jit_page_t.code]
 @@next_translated:

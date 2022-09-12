@@ -6,7 +6,9 @@
 
 static const char *op_to_name[] =
 {
-	"CFL", "SFL", "MOV", "JMP", "CMP", "ADD", "NOP", "ADC", "SBC", "AND", "XOR", "OR ", "ASL", "LSR", "ROL", "ROR", "PSH", "POP", "END", "CCE"
+	"CFL", "SFL", "MOV", "CMP", "ADD", "NOP", "ADC", "SBC",
+	"AND", "XOR", "OR ", "ASL", "LSR", "ROL", "ROR", "PSH",
+	"POP", "RET", "JMP", "CCE"
 };
 
 static const char *oper_to_name[] =
@@ -51,7 +53,7 @@ void dump_block(const block_t *b)
 		printf_cols(24, "=> %s %s %s (%04X, %04X)",
 			op_to_name[inst->operation],
 			oper_to_name[inst->operand[0].type], oper_to_name[inst->operand[1].type],
-			inst->operand[0].value, inst->operand[1].value);
+			(u16)inst->operand[0].value, (u16)inst->operand[1].value);
 		printf(" ; ");
 		for(il_oper_type_t reg = il_oper_a; reg < il_oper_num_regs; ++reg)
 		{
@@ -159,7 +161,7 @@ static block_t *create_block(u16 addr)
 	block_t *b = malloc(sizeof(*b) + sizeof(b->instr[0]) * DEFAULT_NUM_INSTR);
 	memset(b, 0, sizeof(*b));
 	b->alloc_instr = DEFAULT_NUM_INSTR;
-	b->bank_id = pnes->addr_to_bank_id[addr >> BANK_ADDR_SHIFT];
+	b->bank_id = pnes->addr_to_bank_id[addr >> PAGE_SHIFT];
 	b->addr = addr;
 	return b;
 }
@@ -211,7 +213,7 @@ static bool _conv_store_operand(il_operand_t *out, const decode_t *d)
 		case oper_zpg_x:
 		case oper_zpg_y:
 			out->type = il_oper_mem;
-			out->addr = d->operand.as_u16;
+			out->value = d->operand.as_u16;
 			break;
 		default:
 			return false;
@@ -240,7 +242,7 @@ static void convert_load_operand(il_operand_t *out, const decode_t *d)
 	if(oper_imm == d->op->oper)
 	{
 		out->type = il_oper_imm;
-		out->immidiate = d->operand.as_u8;
+		out->value = d->operand.as_u8;
 		return;
 	}
 
@@ -512,7 +514,7 @@ static jit_page_t *jit_translate_at(u16 addr)
 		decode_t d;
 		if(!decode_at(&d, addr))
 		{
-			pnes_errorf("Unable to translate at %04x:%04X\n", pnes->addr_to_bank_id[addr >> BANK_ADDR_SHIFT], addr);
+			pnes_errorf("Unable to translate at %04x:%04X\n", pnes->addr_to_bank_id[addr >> PAGE_SHIFT], addr);
 			goto cleanup;
 		}
 		//
@@ -585,11 +587,18 @@ static jit_page_t *jit_translate_at(u16 addr)
 				if(oper_jmp == d.op->oper)
 				{
 					// TODO XXX : If jump to self --- Fast forward entire frame!
-
 					pnes_logf("Inlining unconditional jump => 0x%08X (TODO XXX LOOP-CHECK!?!?!?!)\n", d.operand.as_u16);
 					// TODO XXX : Make sure it is the same bank
 					addr = d.operand.as_u16;
 					continue;
+				}
+				else if(oper_ind == d.op->oper)
+				{
+					add_instruction(&b, op_jmpend, il_oper_jmp_ind, d.operand.as_u16, il_oper_none, 0, &d, &cs);
+				}
+				else
+				{
+					pnes_fatal("Eeeh? What kind of jump is this?\n");
 				}
 			}
 			goto end_of_block;
@@ -606,13 +615,25 @@ static jit_page_t *jit_translate_at(u16 addr)
 			case mnem_tya: add_transfer_instruction(&b, &cs, &d, il_oper_y, il_oper_a); break;
 
 			case mnem_jsr:
-				// TODO XXX Implement JSR-inlining
-				pnes_logf("TODO XXX INVESTIGATE JSR-inlining!\n");
-			case mnem_brk:
-			case mnem_rts:
-			case mnem_rti:
+				add_instruction(&b, op_push, il_oper_none, 0, il_oper_imm, (addr + 2) >> 8, &d, &cs);
+				add_instruction(&b, op_push, il_oper_none, 0, il_oper_imm, (addr + 2) & 0xFF, &d, &cs);
+				if(PAGE_FLAG_FIXED == (pnes_page(addr).flags & (PAGE_FLAG_FIXED | PAGE_FLAG_IO_READ)))
+				{
+					pnes_logf("Inline'ing JSR - TODO XXX Fix infinite recursion!!.\n");
+					addr = d.operand.as_u16;
+					continue;
+				}
+				add_instruction(&b, op_jmpend, il_oper_jmp, d.operand.as_u16, il_oper_none, 0, &d, &cs);
 				goto end_of_block;
-
+			case mnem_rts:
+				add_instruction(&b, op_ret, il_oper_none, 0, il_oper_none, 0, &d, &cs);
+				goto end_of_block;
+			case mnem_brk:
+				pnes_fatal("BRKKKKK");
+				break;
+			case mnem_rti:
+				pnes_fatal("HaLP!");
+				goto end_of_block;
 			case mnem_bcc:
 			case mnem_bcs:
 			case mnem_beq:
@@ -658,7 +679,7 @@ static jit_page_t *get_jit_page(u8 bank, u16 addr)
 
 static jit_page_t *get_curr_jit_page(u16 addr)
 {
-	u8 bank = pnes->addr_to_bank_id[addr >> BANK_ADDR_SHIFT];
+	u8 bank = pnes->addr_to_bank_id[addr >> PAGE_SHIFT];
 	return get_jit_page(bank, addr);
 }
 

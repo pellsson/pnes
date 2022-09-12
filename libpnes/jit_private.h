@@ -8,7 +8,6 @@ typedef enum il_op
 	op_cflag,
 	op_sflag,
 	op_move,
-	op_jmp,
 	op_cmp,
 	op_add,
 	op_nop,
@@ -23,7 +22,8 @@ typedef enum il_op
 	op_ror,
 	op_push,
 	op_pop,
-	op_end,
+	op_ret,
+	op_jmpend,
 	op_ccend
 }
 il_op_t;

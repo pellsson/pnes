@@ -26,8 +26,9 @@
 #define r15 15
 
 #define clobber0_reg rax
-#define clobber1_reg rcx
-#define clobber2_reg rdx
+#define clobber1_reg rdx
+#define memory_reg rcx
+#define transfer_reg rdx
 
 #ifdef PNES_WIN
 	//
@@ -269,6 +270,16 @@ static void emit_enc_op(u8 op, u8 reg_or_grp, const rm_operand_t *rm, u64 imm, e
 	name.scale = 0; \
 	name.disp = d	
 
+#define set_rm_bdi(name, b, idx, d) \
+	name.base = b; \
+	name.index = idx; \
+	name.scale = 1; \
+	name.disp = d	
+
+#define create_rm_bdi(name, b, idx, d) \
+	rm_operand_t name; \
+	set_rm_bdi(name, b, idx, d)
+
 #define create_rm_bd(name, b, d) \
 	rm_operand_t name; \
 	set_rm_bd(name, b, d)
@@ -277,9 +288,55 @@ static void emit_enc_op(u8 op, u8 reg_or_grp, const rm_operand_t *rm, u64 imm, e
 
 #include "gen_emit_x64.h"
 
+static void emit_inc_r32(u8 dst)
+{
+	create_rm_b(rm, dst);
+	emit_enc_op(0xFF, 0, &rm, 0, EMIT_USE_GROUP);
+}
+
+static void emit_inc_r64(u8 dst)
+{
+	create_rm_b(rm, dst);
+	emit_enc_op(0xFF, 0, &rm, 0, EMIT_OPERAND_64 | EMIT_USE_GROUP);
+}
+
+static void emit_dec_r32(u8 dst)
+{
+	create_rm_b(rm, dst);
+	emit_enc_op(0xFF, 1, &rm, 0, EMIT_USE_GROUP);
+}
+
+static void emit_dec_r64(u8 dst)
+{
+	create_rm_b(rm, dst);
+	emit_enc_op(0xFF, 1, &rm, 0, EMIT_OPERAND_64 | EMIT_USE_GROUP);
+}
+
+static void emit_shl_r32_i8(u8 dst, u8 imm)
+{
+	create_rm_b(rm, dst);
+	emit_enc_op(0xC1, 4, &rm, imm, EMIT_USE_GROUP | EMIT_IMM8);
+}
+
+static void emit_or_r32_r32(u8 dst, u8 src)
+{
+	create_rm_b(rm, dst);
+	emit_enc_op(0x09, src, &rm, 0, 0);
+}
+
 static void emit_movzx_r64_m8(u8 dst, const rm_operand_t *rm)
 {
 	emit_enc_op(0xB6, dst, rm, 0, EMIT_OPERAND_64 | EMIT_OP_EXT | EMIT_MEM);
+}
+
+static void emit_movzx_r32_m8(u8 dst, const rm_operand_t *rm)
+{
+	emit_enc_op(0xB6, dst, rm, 0, EMIT_OP_EXT | EMIT_MEM);
+}
+
+static void emit_movzx_r64_m16(u8 dst, const rm_operand_t *rm)
+{
+	emit_enc_op(0xB7, dst, rm, 0, EMIT_OPERAND_64 | EMIT_OP_EXT | EMIT_MEM);
 }
 
 static void emit_mov_r64_i64(u8 dst, u64 imm)
@@ -412,10 +469,16 @@ static void mem_commit_flags(const rm_operand_t *rm, u8 flags)
 typedef enum access_strategy
 {
 	access_pnes_offset,
+	access_ptr
 }
 access_strategy_t;
 
-static pnes_inline bool emit_memory_access(oper_t type, const il_operand_t *opr, bool write, u64 *access, access_strategy_t *strategy)
+static bool mapper_is_io_space(u16 addr)
+{
+	return addr >= 0x2000 && addr < 0x4020;
+}
+
+static pnes_inline bool solve_memory_access(oper_t type, const il_operand_t *opr, bool write, u64 *access, access_strategy_t *strategy)
 {
 	(void)write;
 
@@ -500,21 +563,8 @@ static pnes_inline bool emit_memory_access(oper_t type, const il_operand_t *opr,
 	}
 	else if(oper_ind == type)
 	{
-		//u16 addr = opr->addr;
-
-		//if(addr < 0x2000)
-		//{
-		//	addr &= 0x7FF;
-		//	if(0xFF != (addr & 0xFF))
-		//	{
-		//		// read 16-bit directly from ram
-		//	}
-		//	else
-		//	{
-		//		// overlap situation (no carry)
-		//	}
-		//}
-		//// else? :(
+		// Should be handled inline in jmp-ind
+		return false;
 	}
 	else if(oper_ind_y == type)
 	{
@@ -531,8 +581,8 @@ static void load_flags(const instruction_t *p)
 	if((rflags & PNES_FLAG_C) && !(pnes->valid_flags & PNES_FLAG_C))
 	{
 		create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, C));
-		emit_mov_r8_m8(clobber2_reg, &rm);
-		emit_shl_r8_i8(clobber2_reg, 8);
+		emit_mov_r8_m8(clobber0_reg, &rm);
+		emit_shl_r8_i8(clobber0_reg, 8);
 	}
 	if(rflags & (PNES_FLAG_V | PNES_FLAG_N | PNES_FLAG_Z))
 	{
@@ -556,7 +606,7 @@ static bool encode_many(const instruction_t *p, enc_nomem enc_r_i, enc_nomem enc
 
 	if(il_oper_mem == dst->type)
 	{
-		if(!emit_memory_access(p->org_op->oper, dst, true, &access, &as))
+		if(!solve_memory_access(p->org_op->oper, dst, true, &access, &as))
 		{
 			return false;
 		}
@@ -616,7 +666,7 @@ static bool encode_many(const instruction_t *p, enc_nomem enc_r_i, enc_nomem enc
 		}
 		else if(il_oper_mem == src->type)
 		{
-			if(!emit_memory_access(p->org_op->oper, src, false, &access, &as))
+			if(!solve_memory_access(p->org_op->oper, src, false, &access, &as))
 			{
 				return false;
 			}
@@ -731,7 +781,7 @@ static bool write_op_adc(const instruction_t *p)
 
 static bool write_op_xor(const instruction_t *p)
 {
-	return encode_many(p, emit_adc_r8_i8, emit_adc_r8_r8, emit_adc_r8_m8, emit_adc_m8_r8, emit_adc_m8_i8, after_set_nz);
+	return encode_many(p, emit_xor_r8_i8, emit_xor_r8_r8, emit_xor_r8_m8, emit_xor_m8_r8, emit_xor_m8_i8, after_set_nz);
 }
 
 extern void bcc_epilogue_bne(void);
@@ -830,6 +880,10 @@ static bool write_op_push(const instruction_t *p)
 	{
 		emit_mov_m8_r8(&rm_sp, a_reg);
 	}
+	else if(il_oper_imm == p->operand[1].type)
+	{
+		emit_mov_m8_i8(&rm_sp, p->operand[1].immidiate);
+	}
 	else if(il_oper_p == p->operand[1].type)
 	{
 		create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, N));
@@ -878,6 +932,7 @@ static bool write_op_pop(const instruction_t *p)
 	if(il_oper_a == p->operand[0].type)
 	{
 		emit_mov_r8_m8(a_reg, &rm_sp);
+		reg_commit_flags(a_reg, p->commit_flags);
 	}
 	else if(il_oper_p == p->operand[0].type)
 	{
@@ -900,6 +955,66 @@ static bool write_op_pop(const instruction_t *p)
 		pnes_fatal("Implement more pops");
 	}
 
+	return true;
+}
+
+void jmp_epilogue(void);
+extern uint32_t jmp_epilogue_size;
+
+static bool write_op_jmp(const instruction_t *p)
+{
+	const il_operand_t * const dst = p->operand;
+
+	if(il_oper_jmp_ind == dst->type)
+	{
+		u16 addr = dst->addr;
+		const page_info_t * const pg = pnes->page_table + pnes_page_idx(addr);
+
+		if(((addr + 1) & 0xFF00) != (addr & 0xFF00))
+		{
+			// IND is add without carry, if it intersects page boundaries we must honor that.
+			// For now just die. For later, force emulation. For later later, fix.
+			pnes_fatal("Force emulation...");
+		}
+
+		if(pg->flags & PAGE_FLAG_IO_READ)
+		{
+			pnes_fatal("Solve this!");
+		}
+
+		if(!(pg->flags & PAGE_FLAG_FIXED))
+		{
+			pnes_fatal("Solve thso too :(");
+		}
+
+		emit_mov_r64_i64(memory_reg, (uptr)(pg->data + (addr & PAGE_OFFSET_MASK)));
+		create_rm_b(rm, memory_reg);
+		emit_movzx_r64_m16(transfer_reg, &rm);
+
+		emit_bytes((const void *)jmp_epilogue, jmp_epilogue_size);
+		return true;
+	}
+	else
+	{
+		pnes_fatal("What is this jump doing here...?");
+	}
+
+	return true;
+}
+
+static bool write_op_ret(const instruction_t *p)
+{
+	create_rm_bdi(rm, pnes_reg, sp_reg, pnes_offsetof(pnes_state_t, ram) + 0x100);
+	
+	emit_inc_r8(sp_reg);
+	emit_movzx_r64_m8(transfer_reg, &rm);
+	emit_inc_r8(sp_reg);
+	emit_movzx_r32_m8(clobber0_reg, &rm);
+	emit_shl_r32_i8(clobber0_reg, 8);
+	emit_or_r32_r32(transfer_reg, clobber0_reg);
+	emit_inc_r32(transfer_reg);
+
+	emit_bytes((const void *)jmp_epilogue, jmp_epilogue_size);
 	return true;
 }
 
@@ -1004,6 +1119,12 @@ jit_page_t *jit_assemble_block(block_t *b)
 				break;
 			case op_pop:
 				rc = write_op_pop(p);
+				break;
+			case op_ret:
+				rc = write_op_ret(p);
+				break;
+			case op_jmpend:
+				rc = write_op_jmp(p);
 				break;
 			case op_ccend:
 				rc = write_cc_end(p);

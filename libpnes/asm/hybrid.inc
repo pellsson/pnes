@@ -25,8 +25,8 @@ struc pheap_t
     .value resq 1
 endstruc
 
-%define page_read_u8_proto  ptr
-%define page_write_u8_proto ptr
+%define read_cb  ptr
+%define write_cb ptr
 
 %define PNES_CONST_DEF(name, v) name equ v
 %define PNES_FLAG_DEF(name, v)  name equ v
