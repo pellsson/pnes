@@ -1,4 +1,5 @@
 #include "pnes.h"
+#include "emulator.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -88,7 +89,7 @@ static int run_test()
 #endif
 		{
 			// emu_dump();
-			pnes_emu_step();
+			emu_step();
 			++tested_instructions;
 		}
 
@@ -137,7 +138,6 @@ int main()
 	{
 		memcpy(pnes->ram, test_image, 0x400);
 		
-		pnes_power();
 		pnes->pc = 0x8000;
 
 		rc = run_test();

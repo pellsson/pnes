@@ -20,6 +20,17 @@ pnes_inline static u16 read_u16_no_carry(u16 addr)
 
 #include "gen_lookups.h"
 
+typedef enum int_type
+{
+	int_type_nmi,
+	int_type_rst,
+	int_type_brk,
+	int_type_irq
+}
+int_type_t;
+
+static const u16 int_vectors[] = { 0xFFFA, 0xFFFC, 0xFFFE, 0xFFFE };
+
 pnes_inline static void update_nz(u8 v)
 {
 	pnes->status &= ~(PNES_FLAG_N | PNES_FLAG_Z);
@@ -31,6 +42,18 @@ pnes_inline static void update_cv(u8 x, u8 y, s16 r)
 	pnes->status &= ~(PNES_FLAG_C | PNES_FLAG_V);
 	pnes->status |= (((u16)r) >> 8) & 1;
 	pnes->status |= (~(x ^ y) & (x ^ r) & 0x80) >> 1;
+}
+
+pnes_inline static void interrupt(int_type_t type)
+{
+	if(int_type_rst != type)
+	{
+		push(pnes->pc >> 8);
+		push(pnes->pc & 0xFF);
+		push(pnes->status | PNES_FLAG_X | ((int_type_brk == type) ? PNES_FLAG_B : 0));
+	}
+	pnes->status |= PNES_FLAG_I;
+	pnes->pc = pnes_read_u16(int_vectors[type]);
 }
 
 #define DECODE_NONE()
@@ -65,7 +88,7 @@ pnes_inline static void update_cv(u8 x, u8 y, s16 r)
 #define EXECUTE_STORE(reg) pnes_write_u8(addr, reg)
 #define EXECUTE_BRANCH(flag, c) if((c) == (pnes->status & (flag))) { pnes->pc += ((s8)v); }
 #define EXECUTE_NOP()
-#define EXECUTE_BRK() pnes->pc += 1; pnes_raise_brk()
+#define EXECUTE_BRK() pnes->pc += 1; interrupt(int_type_brk)
 #define EXECUTE_JMP() pnes->pc = addr
 
 #define EXECUTE_PLP() pnes->status = pop()
@@ -170,7 +193,33 @@ pnes_inline static void update_cv(u8 x, u8 y, s16 r)
 
 #include "gen_emulator.h"
 
-void pnes_emu_step(void)
+void emu_sync_to_status(void)
+{
+	u8 v = (pnes->N << 7) | (pnes->V << 6) | PNES_FLAG_X | PNES_FLAG_B
+		 | (pnes->D << 3) | (pnes->I << 2) | (pnes->Z << 1) | pnes->C;
+	pnes->status = v;
+}
+
+void emu_sync_from_status(void)
+{
+	*((u64 *)&pnes->C) = *(const u64 *)(plp_to_pnes + pnes->status);
+}
+
+void emu_step(void)
 {
 	dispatch_table[pnes_read_u8(pnes->pc++)]();
+}
+
+void emu_reset(void)
+{
+	interrupt(int_type_rst);
+	emu_sync_from_status();
+}
+
+void emu_power(void)
+{
+	pnes->status = PNES_FLAG_X | PNES_FLAG_B;
+	pnes->a = pnes->x = pnes->y = pnes->sp = 0;
+
+	emu_reset();
 }

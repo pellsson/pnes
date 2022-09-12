@@ -629,8 +629,24 @@ static jit_page_t *jit_translate_at(u16 addr)
 				add_instruction(&b, op_ret, il_oper_none, 0, il_oper_none, 0, &d, &cs);
 				goto end_of_block;
 			case mnem_brk:
-				pnes_fatal("BRKKKKK");
-				break;
+			{
+				u16 brk_addr;
+				if(!pnes_page_is_simple_r(addr))
+				{
+					pnes_fatal("Solve. Emulate only????");
+				}
+
+				pnes_logf("BRK is BRKen. Needs to honor banking. It doesnt.");
+				brk_addr = pnes_read_u16(0xFFFE);
+				add_set_flag_instruction(&b, &cs, &d, il_oper_flag_i);
+				// BRK actually increments by 2.
+				add_instruction(&b, op_push, il_oper_none, 0, il_oper_imm, (addr + 2) >> 8, &d, &cs);
+				add_instruction(&b, op_push, il_oper_none, 0, il_oper_imm, (addr + 2) & 0xFF, &d, &cs);
+				add_instruction(&b, op_push, il_oper_none, 0, il_oper_p, 0, &d, &cs);
+
+				add_instruction(&b, op_jmpend, il_oper_jmp, brk_addr, il_oper_none, 0, &d, &cs);
+			}
+			goto end_of_block;
 			case mnem_rti:
 				pnes_fatal("HaLP!");
 				goto end_of_block;

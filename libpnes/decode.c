@@ -41,6 +41,7 @@ bool decode_at(decode_t *dis, u16 addr)
 	dis->op = op;
 	dis->addr.bank = pnes->addr_to_bank_id[addr >> PAGE_SHIFT];
 	dis->addr.addr = addr;
+	dis->operand.as_u16 = 0;
 	switch(op->oper)
 	{
 		case oper_none:

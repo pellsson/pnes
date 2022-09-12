@@ -386,6 +386,11 @@ static void emit_seto_m8(const rm_operand_t *rm)
 	emit_enc_op(0x90, 0, rm, 0, EMIT_MEM | EMIT_USE_GROUP | EMIT_OP_EXT);
 }
 
+static void emit_stc(void)
+{
+	emit_u8(0xF9);
+}
+
 static void emit_clc(void)
 {
 	emit_u8(0xF8);
@@ -539,11 +544,19 @@ static pnes_inline bool solve_memory_access(oper_t type, const il_operand_t *opr
 		//	//
 		//}
 	}
-	else if((oper_zpg_x == type)
-		 || (oper_zpg_y == type)
-		 || (oper_ind_x == type))
+	else if((oper_zpg_x == type) || (oper_zpg_y == type))
 	{
-		//pnes_trap_assert(opr->addr < 0x100, "wat??")
+		pnes_trap_assert(opr->addr < 0x100, "wat??");
+
+		if(((opr->addr & 0x7FF) + 0xFF) < (opr->addr & 0x7FF))
+		{
+			//
+			// We are in the area 0x701=>0x7FF
+			// Since the effective address is offset by X or Y it might would overlap
+			//
+			pnes_fatal("Write me!");
+		}
+
 
 		//emit_lea64_reg_mem(clobber1_reg, pnes_reg, pnes_offsetof(pnes_state_t, ram) + opr->addr);
 		//emit_add8_reg_reg(clobber1_reg, (oper_zpg_y == opr->native_type) ? y_reg : x_reg);
@@ -560,6 +573,10 @@ static pnes_inline bool solve_memory_access(oper_t type, const il_operand_t *opr
 		//*strategy = PNES_MAS_REG_C0C1;
 
 		//return 0;
+	}
+	else if(oper_ind_x == type)
+	{
+		return false;
 	}
 	else if(oper_ind == type)
 	{
@@ -694,33 +711,38 @@ static bool encode_many(const instruction_t *p, enc_nomem enc_r_i, enc_nomem enc
 	return false;
 }
 
-static bool write_op_cflag(const instruction_t *p)
+static bool write_op_set_flag(const instruction_t *p, int set)
 {
-	pnes_trap_assert(0 != p->commit_flags, "No flags to clear\n"); // todo make sure its just one?
-	pnes_trap_assert(0 == (p->commit_flags & (PNES_FLAG_N | PNES_FLAG_Z)), "Impossible?");
+	il_oper_type_t flag = p->operand[0].type;
 
-	if(PNES_FLAG_D & p->commit_flags)
+	if(il_oper_flag_d == flag)
 	{
 		create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, D));
-		emit_mov_m8_i8(&rm, 0);
+		emit_mov_m8_i8(&rm, set);
 	}
-	if(PNES_FLAG_I & p->commit_flags)
+	else if(il_oper_flag_i == flag)
 	{
 		create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, I));
-		emit_mov_m8_i8(&rm, 0);
+		emit_mov_m8_i8(&rm, set);
 	}
-	if(PNES_FLAG_C & p->commit_flags)
+	else if(il_oper_flag_c == flag)
 	{
-		emit_clc();
-		pnes->valid_flags |= PNES_FLAG_C;
-		if(p->commit_flags & PNES_FLAG_C)
+		if(set)
 		{
-			create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, C));
-			emit_setc_m8(&rm);
+			emit_stc();
 		}
+		else
+		{
+			emit_clc();
+		}
+
+		create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, C));
+		emit_setc_m8(&rm);
+		pnes->valid_flags |= PNES_FLAG_C;
 	}
-	if(PNES_FLAG_V & p->commit_flags)
+	else if(il_oper_flag_v == flag)
 	{
+		pnes_trap_assert(0 == set, "No instruction to set v?");
 		//
 		// Dont commit any x64 code here to clear native V.
 		// If it is a BVc jump, then V is loaded at exit.
@@ -728,6 +750,10 @@ static bool write_op_cflag(const instruction_t *p)
 		//
 		create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, V));
 		emit_mov_m8_i8(&rm, 0);
+	}
+	else
+	{
+		pnes_fatal("What flag is that...?");
 	}
 
 	return true;
@@ -992,7 +1018,12 @@ static bool write_op_jmp(const instruction_t *p)
 		emit_movzx_r64_m16(transfer_reg, &rm);
 
 		emit_bytes((const void *)jmp_epilogue, jmp_epilogue_size);
-		return true;
+	}
+	else if(il_oper_jmp == dst->type)
+	{
+		// Ungodly...
+		emit_mov_r64_i64(transfer_reg, dst->addr);
+		emit_bytes((const void *)jmp_epilogue, jmp_epilogue_size);
 	}
 	else
 	{
@@ -1090,12 +1121,11 @@ jit_page_t *jit_assemble_block(block_t *b)
 		switch(p->operation)
 		{
 			case op_cflag:
-				rc = write_op_cflag(p);
+				rc = write_op_set_flag(p, 0);
 				break;
-			/*
 			case op_sflag:
+				rc = write_op_set_flag(p, 1);
 				break;
-			*/
 			case op_add:
 				rc = write_op_add(p);
 				break;

@@ -116,10 +116,10 @@ decode_t;
 
 #define pnes_page_idx(addr) ((addr) >> PAGE_SHIFT)
 #define pnes_page(addr) pnes->page_table[pnes_page_idx((addr))]
+#define pnes_page_is_simple_r(addr) \
+	(PAGE_FLAG_FIXED == (pnes_page((addr)).flags & (PAGE_FLAG_FIXED | PAGE_FLAG_IO_READ)))
 
 bool pnes_initialize(void);
-void pnes_power(void);
-void pnes_raise_brk(void);
 
 u8 pnes_read_u8(u16 addr);
 u16 pnes_read_u16(u16 addr);

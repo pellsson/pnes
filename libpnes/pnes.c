@@ -1,39 +1,12 @@
 #include "pnes.h"
 #include "mapper.h"
+#include "emulator.h"
 #include "io.h"
 
 pnes_state_t *pnes = NULL;
 
 extern void jit_find_branch(void);
 extern void jit_exit_requested(void);
-
-typedef enum int_type
-{
-	int_type_nmi,
-	int_type_rst,
-	int_type_brk,
-	int_type_irq
-}
-int_type_t;
-
-static const u16 int_vectors[] = { 0xFFFA, 0xFFFC, 0xFFFE, 0xFFFE };
-
-pnes_inline static void push(u8 v)
-{
-	pnes->ram[0x100 | pnes->sp--] = v;
-}
-
-pnes_inline static void interrupt(int_type_t type)
-{
-	if(int_type_rst != type)
-	{
-		push(pnes->pc >> 8);
-		push(pnes->pc & 0xFF);
-		push(pnes->status | PNES_FLAG_X | ((int_type_brk == type) ? PNES_FLAG_B : 0));
-	}
-	pnes->status |= PNES_FLAG_I;
-	pnes->pc = pnes_read_u16(int_vectors[type]);
-}
 
 u8 pnes_read_u8(u16 addr)
 {
@@ -62,19 +35,6 @@ void pnes_write_u8(u16 addr, u8 v)
 	}
 
 	pg->data[addr & PAGE_OFFSET_MASK] = v;
-}
-
-void pnes_raise_brk(void)
-{
-	interrupt(int_type_brk);
-}
-
-void pnes_power(void)
-{
-	pnes->status = 0;
-	pnes->a = pnes->x = pnes->y = pnes->sp = 0;
-
-	interrupt(int_type_rst);
 }
 
 bool pnes_initialize(void)
@@ -131,7 +91,7 @@ bool pnes_initialize(void)
 
 	mapper_initialize();
 
-	pnes_power();
+	emu_reset();
 
 	return true;
 cleanup:
