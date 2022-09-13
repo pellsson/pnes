@@ -8,41 +8,32 @@ bits 64
 	%define arg0_reg rcx
 	%define arg1_reg rdx
 
-	%define clobber0_reg rax
-	%define clobber1_reg rcx
-	%define clobber2_reg rdx
-	;
-	; These must ALL be in non-volatile registers and synced with jit_build_x64.c
-	;
-	%define a_reg rbx 
-	%define x_reg r12
-	%define y_reg r13
-	%define sp_reg r14
 	%define pnes_reg rdi
-	; TODO XXX - Is this possible to deduce from the 64-bit registers with some magic yasm keyword?
-	%define a_regb bl 
-	%define x_regb r12b
-	%define y_regb r13b
-	%define sp_regb r14b
 %else
 	%define arg0_reg rdi
 	%define arg1_reg rsi
 
-	%define clobber0_reg rax
-	%define clobber1_reg rcx
-	%define clobber2_reg rdx
-
-	%define a_reg rbx
-	%define x_reg r12
-	%define y_reg r13
-	%define sp_reg r14
 	%define pnes_reg r15
-
-	%define a_regb bl
-	%define x_regb r12b
-	%define y_regb r13b
-	%define sp_regb r14b
 %endif
+
+%define a_reg rbx 
+%define x_reg r12
+%define y_reg r13
+%define sp_reg r14
+
+%define a_regb bl
+%define x_regb r12b
+%define y_regb r13b
+%define sp_regb r14b
+
+%define clobber0_reg rax
+%define clobber1_reg rcx
+
+%define memory_reg rcx
+%define transfer_reg rdx
+%define transfer_reg32 edx
+%define transfer_reg16 dx
+
 
 extern pnes
 
@@ -84,9 +75,9 @@ global jit_exit_requested
 	global bcc_epilogue_%1_end
 	bcc_epilogue_%1:
 		mov ecx, 0xB00BFACE
-		mov edx, 0xB00BFACE
-		%2 edx, ecx
-		mov rax, [pnes_reg + pnes_state_t.jit_cache + rdx]
+		mov transfer_reg32, 0xB00BFACE
+		%2 transfer_reg32, ecx
+		mov rax, [pnes_reg + pnes_state_t.jit_cache + transfer_reg]
 		or rax, rax
 		jz %%check_jit_table
 		jmp rax
@@ -112,7 +103,7 @@ global jmp_epilogue
 global jmp_epilogue_size
 
 jmp_epilogue:
-		mov rax, [pnes_reg + pnes_state_t.jit_cache + rdx]
+		mov rax, [pnes_reg + pnes_state_t.jit_cache + transfer_reg]
 		or rax, rax
 		jz @@check_jit_table
 		jmp rax
@@ -132,21 +123,45 @@ jit_prologue:
 		; jit block emitted here
 jit_prologue_end:
 
+%macro access_page_table 1
+		mov rax, memory_reg ; effective address
+		shr rax, PAGE_SHIFT
+		mul_by_power2 rax, page_info_t_size
+		test qword [pnes_reg + (pnes_state_t.page_table + page_info_t.flags) + rax], %1
+		je %%not_io
+%%fix_io:
+		int 3 ; Fix io access
+		jmp %%fix_io
+%%not_io:
+		mov rax, [pnes_reg + (pnes_state_t.page_table + page_info_t.data) + rax]
+		and memory_reg, PAGE_OFFSET_MASK
+		add memory_reg, rax
+%endmacro
+
+global jit_read_page_table
+global jit_read_page_table_end
+
+global jit_write_page_table
+global jit_write_page_table_end
+
+jit_read_page_table:
+		access_page_table PAGE_FLAG_IO_READ
+jit_read_page_table_end:
+
+jit_write_page_table:
+		access_page_table PAGE_FLAG_IO_WRITE
+jit_write_page_table_end:
+
 jit_exit_requested:
 		mov eax, JIT_EXIT_REQUESTED
 		jmp jit_exit_no_pc
 
 jit_find_branch:
-		or edx, edx
-		jge @@not_infinite
-		mov eax, JIT_EXIT_INFINITE_LOOP
-		jmp jit_exit
-@@not_infinite:
-		mov ecx, edx
+		mov ecx, transfer_reg32
 		shr ecx, PAGE_SHIFT
 		movzx ecx, byte [pnes_reg + rcx + pnes_state_t.addr_to_bank_id]
 		mul_by_power2 ecx, JIT_SLOTS_PER_BANK
-		mov eax, edx
+		mov eax, transfer_reg32
 		div_by_power2 eax, JIT_BUCKET_SIZE
 		add eax, ecx
 		mov rax, qword [pnes_reg + rax * 8 + pnes_state_t.jit_pages]
@@ -154,7 +169,7 @@ jit_find_branch:
 		or rax, rax
 		jz @@jit_exit_not_translated
 		mov ecx, dword [rax + jit_page_t.addr]
-		cmp ecx, edx
+		cmp ecx, transfer_reg32
 		jnz @@next_translated
 		jmp [rax + jit_page_t.code]
 @@next_translated:
@@ -163,7 +178,7 @@ jit_find_branch:
 @@jit_exit_not_translated:
 		mov eax, JIT_EXIT_NOT_TRANSLATED
 jit_exit:
-		mov word [pnes_reg + pnes_state_t.pc], dx
+		mov word [pnes_reg + pnes_state_t.pc], transfer_reg16
 jit_exit_no_pc:
 		mov byte [pnes_reg + pnes_state_t.a], a_regb
 		mov byte [pnes_reg + pnes_state_t.x], x_regb

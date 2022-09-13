@@ -132,6 +132,16 @@ int main()
 		return 666;
 	}
 
+	u16 addr = rand();
+	if(pnes->page_table[addr >> PAGE_SHIFT].flags & PAGE_FLAG_IO_READ)
+	{
+		printf("io");
+	}
+	else
+	{
+		printf("nah");
+	}
+
 	memcpy(pnes->rom, test_image + 0x8000, test_size - 0x8000);
 
 	for(int i = 0; i < 16; ++i)
@@ -145,6 +155,7 @@ int main()
 		{
 			break;
 		}
+		getchar();
 	}
 	
 	free(test_image);

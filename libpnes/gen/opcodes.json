@@ -187,7 +187,7 @@
         "cycles": 3,
         "mnem": "BIT",
         "operand": "ZPG",
-        "rflags": [ "N", "V" ],
+        "rflags": [],
         "wflags": [ "N", "Z", "V" ]
     },
     {
@@ -235,7 +235,7 @@
         "cycles": 4,
         "mnem": "BIT",
         "operand": "ABS",
-        "rflags": [ "N", "V" ],
+        "rflags": [],
         "wflags": [ "N", "Z", "V" ]
     },
     {

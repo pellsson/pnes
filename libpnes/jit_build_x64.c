@@ -276,6 +276,8 @@ static void emit_enc_op(u8 op, u8 reg_or_grp, const rm_operand_t *rm, u64 imm, e
 	name.scale = 1; \
 	name.disp = d	
 
+#define set_rm_b(name, b) set_rm_bd(name, b, 0)
+
 #define create_rm_bdi(name, b, idx, d) \
 	rm_operand_t name; \
 	set_rm_bdi(name, b, idx, d)
@@ -284,7 +286,9 @@ static void emit_enc_op(u8 op, u8 reg_or_grp, const rm_operand_t *rm, u64 imm, e
 	rm_operand_t name; \
 	set_rm_bd(name, b, d)
 
-#define create_rm_b(name, b) create_rm_bd(name, b, 0)
+#define create_rm_b(name, b) \
+	rm_operand_t name; \
+	set_rm_bd(name, b, 0)
 
 #include "gen_emit_x64.h"
 
@@ -318,10 +322,34 @@ static void emit_shl_r32_i8(u8 dst, u8 imm)
 	emit_enc_op(0xC1, 4, &rm, imm, EMIT_USE_GROUP | EMIT_IMM8);
 }
 
+static void emit_shl_r64_i8(u8 dst, u8 imm)
+{
+	create_rm_b(rm, dst);
+	emit_enc_op(0xC1, 4, &rm, imm, EMIT_OPERAND_64 | EMIT_USE_GROUP | EMIT_IMM8);
+}
+
+static void emit_shr_r32_i8(u8 dst, u8 imm)
+{
+	create_rm_b(rm, dst);
+	emit_enc_op(0xC1, 5, &rm, imm, EMIT_USE_GROUP | EMIT_IMM8);
+}
+
+static void emit_shr_r64_i8(u8 dst, u8 imm)
+{
+	create_rm_b(rm, dst);
+	emit_enc_op(0xC1, 5, &rm, imm, EMIT_OPERAND_64 | EMIT_USE_GROUP | EMIT_IMM8);
+}
+
 static void emit_or_r32_r32(u8 dst, u8 src)
 {
 	create_rm_b(rm, dst);
 	emit_enc_op(0x09, src, &rm, 0, 0);
+}
+
+static void emit_movzx_r64_r8(u8 dst, u8 src)
+{
+	create_rm_b(rm, src);
+	emit_enc_op(0xB6, dst, &rm, 0, EMIT_OPERAND_64 | EMIT_OP_EXT);
 }
 
 static void emit_movzx_r64_m8(u8 dst, const rm_operand_t *rm)
@@ -337,6 +365,12 @@ static void emit_movzx_r32_m8(u8 dst, const rm_operand_t *rm)
 static void emit_movzx_r64_m16(u8 dst, const rm_operand_t *rm)
 {
 	emit_enc_op(0xB7, dst, rm, 0, EMIT_OPERAND_64 | EMIT_OP_EXT | EMIT_MEM);
+}
+
+static void emit_add_r64_r64(u8 dst, u8 src)
+{
+	create_rm_b(rm, dst);
+	emit_enc_op(0x01, src, &rm, 0, EMIT_OPERAND_64);
 }
 
 static void emit_mov_r64_i64(u8 dst, u64 imm)
@@ -369,6 +403,11 @@ static void emit_lea_r64_m64(u8 dst, const rm_operand_t *rm)
 static void emit_setz_m8(const rm_operand_t *rm)
 {
 	emit_enc_op(0x94, 0, rm, 0, EMIT_MEM | EMIT_USE_GROUP | EMIT_OP_EXT);
+}
+
+static void emit_setnz_m8(const rm_operand_t *rm)
+{
+	emit_enc_op(0x95, 0, rm, 0, EMIT_MEM | EMIT_USE_GROUP | EMIT_OP_EXT);
 }
 
 static void emit_sets_m8(const rm_operand_t *rm)
@@ -444,13 +483,16 @@ static void reg_commit_flags(u8 reg, u8 flags)
 
 	commit_vc(flags);
 	
-	if((PNES_FLAG_N | PNES_FLAG_Z) != (pnes->valid_flags & (PNES_FLAG_N | PNES_FLAG_Z)))
+	if(flags & (PNES_FLAG_N | PNES_FLAG_Z))
 	{
-		emit_or_r8_r8(reg, reg);
-		pnes->valid_flags = PNES_FLAG_N | PNES_FLAG_Z;
-	}
+		if((PNES_FLAG_N | PNES_FLAG_Z) != (pnes->valid_flags & (PNES_FLAG_N | PNES_FLAG_Z)))
+		{
+			emit_or_r8_r8(reg, reg);
+			pnes->valid_flags = PNES_FLAG_N | PNES_FLAG_Z;
+		}
 
-	commit_nz(flags);
+		commit_nz(flags);
+	}
 }
 
 static void mem_commit_flags(const rm_operand_t *rm, u8 flags)
@@ -462,133 +504,16 @@ static void mem_commit_flags(const rm_operand_t *rm, u8 flags)
 	
 	commit_vc(flags);
 
-	if((PNES_FLAG_N | PNES_FLAG_Z) != (pnes->valid_flags & (PNES_FLAG_N | PNES_FLAG_Z)))
+	if(flags & (PNES_FLAG_N | PNES_FLAG_Z))
 	{
-		emit_cmp_m8_i8(rm, 0);
-		pnes->valid_flags = PNES_FLAG_N | PNES_FLAG_Z;
-	}
-
-	commit_nz(flags);
-}
-
-typedef enum access_strategy
-{
-	access_pnes_offset,
-	access_ptr
-}
-access_strategy_t;
-
-static bool mapper_is_io_space(u16 addr)
-{
-	return addr >= 0x2000 && addr < 0x4020;
-}
-
-static pnes_inline bool solve_memory_access(oper_t type, const il_operand_t *opr, bool write, u64 *access, access_strategy_t *strategy)
-{
-	(void)write;
-
-	if(oper_zpg == type)
-	{
-		pnes_trap_assert(opr->addr < 0x100, "wat??");
-
-		*strategy = access_pnes_offset;
-		*access = pnes_offsetof(pnes_state_t, ram) + opr->addr;
-
-		return true;
-	}
-	else if(oper_abs == type)
-	{
-		if(opr->addr < 0x2000)
+		if((PNES_FLAG_N | PNES_FLAG_Z) != (pnes->valid_flags & (PNES_FLAG_N | PNES_FLAG_Z)))
 		{
-			//
-			// Calculate offset to byte inside the ram section and return it an offset
-			//
-			*strategy = access_pnes_offset;
-			*access = pnes_offsetof(pnes_state_t, ram) + (opr->addr & 0x7FF);
-
-			return true;
+			emit_cmp_m8_i8(rm, 0);
+			pnes->valid_flags = PNES_FLAG_N | PNES_FLAG_Z;
 		}
 
-		return false;
-		//
-		// TODO : Rom and IO
-		//
+		commit_nz(flags);
 	}
-	else if((oper_abs_x == type)
-		 || (oper_abs_y == type))
-	{
-		////
-		//// Address is computed as:
-		//// *((u16 *)addr) + x,y with carry
-		////
-		//if(opr->addr < 0x2000)
-		//{
-		//	u16 addr = opr->addr & 0x7FF;
-		//	//
-		//	// Silly optimization...
-		//	//
-		//	if(addr > 0x700)
-		//	{
-		//		//
-		//		// If we are at the last RAM page, since the add is with carry we might overlap out of bounds if x or y is high enough.
-		//		// Consider 0x701 + 0xFF == 0x800.
-		//		// For this reason, 
-		//		//
-		//	}
-		//	else
-		//	{
-		//		emit_movzx_reg64_mem16()
-		//	}
-		//	//
-		//	// 0x7F1
-		//	//
-		//}
-	}
-	else if((oper_zpg_x == type) || (oper_zpg_y == type))
-	{
-		pnes_trap_assert(opr->addr < 0x100, "wat??");
-
-		if(((opr->addr & 0x7FF) + 0xFF) < (opr->addr & 0x7FF))
-		{
-			//
-			// We are in the area 0x701=>0x7FF
-			// Since the effective address is offset by X or Y it might would overlap
-			//
-			pnes_fatal("Write me!");
-		}
-
-
-		//emit_lea64_reg_mem(clobber1_reg, pnes_reg, pnes_offsetof(pnes_state_t, ram) + opr->addr);
-		//emit_add8_reg_reg(clobber1_reg, (oper_zpg_y == opr->native_type) ? y_reg : x_reg);
-
-		//if(oper_ind_x == opr->native_type)
-		//{
-		//	// addr clobber1_reg, dereference it (Could be anywhere????)
-		//}
-		//else
-		//{
-		//	emit_mov8_reg_mem(clobber0_reg, clobber1_reg, 0);
-		//}
-
-		//*strategy = PNES_MAS_REG_C0C1;
-
-		//return 0;
-	}
-	else if(oper_ind_x == type)
-	{
-		return false;
-	}
-	else if(oper_ind == type)
-	{
-		// Should be handled inline in jmp-ind
-		return false;
-	}
-	else if(oper_ind_y == type)
-	{
-		// pnes_offsetof(pnes_state_t, ram) + (opr->addr & 0x7FF);
-	}
-
-	return false;
 }
 
 static void load_flags(const instruction_t *p)
@@ -613,49 +538,170 @@ typedef void (*enc_dstmem)(const rm_operand_t *rm, u8);
 typedef void (*enc_srcmem)(u8, const rm_operand_t *rm);
 typedef void (*enc_ba)(void);
 
+static pnes_inline bool is_fixed_and_direct(const page_info_t *pg, int read_access)
+{
+	u64 flags = PAGE_FLAG_FIXED;
+	flags |= read_access ? PAGE_FLAG_IO_READ : PAGE_FLAG_IO_WRITE;
+	return (PAGE_FLAG_FIXED == (pg->flags & flags));
+}
+
+static pnes_inline bool emit_memory_inst(const instruction_t *p, const rm_operand_t *rm, enc_srcmem read, enc_dstmem write, u8 arg, enc_ba after)
+{
+	if(read)
+	{
+		read(arg, rm);
+		after();
+		reg_commit_flags(arg, p->commit_flags);
+	}
+	else
+	{
+		write(rm, arg);
+		after();
+		mem_commit_flags(rm, p->commit_flags);
+	}
+
+	return (0 == pnes->emitter.error);
+}
+
+extern void jit_read_page_table(void);
+extern void jit_read_page_table_end(void);
+extern void jit_write_page_table(void);
+extern void jit_write_page_table_end(void);
+
+static pnes_inline bool emit_memory_operation(const instruction_t *p, const il_operand_t *opr, enc_srcmem read, enc_dstmem write, u8 arg, enc_ba after)
+{
+	int read_access = (0 == write);
+	oper_t type = p->org_op->oper;
+	rm_operand_t rm;
+
+	pnes_trap_assert(0 != read || 0 != write, "must either read or write...");
+
+	load_flags(p);
+
+	if(oper_zpg == type || oper_abs == type)
+	{
+		const page_info_t *pg = pnes->page_table + pnes_page_idx(opr->addr);
+		//
+		// Always true for zpg. Or at least I should hope so hehe.
+		//
+		if(is_fixed_and_direct(pg, read_access))
+		{
+			u32 page_offset = (u32)(uptr)(pg->data - (u8 *)pnes);
+			set_rm_bd(rm, pnes_reg, (page_offset + opr->addr));
+			return emit_memory_inst(p, &rm, read, write, arg, after);
+		}
+		else
+		{
+			pnes_fatal("Nah. Not enough code.");
+		}
+
+		return true;
+	}
+	if((oper_zpg_x == type) || (oper_zpg_y == type))
+	{
+		int index_reg = (oper_zpg_x == type) ? x_reg : y_reg;
+
+		if(0 == (opr->addr & 0xFF))
+		{
+			set_rm_bdi(rm, pnes_reg, index_reg,
+				pnes_offsetof(pnes_state_t, ram) + opr->addr);
+		}
+		else
+		{
+			//
+			// Zero-page indexing is WITHOUT carry
+			//
+			emit_movzx_r64_r8(memory_reg, index_reg);
+			emit_add_r8_i8(memory_reg, (u8)opr->addr);
+			set_rm_bdi(rm, pnes_reg, memory_reg,
+				pnes_offsetof(pnes_state_t, ram) + (opr->addr & ~0xFF));
+		}
+
+		return emit_memory_inst(p, &rm, read, write, arg, after);
+	}
+	else if((oper_abs_x == type) || (oper_abs_y == type))
+	{
+		int index_reg = (oper_abs_x == type) ? x_reg : y_reg;
+		if(pnes_page_idx(opr->addr) == pnes_page_idx(opr->addr + 0xFF))
+		{
+			const page_info_t *pg = pnes->page_table + pnes_page_idx(opr->addr);
+
+			if(is_fixed_and_direct(pg, read_access))
+			{
+				u32 page_offset = (u32)(uptr)(pg->data - (u8 *)pnes);
+				set_rm_bdi(rm, pnes_reg, index_reg, (page_offset + opr->addr));
+				return emit_memory_inst(p, &rm, read, write, arg, after);
+			}
+			else
+			{
+				pnes_fatal("Solve !fixed / io pages.");
+			}
+		}
+		else
+		{
+			// Solve this. Must go via page-table
+			pnes_fatal("Must go via page-table for abs,x|y in case of (jit)page boundary.");
+		}
+	}
+	else if(oper_ind_x == type)
+	{
+		pnes_trap_assert(opr->addr < 0x100, "kek x?");
+
+		emit_movzx_r64_r8(clobber0_reg, x_reg);
+		emit_add_r8_i8(clobber0_reg, (u8)opr->addr);
+		//
+		// TODO XXX This operation should be WITHOUT carry. But I am sooo tired of this fucking jit garbage at this point :)
+		//
+		set_rm_bdi(rm, pnes_reg, clobber0_reg, pnes_offsetof(pnes_state_t, ram));
+		emit_movzx_r64_m16(memory_reg, &rm);
+
+		const u8 *const start = (const u8 *)(read_access ? jit_read_page_table : jit_write_page_table);
+		const u8 *const end = (const u8 *)(read_access ? jit_read_page_table_end : jit_write_page_table_end);
+		emit_bytes(start, (u64)(end - start));
+
+		set_rm_b(rm, memory_reg);
+		return emit_memory_inst(p, &rm, read, write, arg, after);
+	}
+	else if(oper_ind_y == type)
+	{
+		pnes_trap_assert(opr->addr < 0x100, "kek y?");
+
+		if(0xFF == opr->addr)
+		{
+			pnes_fatal("Implement this :(");
+		}
+		set_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, ram) + opr->addr);
+		// mov mr, word [zpg_addr]
+		emit_movzx_r64_m16(memory_reg, &rm);
+		// add mr, y ; with carry
+		emit_add_r64_r64(memory_reg, y_reg);
+		const u8 *const start = (const u8 *)(read_access ? jit_read_page_table : jit_write_page_table);
+		const u8 *const end = (const u8 *)(read_access ? jit_read_page_table_end : jit_write_page_table_end);
+		emit_bytes(start, (u64)(end - start));
+
+		set_rm_b(rm, memory_reg);
+		return emit_memory_inst(p, &rm, read, write, arg, after);
+	}
+
+	return false;
+}
+
 static bool encode_many(const instruction_t *p, enc_nomem enc_r_i, enc_nomem enc_r_r, enc_srcmem enc_r_m, enc_dstmem enc_m_r, enc_dstmem enc_m_i, enc_ba after)
 {
-	access_strategy_t as;
-	u64 access;
-
 	const il_operand_t * const dst = p->operand + 0;
 	const il_operand_t * const src = p->operand + 1;
 
 	if(il_oper_mem == dst->type)
 	{
-		if(!solve_memory_access(p->org_op->oper, dst, true, &access, &as))
+		if(is_gpr(src->type))
 		{
-			return false;
+			return emit_memory_operation(p, dst, 0, enc_m_r, to_x64reg(src->type), after);
 		}
-
-		if(access_pnes_offset == as)
+		else if(il_oper_imm == src->type)
 		{
-			create_rm_bd(rm, pnes_reg, (u32)access);
-
-			if(is_gpr(src->type))
-			{
-				load_flags(p);
-				enc_m_r(&rm, to_x64reg(src->type));
-				after();
-			}
-			else if(il_oper_imm == src->type)
-			{
-				load_flags(p);
-				enc_m_i(&rm, src->immidiate);
-				after();
-			}
-			else
-			{
-				return false;
-			}
-			
-			mem_commit_flags(&rm, p->commit_flags);
-			return true;
+			return emit_memory_operation(p, dst, 0, enc_m_i, src->immidiate, after);
 		}
-		else
-		{
-			return false;
-		}
+		pnes_fatal("Unsupported memory src?");
 	}
 	else
 	{
@@ -683,27 +729,13 @@ static bool encode_many(const instruction_t *p, enc_nomem enc_r_i, enc_nomem enc
 		}
 		else if(il_oper_mem == src->type)
 		{
-			if(!solve_memory_access(p->org_op->oper, src, false, &access, &as))
+			if(is_gpr(dst->type))
+			{
+				return emit_memory_operation(p, src, enc_r_m, 0, to_x64reg(dst->type), after);
+			}
+			else
 			{
 				return false;
-			}
-
-			if(access_pnes_offset == as)
-			{
-				create_rm_bd(rm, pnes_reg, (u32)access);
-
-				if(is_gpr(dst->type))
-				{
-					load_flags(p);
-					enc_r_m(to_x64reg(dst->type), &rm);
-					after();
-					reg_commit_flags(to_x64reg(dst->type), p->commit_flags);
-				}
-				else
-				{
-					return false;
-				}
-				return true;
 			}
 		}
 	}
@@ -808,6 +840,11 @@ static bool write_op_adc(const instruction_t *p)
 static bool write_op_xor(const instruction_t *p)
 {
 	return encode_many(p, emit_xor_r8_i8, emit_xor_r8_r8, emit_xor_r8_m8, emit_xor_m8_r8, emit_xor_m8_i8, after_set_nz);
+}
+
+static bool write_op_or(const instruction_t *p)
+{
+	return encode_many(p, emit_or_r8_i8, emit_or_r8_r8, emit_or_r8_m8, emit_or_m8_r8, emit_or_m8_i8, after_set_nz);
 }
 
 extern void bcc_epilogue_bne(void);
@@ -1035,6 +1072,8 @@ static bool write_op_jmp(const instruction_t *p)
 
 static bool write_op_ret(const instruction_t *p)
 {
+	const il_operand_t * const dst = p->operand;
+
 	create_rm_bdi(rm, pnes_reg, sp_reg, pnes_offsetof(pnes_state_t, ram) + 0x100);
 	
 	emit_inc_r8(sp_reg);
@@ -1043,10 +1082,47 @@ static bool write_op_ret(const instruction_t *p)
 	emit_movzx_r32_m8(clobber0_reg, &rm);
 	emit_shl_r32_i8(clobber0_reg, 8);
 	emit_or_r32_r32(transfer_reg, clobber0_reg);
-	emit_inc_r32(transfer_reg);
+	
+	pnes_trap_assert(il_oper_imm == dst->type, "Must include ret-displacement.");
+	
+	if(0 != dst->immidiate)
+	{
+		if(1 == dst->immidiate)
+		{
+			emit_inc_r32(transfer_reg);
+		}
+		else
+		{
+			pnes_fatal("Why?");
+		}
+	}
 
 	emit_bytes((const void *)jmp_epilogue, jmp_epilogue_size);
 	return true;
+}
+
+void do_bit_v(u8 reg, const rm_operand_t *rm)
+{
+	pnes_trap_assert(a_reg == reg, "must be a??");
+	emit_mov_r8_r8(clobber0_reg, reg);
+	emit_and_r8_m8(clobber0_reg, rm);
+	emit_and_r8_i8(clobber0_reg, PNES_FLAG_V);
+	create_rm_bd(rm_flag, pnes_reg, pnes_offsetof(pnes_state_t, V));
+	emit_setnz_m8(&rm_flag);
+	emit_test_m8_r8(rm, reg);
+}
+
+void do_bit(u8 reg, const rm_operand_t *rm)
+{
+	pnes_trap_assert(a_reg != reg, "must be a??");
+	emit_test_m8_r8(rm, reg);
+}
+
+static bool write_op_bit(instruction_t *p)
+{
+	enc_srcmem func = (p->commit_flags & PNES_FLAG_V) ? do_bit_v : do_bit;
+	p->commit_flags &= ~PNES_FLAG_V;
+	return emit_memory_operation(p, p->operand + 1, func, 0, a_reg, after_set_nz);
 }
 
 void jit_prologue(void);
@@ -1102,7 +1178,7 @@ static jit_page_t *insert_jit_block(const block_t *b, u8 *code)
 jit_page_t *jit_assemble_block(block_t *b)
 {
 	u32 i;
-	const instruction_t *p = b->instr;
+	instruction_t *p = b->instr;
 
 	pnes_trap_assert(0 != b->num_instr, "Nah?? Or?? Wat???");
 
@@ -1141,6 +1217,9 @@ jit_page_t *jit_assemble_block(block_t *b)
 			case op_xor:
 				rc = write_op_xor(p);
 				break;
+			case op_or:
+				rc = write_op_or(p);
+				break;
 			case op_nop:
 				rc = write_op_nop(p);
 				break;
@@ -1149,6 +1228,9 @@ jit_page_t *jit_assemble_block(block_t *b)
 				break;
 			case op_pop:
 				rc = write_op_pop(p);
+				break;
+			case op_bit:
+				rc = write_op_bit(p);
 				break;
 			case op_ret:
 				rc = write_op_ret(p);

@@ -22,6 +22,7 @@ typedef enum il_op
 	op_ror,
 	op_push,
 	op_pop,
+	op_bit,
 	op_ret,
 	op_jmpend,
 	op_ccend

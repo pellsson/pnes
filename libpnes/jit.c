@@ -8,7 +8,7 @@ static const char *op_to_name[] =
 {
 	"CFL", "SFL", "MOV", "CMP", "ADD", "NOP", "ADC", "SBC",
 	"AND", "XOR", "OR ", "ASL", "LSR", "ROL", "ROR", "PSH",
-	"POP", "RET", "JMP", "CCE"
+	"POP", "BIT", "RET", "JMP", "CCE"
 };
 
 static const char *oper_to_name[] =
@@ -304,6 +304,19 @@ static void add_store_instruction(block_t **b, il_cpustate_t *cs, const decode_t
 	il_operand_t dst;
 	convert_store_operand(&dst, d);
 	add_instruction(b, op_move, dst.type, dst.value, reg, 0, d, cs);
+}
+
+static void add_bit_instruction(block_t **b, il_cpustate_t *cs, const decode_t *d)
+{
+	il_operand_t src;
+	//
+	// Since we dont track memory we need to flag all as dirty (bit is memory only)
+	//
+	set_dirty_nz(cs);
+	cs->reg[il_oper_flag_v].state = il_regstate_dirty;
+
+	convert_store_operand(&src, d);
+	add_instruction(b, op_bit, il_oper_none, 0, src.type, src.value, d, cs);
 }
 
 static void add_transfer_instruction(block_t **b, il_cpustate_t *cs, const decode_t *d, il_oper_type_t src, il_oper_type_t dst)
@@ -626,7 +639,7 @@ static jit_page_t *jit_translate_at(u16 addr)
 				add_instruction(&b, op_jmpend, il_oper_jmp, d.operand.as_u16, il_oper_none, 0, &d, &cs);
 				goto end_of_block;
 			case mnem_rts:
-				add_instruction(&b, op_ret, il_oper_none, 0, il_oper_none, 0, &d, &cs);
+				add_instruction(&b, op_ret, il_oper_imm, 1, il_oper_none, 0, &d, &cs);
 				goto end_of_block;
 			case mnem_brk:
 			{
@@ -638,17 +651,18 @@ static jit_page_t *jit_translate_at(u16 addr)
 
 				pnes_logf("BRK is BRKen. Needs to honor banking. It doesnt.");
 				brk_addr = pnes_read_u16(0xFFFE);
-				add_set_flag_instruction(&b, &cs, &d, il_oper_flag_i);
 				// BRK actually increments by 2.
 				add_instruction(&b, op_push, il_oper_none, 0, il_oper_imm, (addr + 2) >> 8, &d, &cs);
 				add_instruction(&b, op_push, il_oper_none, 0, il_oper_imm, (addr + 2) & 0xFF, &d, &cs);
 				add_instruction(&b, op_push, il_oper_none, 0, il_oper_p, 0, &d, &cs);
+				add_set_flag_instruction(&b, &cs, &d, il_oper_flag_i);
 
 				add_instruction(&b, op_jmpend, il_oper_jmp, brk_addr, il_oper_none, 0, &d, &cs);
 			}
 			goto end_of_block;
 			case mnem_rti:
-				pnes_fatal("HaLP!");
+				add_instruction(&b, op_pop, il_oper_p, 0, il_oper_none, 0, &d, &cs);
+				add_instruction(&b, op_ret, il_oper_imm, 0, il_oper_none, 0, &d, &cs);
 				goto end_of_block;
 			case mnem_bcc:
 			case mnem_bcs:
@@ -667,6 +681,9 @@ static jit_page_t *jit_translate_at(u16 addr)
 				add_instruction(&b, op_ccend, il_oper_jmp, d.operand.as_u16, il_oper_jmp, d.addr.addr + d.size, &d, &cs);
 				pnes_logf("End of block!\n");
 				goto end_of_block;
+			case mnem_bit:
+				add_bit_instruction(&b, &cs, &d);
+				break;
 			default:
 				pnes_errorf("Unable to translate opcode!\n");
 				exit(123);
