@@ -7,6 +7,7 @@ pnes_state_t *pnes = NULL;
 
 extern void jit_find_branch(void);
 extern void jit_exit_requested(void);
+extern void jit_exit(void);
 
 u8 pnes_read_u8(u16 addr)
 {
@@ -56,6 +57,7 @@ bool pnes_initialize(void)
 
 	pnes->mapper_id = 0;
 	pnes->num_prg_banks = 1;
+	pnes->jit_func_exit = (void *)jit_exit;
 	pnes->jit_func_find_branch = (void *)jit_find_branch;
 	pnes->jit_func_exit_requested = (void *)jit_exit_requested;
 

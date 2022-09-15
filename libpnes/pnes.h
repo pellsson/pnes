@@ -134,7 +134,7 @@ bool decode_at(decode_t *dis, u16 addr);
 const char *decode_get_disasm(const decode_t *dis);
 const char *decode_at_get_disasm(decode_t *dis, u16 addr);
 
-bool jit_exec(void);
+u32 jit_exec(void);
 
 #endif // __PNES_H_DEF__
 

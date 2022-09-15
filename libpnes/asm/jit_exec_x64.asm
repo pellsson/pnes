@@ -77,11 +77,6 @@ global jit_exit_requested
 		mov ecx, 0xB00BFACE
 		mov transfer_reg32, 0xB00BFACE
 		%2 transfer_reg32, ecx
-		mov rax, [pnes_reg + pnes_state_t.jit_cache + transfer_reg]
-		or rax, rax
-		jz %%check_jit_table
-		jmp rax
-	%%check_jit_table:
 		jmp [pnes_reg + pnes_state_t.jit_func_find_branch]
 	bcc_epilogue_%1_end
 %endmacro
@@ -103,11 +98,6 @@ global jmp_epilogue
 global jmp_epilogue_size
 
 jmp_epilogue:
-		mov rax, [pnes_reg + pnes_state_t.jit_cache + transfer_reg]
-		or rax, rax
-		jz @@check_jit_table
-		jmp rax
-	@@check_jit_table:
 		jmp [pnes_reg + pnes_state_t.jit_func_find_branch]
 jmp_epilogue_end:
 
@@ -156,28 +146,24 @@ jit_exit_requested:
 		mov eax, JIT_EXIT_REQUESTED
 		jmp jit_exit_no_pc
 
+jit_exit_infinite_loop:
+		mov eax, JIT_EXIT_INFINITE_LOOP
+		jmp jit_exit
+
 jit_find_branch:
 		mov eax, transfer_reg32
-		sub eax, JIT_ROM_SIZE
+		sub eax, ROM_SIZE
 		jl @@jit_exit_not_translated
-		div_by_power2 eax, JIT_BUCKET_SIZE
 		mov ecx, transfer_reg32
 		shr ecx, PAGE_SHIFT
 		movzx ecx, byte [pnes_reg + rcx + pnes_state_t.addr_to_bank_id]
-		mul_by_power2 ecx, JIT_SLOTS_PER_BANK
+		mul_by_power2 ecx, ROM_SIZE
 		add eax, ecx
-		mov rax, qword [pnes_reg + rax * 8 + pnes_state_t.jit_pages]
-@@check_next:
+		mul_by_power2 eax, jit_page_t_size
+		mov rax, qword [pnes_reg + rax + (pnes_state_t.jit_pages + jit_page_t.code)]
 		or rax, rax
 		jz @@jit_exit_not_translated
-		mov ecx, dword [rax + jit_page_t.addr]
-		cmp ecx, transfer_reg32
-		jnz @@next_translated
-		int 3
-		; jmp [rax + jit_page_t.code]
-@@next_translated:
-		mov rax, [rax + jit_page_t.next]
-		jmp @@check_next
+		jmp rax
 @@jit_exit_not_translated:
 		mov eax, JIT_EXIT_NOT_TRANSLATED
 jit_exit:

@@ -514,6 +514,31 @@ static void add_shift_instruction(block_t **b, il_cpustate_t *cs, const decode_t
 	add_instruction(b, opcode, dst.type, dst.value, il_oper_imm, 1, d, cs);
 }
 
+static bool add_jmp_instruction(block_t **b, u16 *inline_addr, il_cpustate_t *cs, const decode_t *d)
+{
+	u16 start = (*b)->addr;
+	u16 end = d->addr.addr + d->size;
+	u16 target = d->operand.as_u16;
+	
+	if((target >= start) && (target < end))
+	{
+		pnes_logf("Infinite loop?????");
+		add_instruction(b, op_inf, il_oper_jmp, d->operand.as_u16, il_oper_none, 0, d, cs);
+		return true;
+	}
+
+	if(PAGE_FLAG_FIXED == (pnes_page(d->operand.as_u16).flags & (PAGE_FLAG_FIXED | PAGE_FLAG_IO_READ | PAGE_FLAG_VOLATILE)))
+	{
+		pnes_logf("Inline'ing JMP\n");
+		*inline_addr = d->operand.as_u16;
+		return false;
+	}
+
+	pnes_logf("Cant inline JMP - Target flags are too volatile...\n");
+	add_instruction(b, op_jmpend, il_oper_jmp, d->operand.as_u16, il_oper_none, 0, d, cs);
+	return true;
+}
+
 static jit_page_t *translate_at(u16 addr)
 {
 	jit_page_t *page = NULL;
@@ -523,9 +548,9 @@ static jit_page_t *translate_at(u16 addr)
 	il_cpustate_t cs;
 	memset(&cs, 0, sizeof(cs));
 
-	if(pnes->pc == 0xAF24)
+	if(pnes->pc == 0x84AE)
 	{
-		int x = 5;
+		int fdiska = 4;
 	}
 
 	for(;;)
@@ -608,16 +633,11 @@ static jit_page_t *translate_at(u16 addr)
 			{
 				if(oper_jmp == d.op->oper)
 				{
-					// TODO XXX : If jump to self --- Fast forward entire frame!
-					if(PAGE_FLAG_FIXED == (pnes_page(d.operand.as_u16).flags & (PAGE_FLAG_FIXED | PAGE_FLAG_IO_READ | PAGE_FLAG_VOLATILE)))
+					if(!add_jmp_instruction(&b, &addr, &cs, &d))
 					{
-						pnes_logf("Inlining unconditional jump => 0x%08X (TODO XXX LOOP-CHECK!?!?!?!)\n", d.operand.as_u16);
-						addr = d.operand.as_u16;
+						pnes_logf("Inlining unconditional jump => 0x%08X\n", addr);
 						continue;
 					}
-
-					pnes_logf("Cant inline JMP - Target flags are too volatile...\n");
-					add_instruction(&b, op_jmpend, il_oper_jmp, d.operand.as_u16, il_oper_none, 0, &d, &cs);
 				}
 				else if(oper_ind == d.op->oper)
 				{
@@ -644,16 +664,12 @@ static jit_page_t *translate_at(u16 addr)
 			case mnem_jsr:
 				add_instruction(&b, op_push, il_oper_none, 0, il_oper_imm, (addr + 2) >> 8, &d, &cs);
 				add_instruction(&b, op_push, il_oper_none, 0, il_oper_imm, (addr + 2) & 0xFF, &d, &cs);
-
-				if(PAGE_FLAG_FIXED == (pnes_page(d.operand.as_u16).flags & (PAGE_FLAG_FIXED | PAGE_FLAG_IO_READ | PAGE_FLAG_VOLATILE)))
+				if(!add_jmp_instruction(&b, &addr, &cs, &d))
 				{
-					pnes_logf("Inline'ing JSR - TODO XXX Fix infinite recursion!!.\n");
-					addr = d.operand.as_u16;
 					continue;
 				}
-				pnes_logf("Cant inline JSR - Target flags are too volatile...\n");
-				add_instruction(&b, op_jmpend, il_oper_jmp, d.operand.as_u16, il_oper_none, 0, &d, &cs);
 				goto end_of_block;
+			
 			case mnem_rts:
 				add_instruction(&b, op_ret, il_oper_imm, 1, il_oper_none, 0, &d, &cs);
 				goto end_of_block;
@@ -720,21 +736,10 @@ cleanup:
 	return page;
 }
 
-pnes_inline static jit_page_t *get_jit_page(u8 bank, u16 addr)
-{
-	if(pnes->pc == 0xAF24)
-	{
-		int fiska = 5;
-	}
-
-	pnes_trap_assert(addr >= 0x8000, "wat?");
-	return pnes->jit_pages[JIT_PAGE_INDEX(bank, addr)];
-}
-
 pnes_inline static jit_page_t *get_curr_jit_page(u16 addr)
 {
-	u8 bank = pnes->addr_to_bank_id[addr >> PAGE_SHIFT];
-	return get_jit_page(bank, addr);
+	pnes_trap_assert(addr >= ROM_BASE, "wat?");
+	return pnes->jit_pages + JIT_INDEX(addr);
 }
 
 typedef u32 (*jit_code_proto)(pnes_state_t *state);
@@ -743,7 +748,7 @@ u32 jit_enter(jit_code_proto code);
 
 jit_page_t *get_next_jit_page(void)
 {
-	jit_page_t *page = 0;
+	jit_page_t *page;
 	const page_info_t *pg = pnes->page_table + pnes_page_idx(pnes->pc);
 	if(pg->flags & (PAGE_FLAG_IO_READ | PAGE_FLAG_VOLATILE))
 	{
@@ -757,18 +762,15 @@ jit_page_t *get_next_jit_page(void)
 		emu_sync_from_status();
 	}
 
-	for(jit_page_t *next = get_curr_jit_page(pnes->pc); next; next = next->next)
+	page = get_curr_jit_page(pnes->pc);
+	if(page->code)
 	{
-		if(next->addr == pnes->pc)
-		{
-			return next;
-		}
+		return page;
 	}
-
 	return translate_at(pnes->pc);
 }
 
-bool jit_exec(void)
+u32 jit_exec(void)
 {
 	u16 addr = pnes->pc;
 	u32 reason;
@@ -786,15 +788,15 @@ bool jit_exec(void)
 		{
 			if(NULL == (jit_page = get_next_jit_page()))
 			{
-				return false;
+				break;
 			}
 		}
 		else
 		{
-			break;
+			return reason;
 		}
 	}
 
-	return true;
+	return JIT_EXIT_FATAL;
 }
 

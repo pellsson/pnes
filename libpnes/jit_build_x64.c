@@ -380,6 +380,16 @@ static void emit_mov_r64_i64(u8 dst, u64 imm)
 	emit_u64(imm);
 }
 
+static void emit_mov_r32_i32(u8 dst, u32 imm)
+{
+	if(dst >= 0x08)
+	{
+		emit_u8(0x41);
+	}
+	emit_u8(0xB8 + (dst & 0x07));
+	emit_u32(imm);
+}
+
 static void emit_mov_r64_r64(u8 dst, u8 src)
 {
 	create_rm_r(rm, src);
@@ -438,6 +448,11 @@ static void emit_clc(void)
 static void emit_cmc(void)
 {
 	emit_u8(0xF5);
+}
+
+static void emit_jmp_m64(const rm_operand_t *rm)
+{
+	emit_enc_op(0xFF, 4, rm, 0, EMIT_MEM | EMIT_USE_GROUP);
 }
 
 static void commit_nz(u8 flags)
@@ -1232,6 +1247,17 @@ static bool write_op_bit(instruction_t *p)
 	return emit_memory_operation(p, p->operand + 1, do_bit, 0, a_reg, after_set_nz);
 }
 
+static bool write_op_inf(const instruction_t *p)
+{
+	pnes_trap_assert(p->operand[0].type == il_oper_jmp, "Next exit method???");
+	emit_mov_r32_i32(rax, JIT_EXIT_INFINITE_LOOP);
+	emit_mov_r32_i32(transfer_reg, p->operand[0].addr);
+	create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, jit_func_exit));
+	emit_jmp_m64(&rm);
+
+	return true;
+}
+
 void jit_prologue(void);
 void jit_prologue_end(void);
 
@@ -1248,35 +1274,14 @@ static void write_prologue(void)
 static jit_page_t *insert_jit_block(const block_t *b, u8 *code)
 {
 	pnes_trap_assert(b->addr >= 0x8000, "out of bounds...");
+	
+	jit_page_t *page = pnes->jit_pages + JIT_INDEX(b->addr);
 
-	jit_page_t *page = malloc(sizeof(jit_page_t));
+	pnes_trap_assert(0 == page->code, "JIT page already translated.");
 
-	if(NULL == page)
-	{
-		return NULL;
-	}
-
-	memset(page, 0, sizeof(*page));
-
-	page->addr = b->addr;
 	page->code = code; // const?
 	page->cycles = 0x1337;
 	page->flags = 0;
-
-	pnes->jit_cache[b->addr] = code;
-
-	jit_page_t **find = &pnes->jit_pages[JIT_PAGE_INDEX(b->bank_id, b->addr)];
-
-	for(;;)
-	{
-		if(NULL == *find)
-		{
-			*find = page;
-			break;
-		}
-
-		find = (jit_page_t **)&(*find)->next;
-	}
 
 	return page;
 }
@@ -1364,6 +1369,9 @@ jit_page_t *jit_assemble_block(block_t *b)
 				break;
 			case op_ccend:
 				rc = write_cc_end(p);
+				break;
+			case op_inf:
+				rc = write_op_inf(p);
 				break;
 			default:
 				pnes_fatal("Unsupported operation: 0x%02X\n", p->operation);

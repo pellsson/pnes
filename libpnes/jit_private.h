@@ -25,7 +25,8 @@ typedef enum il_op
 	op_bit,
 	op_ret,
 	op_jmpend,
-	op_ccend
+	op_ccend,
+	op_inf
 }
 il_op_t;
 
@@ -111,9 +112,10 @@ typedef struct block
 }
 block_t;
 
-#define JIT_PAGE_INDEX(bank, rom_offset) (bank * JIT_SLOTS_PER_BANK) + ((rom_offset - JIT_ROM_SIZE) / JIT_BUCKET_SIZE)
-
 jit_page_t *jit_assemble_block(block_t *b);
+
+#define JIT_INDEX(addr) \
+	((ROM_SIZE * (u64)pnes->addr_to_bank_id[(addr) >> PAGE_SHIFT]) + (addr - ROM_BASE))
 
 #endif // __JIT_PRIVATE_H_DEF__
 

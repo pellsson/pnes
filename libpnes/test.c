@@ -4,6 +4,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include <windows.h>
+
 static u8 *read_file(const char *filename, size_t *size)
 {
 	u8 *p = NULL;
@@ -62,8 +64,15 @@ extern bool jit_translate_at(u16 addr);
 
 static int run_test()
 {
+#if 1
+	u32 ret = jit_exec();
+	if(ret != JIT_EXIT_INFINITE_LOOP)
+	{
+		printf("Tests failed :(\n");
+		exit(123);
+	}
+#else
 	u16 pc_old = pnes->pc;
-
 	for(;;)
 	{
 #if 0
@@ -84,14 +93,8 @@ static int run_test()
 			return 100;
 		}
 		*/
-#if 1
-		if(!jit_exec())
-#endif
-		{
-			// emu_dump();
-			emu_step();
-			++tested_instructions;
-		}
+		emu_step();
+		++tested_instructions;
 
 		if(pnes->pc == pc_old)
 		{
@@ -106,6 +109,7 @@ static int run_test()
 		}
 		pc_old = pnes->pc;
 	}
+#endif
 	return 0;
 }
 
@@ -134,6 +138,12 @@ int main()
 
 	memcpy(pnes->rom, test_image + 0x8000, test_size - 0x8000);
 
+	memcpy(pnes->ram, test_image, 0x400);
+	pnes->pc = 0x8000;
+	rc = run_test();
+
+	DWORD start = GetTickCount();
+
 	for(int i = 0; i < 16; ++i)
 	{
 		memcpy(pnes->ram, test_image, 0x400);
@@ -145,9 +155,10 @@ int main()
 		{
 			break;
 		}
-		getchar();
 	}
-	
+
+	printf("Took: %d ms\n", GetTickCount() - start);
+
 	free(test_image);
 	return rc;
 }
