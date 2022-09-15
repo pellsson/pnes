@@ -61,18 +61,18 @@ bool pnes_initialize(void)
 
 	for(u32 i = 0; i < 4; ++i)
 	{
-		pnes->page_table[pnes_page_idx(0x800 * i)].flags = PAGE_FLAG_FIXED;
+		pnes->page_table[pnes_page_idx(0x800 * i)].flags = PAGE_FLAG_FIXED | PAGE_FLAG_VOLATILE;
 		pnes->page_table[pnes_page_idx(0x800 * i)].io_read = 0;
 		pnes->page_table[pnes_page_idx(0x800 * i)].io_write = 0;
 		pnes->page_table[pnes_page_idx(0x800 * i)].data = pnes->ram;
 	}
 
-	pnes->page_table[pnes_page_idx(0x2000)].flags = PAGE_FLAG_FIXED | PAGE_FLAG_IO_WRITE | PAGE_FLAG_IO_READ;
+	pnes->page_table[pnes_page_idx(0x2000)].flags = PAGE_FLAG_FIXED | PAGE_FLAG_VOLATILE | PAGE_FLAG_IO_WRITE | PAGE_FLAG_IO_READ;
 	pnes->page_table[pnes_page_idx(0x2000)].io_read = ppu_read_u8;
 	pnes->page_table[pnes_page_idx(0x2000)].io_write = ppu_write_u8;
 	pnes->page_table[pnes_page_idx(0x2000)].data = 0;
 
-	pnes->page_table[pnes_page_idx(0x6000)].flags = PAGE_FLAG_FIXED;
+	pnes->page_table[pnes_page_idx(0x6000)].flags = PAGE_FLAG_FIXED | PAGE_FLAG_VOLATILE;
 	pnes->page_table[pnes_page_idx(0x6000)].io_read = 0;
 	pnes->page_table[pnes_page_idx(0x6000)].io_write = 0;
 	pnes->page_table[pnes_page_idx(0x6000)].data = pnes->ex_ram;

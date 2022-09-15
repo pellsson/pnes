@@ -157,12 +157,14 @@ jit_exit_requested:
 		jmp jit_exit_no_pc
 
 jit_find_branch:
+		mov eax, transfer_reg32
+		sub eax, JIT_ROM_SIZE
+		jl @@jit_exit_not_translated
+		div_by_power2 eax, JIT_BUCKET_SIZE
 		mov ecx, transfer_reg32
 		shr ecx, PAGE_SHIFT
 		movzx ecx, byte [pnes_reg + rcx + pnes_state_t.addr_to_bank_id]
 		mul_by_power2 ecx, JIT_SLOTS_PER_BANK
-		mov eax, transfer_reg32
-		div_by_power2 eax, JIT_BUCKET_SIZE
 		add eax, ecx
 		mov rax, qword [pnes_reg + rax * 8 + pnes_state_t.jit_pages]
 @@check_next:
@@ -171,7 +173,8 @@ jit_find_branch:
 		mov ecx, dword [rax + jit_page_t.addr]
 		cmp ecx, transfer_reg32
 		jnz @@next_translated
-		jmp [rax + jit_page_t.code]
+		int 3
+		; jmp [rax + jit_page_t.code]
 @@next_translated:
 		mov rax, [rax + jit_page_t.next]
 		jmp @@check_next

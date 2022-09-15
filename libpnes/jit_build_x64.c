@@ -523,8 +523,8 @@ static void load_flags(const instruction_t *p)
 	if((rflags & PNES_FLAG_C) && !(pnes->valid_flags & PNES_FLAG_C))
 	{
 		create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, C));
-		emit_mov_r8_m8(clobber0_reg, &rm);
-		emit_shl_r8_i8(clobber0_reg, 8);
+		emit_mov_r8_m8(clobber1_reg, &rm);
+		emit_shl_r8_i8(clobber1_reg, 8);
 	}
 	if(rflags & (PNES_FLAG_V | PNES_FLAG_N | PNES_FLAG_Z))
 	{
@@ -547,6 +547,8 @@ static pnes_inline bool is_fixed_and_direct(const page_info_t *pg, int read_acce
 
 static pnes_inline bool emit_memory_inst(const instruction_t *p, const rm_operand_t *rm, enc_srcmem read, enc_dstmem write, u8 arg, enc_ba after)
 {
+	load_flags(p);
+
 	if(read)
 	{
 		read(arg, rm);
@@ -575,8 +577,6 @@ static pnes_inline bool emit_memory_operation(const instruction_t *p, const il_o
 	rm_operand_t rm;
 
 	pnes_trap_assert(0 != read || 0 != write, "must either read or write...");
-
-	load_flags(p);
 
 	if(oper_zpg == type || oper_abs == type)
 	{
@@ -837,9 +837,107 @@ static bool write_op_adc(const instruction_t *p)
 	return encode_many(p, emit_adc_r8_i8, emit_adc_r8_r8, emit_adc_r8_m8, emit_adc_m8_r8, emit_adc_m8_i8, after_adc);
 }
 
+static void after_sbc(void)
+{
+	pnes->valid_flags = PNES_FLAG_V | PNES_FLAG_C | PNES_FLAG_N | PNES_FLAG_Z;
+}
+
+#define _create_sbc(f, t0, t1) static void do_##f(t0 a, t1 b) { emit_cmc(); f(a, b); emit_cmc(); }
+#define create_sbc_a_a(f)  _create_sbc(f, u8, u8)
+#define create_sbc_a_rm(f)  _create_sbc(f, u8, const rm_operand_t *)
+#define create_sbc_rm_a(f)  _create_sbc(f, const rm_operand_t *, u8)
+
+create_sbc_a_a(emit_sbb_r8_i8);
+create_sbc_a_a(emit_sbb_r8_r8);
+create_sbc_a_rm(emit_sbb_r8_m8);
+create_sbc_rm_a(emit_sbb_m8_r8);
+create_sbc_rm_a(emit_sbb_m8_i8);
+
+static bool write_op_sbc(const instruction_t *p)
+{
+	return encode_many(p, do_emit_sbb_r8_i8, do_emit_sbb_r8_r8, do_emit_sbb_r8_m8, 
+		do_emit_sbb_m8_r8, do_emit_sbb_m8_i8, after_sbc);
+}
+
+static bool write_op_and(const instruction_t *p)
+{
+	return encode_many(p, emit_and_r8_i8, emit_and_r8_r8, emit_and_r8_m8, emit_and_m8_r8, emit_and_m8_i8, after_set_nz);
+}
+
 static bool write_op_xor(const instruction_t *p)
 {
 	return encode_many(p, emit_xor_r8_i8, emit_xor_r8_r8, emit_xor_r8_m8, emit_xor_m8_r8, emit_xor_m8_i8, after_set_nz);
+}
+
+static void after_shift(void)
+{
+	pnes->valid_flags = PNES_FLAG_C | PNES_FLAG_N | PNES_FLAG_Z;
+}
+
+static bool write_op_asl(const instruction_t *p)
+{
+	return encode_many(p, emit_shl_r8_i8, 0, 0, 0, emit_shl_m8_i8, after_shift);
+}
+
+static bool write_op_lsr(const instruction_t *p)
+{
+	return encode_many(p, emit_shr_r8_i8, 0, 0, 0, emit_shr_m8_i8, after_shift);
+}
+
+static void do_rcl_r8_i8(u8 reg, u8 imm)
+{
+	pnes_trap_assert(reg == a_reg, "Must be A?");
+	emit_rcl_r8_i8(reg, imm);
+	if(PNES_FLAG_C & pnes->hack_commit_flags)
+	{
+		create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, C));
+		emit_setc_m8(&rm);
+	}
+}
+
+static void do_rcl_m8_i8(const rm_operand_t *rm, u8 imm)
+{
+	emit_rcl_m8_i8(rm, imm);
+	if(PNES_FLAG_C & pnes->hack_commit_flags)
+	{
+		create_rm_bd(rm_flag, pnes_reg, pnes_offsetof(pnes_state_t, C));
+		emit_setc_m8(&rm_flag);
+	}
+}
+
+static bool write_op_rol(instruction_t *p)
+{
+	pnes->hack_commit_flags = p->commit_flags;
+	p->commit_flags = p->commit_flags & ~PNES_FLAG_C;
+	return encode_many(p, do_rcl_r8_i8, 0, 0, 0, do_rcl_m8_i8, after_default);
+}
+
+static void do_rcr_r8_i8(u8 reg, u8 imm)
+{
+	pnes_trap_assert(reg == a_reg, "Must be A?");
+	emit_rcr_r8_i8(reg, imm);
+	if(PNES_FLAG_C & pnes->hack_commit_flags)
+	{
+		create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, C));
+		emit_setc_m8(&rm);
+	}
+}
+
+static void do_rcr_m8_i8(const rm_operand_t *rm, u8 imm)
+{
+	emit_rcr_m8_i8(rm, imm);
+	if(PNES_FLAG_C & pnes->hack_commit_flags)
+	{
+		create_rm_bd(rm_flag, pnes_reg, pnes_offsetof(pnes_state_t, C));
+		emit_setc_m8(&rm_flag);
+	}
+}
+
+static bool write_op_ror(instruction_t *p)
+{
+	pnes->hack_commit_flags = p->commit_flags;
+	p->commit_flags = p->commit_flags & ~PNES_FLAG_C;
+	return encode_many(p, do_rcr_r8_i8, 0, 0, 0, do_rcr_m8_i8, after_default);
 }
 
 static bool write_op_or(const instruction_t *p)
@@ -1101,28 +1199,37 @@ static bool write_op_ret(const instruction_t *p)
 	return true;
 }
 
-void do_bit_v(u8 reg, const rm_operand_t *rm)
-{
-	pnes_trap_assert(a_reg == reg, "must be a??");
-	emit_mov_r8_r8(clobber0_reg, reg);
-	emit_and_r8_m8(clobber0_reg, rm);
-	emit_and_r8_i8(clobber0_reg, PNES_FLAG_V);
-	create_rm_bd(rm_flag, pnes_reg, pnes_offsetof(pnes_state_t, V));
-	emit_setnz_m8(&rm_flag);
-	emit_test_m8_r8(rm, reg);
-}
-
 void do_bit(u8 reg, const rm_operand_t *rm)
 {
-	pnes_trap_assert(a_reg != reg, "must be a??");
-	emit_test_m8_r8(rm, reg);
+	rm_operand_t rm_flag;
+
+	pnes_trap_assert(a_reg == reg, "must be a??");
+	if(pnes->hack_commit_flags & PNES_FLAG_V)
+	{
+		set_rm_bd(rm_flag, pnes_reg, pnes_offsetof(pnes_state_t, V));
+		emit_test_m8_i8(rm, 0x40);
+		emit_setnz_m8(&rm_flag);
+	}
+	if(pnes->hack_commit_flags & PNES_FLAG_N)
+	{
+		set_rm_bd(rm_flag, pnes_reg, pnes_offsetof(pnes_state_t, N));
+		emit_test_m8_i8(rm, 0x80);
+		emit_setnz_m8(&rm_flag);
+	}
+	if(pnes->hack_commit_flags & PNES_FLAG_Z)
+	{
+		set_rm_bd(rm_flag, pnes_reg, pnes_offsetof(pnes_state_t, Z));
+		emit_test_m8_r8(rm, reg);
+		emit_setz_m8(&rm_flag);
+	}
+	pnes->valid_flags = 0;
 }
 
 static bool write_op_bit(instruction_t *p)
 {
-	enc_srcmem func = (p->commit_flags & PNES_FLAG_V) ? do_bit_v : do_bit;
-	p->commit_flags &= ~PNES_FLAG_V;
-	return emit_memory_operation(p, p->operand + 1, func, 0, a_reg, after_set_nz);
+	pnes->hack_commit_flags = p->commit_flags;
+	p->commit_flags = 0;
+	return emit_memory_operation(p, p->operand + 1, do_bit, 0, a_reg, after_set_nz);
 }
 
 void jit_prologue(void);
@@ -1141,7 +1248,6 @@ static void write_prologue(void)
 static jit_page_t *insert_jit_block(const block_t *b, u8 *code)
 {
 	pnes_trap_assert(b->addr >= 0x8000, "out of bounds...");
-	u16 offset = (b->addr - 0x8000);
 
 	jit_page_t *page = malloc(sizeof(jit_page_t));
 
@@ -1159,7 +1265,7 @@ static jit_page_t *insert_jit_block(const block_t *b, u8 *code)
 
 	pnes->jit_cache[b->addr] = code;
 
-	jit_page_t **find = &pnes->jit_pages[JIT_PAGE_INDEX(b->bank_id, offset)];
+	jit_page_t **find = &pnes->jit_pages[JIT_PAGE_INDEX(b->bank_id, b->addr)];
 
 	for(;;)
 	{
@@ -1214,6 +1320,12 @@ jit_page_t *jit_assemble_block(block_t *b)
 			case op_adc:
 				rc = write_op_adc(p);
 				break;
+			case op_sbc:
+				rc = write_op_sbc(p);
+				break;
+			case op_and:
+				rc = write_op_and(p);
+				break;
 			case op_xor:
 				rc = write_op_xor(p);
 				break;
@@ -1231,6 +1343,18 @@ jit_page_t *jit_assemble_block(block_t *b)
 				break;
 			case op_bit:
 				rc = write_op_bit(p);
+				break;
+			case op_asl:
+				rc = write_op_asl(p);
+				break;
+			case op_lsr:
+				rc = write_op_lsr(p);
+				break;
+			case op_rol:
+				rc = write_op_rol(p);
+				break;
+			case op_ror:
+				rc = write_op_ror(p);
 				break;
 			case op_ret:
 				rc = write_op_ret(p);

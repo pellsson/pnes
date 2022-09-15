@@ -1,5 +1,6 @@
 #include "pnes.h"
 #include "jit_private.h"
+#include "emulator.h"
 
 #include <stdlib.h>
 #include <stdarg.h>
@@ -510,10 +511,10 @@ static void add_shift_instruction(block_t **b, il_cpustate_t *cs, const decode_t
 		make_constant(cs, il_oper_flag_n, 0);
 	}
 
-	add_instruction(b, opcode, dst.type, dst.value, il_oper_none, 0, d, cs);
+	add_instruction(b, opcode, dst.type, dst.value, il_oper_imm, 1, d, cs);
 }
 
-static jit_page_t *jit_translate_at(u16 addr)
+static jit_page_t *translate_at(u16 addr)
 {
 	jit_page_t *page = NULL;
 
@@ -522,8 +523,16 @@ static jit_page_t *jit_translate_at(u16 addr)
 	il_cpustate_t cs;
 	memset(&cs, 0, sizeof(cs));
 
+	if(pnes->pc == 0xAF24)
+	{
+		int x = 5;
+	}
+
 	for(;;)
 	{
+		//
+		// TODO XXX - Bcc can jump back into RAM; 0xFFFF can wrap to RAM.
+		//
 		decode_t d;
 		if(!decode_at(&d, addr))
 		{
@@ -600,10 +609,15 @@ static jit_page_t *jit_translate_at(u16 addr)
 				if(oper_jmp == d.op->oper)
 				{
 					// TODO XXX : If jump to self --- Fast forward entire frame!
-					pnes_logf("Inlining unconditional jump => 0x%08X (TODO XXX LOOP-CHECK!?!?!?!)\n", d.operand.as_u16);
-					// TODO XXX : Make sure it is the same bank
-					addr = d.operand.as_u16;
-					continue;
+					if(PAGE_FLAG_FIXED == (pnes_page(d.operand.as_u16).flags & (PAGE_FLAG_FIXED | PAGE_FLAG_IO_READ | PAGE_FLAG_VOLATILE)))
+					{
+						pnes_logf("Inlining unconditional jump => 0x%08X (TODO XXX LOOP-CHECK!?!?!?!)\n", d.operand.as_u16);
+						addr = d.operand.as_u16;
+						continue;
+					}
+
+					pnes_logf("Cant inline JMP - Target flags are too volatile...\n");
+					add_instruction(&b, op_jmpend, il_oper_jmp, d.operand.as_u16, il_oper_none, 0, &d, &cs);
 				}
 				else if(oper_ind == d.op->oper)
 				{
@@ -630,12 +644,14 @@ static jit_page_t *jit_translate_at(u16 addr)
 			case mnem_jsr:
 				add_instruction(&b, op_push, il_oper_none, 0, il_oper_imm, (addr + 2) >> 8, &d, &cs);
 				add_instruction(&b, op_push, il_oper_none, 0, il_oper_imm, (addr + 2) & 0xFF, &d, &cs);
-				if(PAGE_FLAG_FIXED == (pnes_page(addr).flags & (PAGE_FLAG_FIXED | PAGE_FLAG_IO_READ)))
+
+				if(PAGE_FLAG_FIXED == (pnes_page(d.operand.as_u16).flags & (PAGE_FLAG_FIXED | PAGE_FLAG_IO_READ | PAGE_FLAG_VOLATILE)))
 				{
 					pnes_logf("Inline'ing JSR - TODO XXX Fix infinite recursion!!.\n");
 					addr = d.operand.as_u16;
 					continue;
 				}
+				pnes_logf("Cant inline JSR - Target flags are too volatile...\n");
 				add_instruction(&b, op_jmpend, il_oper_jmp, d.operand.as_u16, il_oper_none, 0, &d, &cs);
 				goto end_of_block;
 			case mnem_rts:
@@ -704,13 +720,18 @@ cleanup:
 	return page;
 }
 
-static jit_page_t *get_jit_page(u8 bank, u16 addr)
+pnes_inline static jit_page_t *get_jit_page(u8 bank, u16 addr)
 {
+	if(pnes->pc == 0xAF24)
+	{
+		int fiska = 5;
+	}
+
 	pnes_trap_assert(addr >= 0x8000, "wat?");
-	return pnes->jit_pages[JIT_PAGE_INDEX(bank, addr - 0x8000)];
+	return pnes->jit_pages[JIT_PAGE_INDEX(bank, addr)];
 }
 
-static jit_page_t *get_curr_jit_page(u16 addr)
+pnes_inline static jit_page_t *get_curr_jit_page(u16 addr)
 {
 	u8 bank = pnes->addr_to_bank_id[addr >> PAGE_SHIFT];
 	return get_jit_page(bank, addr);
@@ -720,57 +741,60 @@ typedef u32 (*jit_code_proto)(pnes_state_t *state);
 
 u32 jit_enter(jit_code_proto code);
 
-static bool run_jit_code(jit_code_proto jit)
+jit_page_t *get_next_jit_page(void)
 {
+	jit_page_t *page = 0;
+	const page_info_t *pg = pnes->page_table + pnes_page_idx(pnes->pc);
+	if(pg->flags & (PAGE_FLAG_IO_READ | PAGE_FLAG_VOLATILE))
+	{
+		emu_sync_to_status();
+		do
+		{
+			emu_step();
+			pg = pnes->page_table + pnes_page_idx(pnes->pc);
+		}
+		while(pg->flags & (PAGE_FLAG_IO_READ | PAGE_FLAG_VOLATILE));
+		emu_sync_from_status();
+	}
+
+	for(jit_page_t *next = get_curr_jit_page(pnes->pc); next; next = next->next)
+	{
+		if(next->addr == pnes->pc)
+		{
+			return next;
+		}
+	}
+
+	return translate_at(pnes->pc);
+}
+
+bool jit_exec(void)
+{
+	u16 addr = pnes->pc;
 	u32 reason;
-	jit_page_t *page;
+	jit_page_t *jit_page;
+
+	if(NULL == (jit_page = get_next_jit_page()))
+	{
+		pnes_fatal("Unable to progress.");
+	}
 
 	for(;;)
 	{
-		reason = jit_enter(jit);
+		reason = jit_enter((jit_code_proto)jit_page->code);
 		if(JIT_EXIT_NOT_TRANSLATED == reason)
 		{
-			if(NULL == (page = jit_translate_at(pnes->pc)))
+			if(NULL == (jit_page = get_next_jit_page()))
 			{
 				return false;
 			}
-
-			jit = (jit_code_proto)page->code;
 		}
 		else
 		{
 			break;
 		}
 	}
+
 	return true;
-}
-
-bool jit_exec(void)
-{
-	u16 addr = pnes->pc;
-
-	jit_page_t *page;
-	jit_code_proto jit = (jit_code_proto)pnes->jit_cache[addr];
-
-	if(jit)
-	{
-		return run_jit_code(jit);
-	}
-
-	for(jit_page_t *next = get_curr_jit_page(addr); next; next = next->next)
-	{
-		if(next->addr == addr)
-		{
-			return run_jit_code((jit_code_proto)next->code);
-		}
-	}
-
-	if(NULL == (page = jit_translate_at(addr)))
-	{
-		pnes_errorf("Unable to translate %04X\n", addr);
-		return false;
-	}
-
-	return run_jit_code((jit_code_proto)page->code);
 }
 

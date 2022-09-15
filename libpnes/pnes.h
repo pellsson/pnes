@@ -130,11 +130,6 @@ void pnes_dump(void);
 u8 ppu_read_u8(u16 addr);
 void ppu_write_u8(u16 addr, u8 v);
 
-u8 io_read_u8(u16 addr);
-void io_write_u8(u16 addr, u8 v);
-
-void pnes_emu_step(void);
-
 bool decode_at(decode_t *dis, u16 addr);
 const char *decode_get_disasm(const decode_t *dis);
 const char *decode_at_get_disasm(decode_t *dis, u16 addr);

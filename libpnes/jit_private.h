@@ -111,7 +111,7 @@ typedef struct block
 }
 block_t;
 
-#define JIT_PAGE_INDEX(bank, rom_offset) (bank * JIT_SLOTS_PER_BANK) + (rom_offset / JIT_BUCKET_SIZE)
+#define JIT_PAGE_INDEX(bank, rom_offset) (bank * JIT_SLOTS_PER_BANK) + ((rom_offset - JIT_ROM_SIZE) / JIT_BUCKET_SIZE)
 
 jit_page_t *jit_assemble_block(block_t *b);
 
