@@ -1,11 +1,11 @@
-SOURCES=pnes.c decode.c emulator.c joy.c apu.c ppu.c cart.c jit.c mapper.c
+SOURCES=pnes.c decode.c emulator.c ppu.c jit.c mapper.c io.c
 SOURCES+=jit_build_x64.c jit_exec_x64.asm
 
 GEN_H=gen_types.h gen_decode.h gen_emulator.h gen_lookups.h gen_emit_x64.h
 
 include make.platform
 
-DEFINES+=USE_MEMCPY=1 USE_MALLOC_LOCK USE_DL_PREFIX
+DEFINES+=PHEAP_LOCK_PRIMITIVE=0 # no locks for pheap
 
 # Objects
 OBJDIR=obj
@@ -20,8 +20,8 @@ OBJECTS:=$(foreach file, $(SOURCES), $(OBJDIR)/$(basename $(file))$(OBJEXT))
 CDEFS=$(foreach define, $(DEFINES), $(DFLAG)$(define))
 ADEFS=$(foreach define, $(DEFINES), -D$(define))
 
-# liballoc
-OBJECTS+=$(OBJDIR)/liballoc.obj
+# pheap
+OBJECTS+=$(OBJDIR)/pheap.obj
 
 .PHONY: all
 .PHONY: clean
@@ -70,8 +70,8 @@ $(LIBPNES): $(GEN_H) $(OBJDIR) $(OBJECTS)
 	$(V)$(RM) $(RMFLAGS) $(LIBPNES)
 	$(V)$(AR) $(ARFLAGS) $(AROUT)$(LIBPNES) $(OBJDIR)/*$(OBJEXT)
 
-$(OBJDIR)/liballoc.obj: thirdparty/liballoc-1.1/liballoc.c
-	@echo Compiling liballoc...
+$(OBJDIR)/pheap.obj: pheap/pheap.c
+	@echo Compiling PHEAP...
 	$(V)$(CC) $(CDEFS) $(CNOWARN) $(CFLAGS) $< $(COUT)$@ -c
 
 $(OBJDIR)/%$(OBJEXT): %.c

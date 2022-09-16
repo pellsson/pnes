@@ -83,7 +83,8 @@ static int test_emulator()
 		{
 			if(0xAF6D == pnes->pc  || 0xAE30 == pnes->pc)
 			{
-				printf("Test successful. Stats: %lld instructions, %lld cycles, %lld frames!\n", (long long)tested_instructions, (long long)pnes->cpu_cycles, (long long)pnes->cpu_cycles/29780);
+				printf("Test successful. Stats: %lld instructions, %lld cycles, %lld frames!\n",
+					(long long)tested_instructions, (long long)pnes->cpu_cycles, (long long)pnes->cpu_cycles/29780);
 				break;
 			}
 
@@ -133,7 +134,7 @@ int main()
 
 	printf("Starting emulator tests...\n");
 	DWORD start = GetTickCount();
-#if 0
+#if 1
 	for(int i = 0; i < 16; ++i)
 	{
 		memcpy(pnes->ram, test_image, 0x400);

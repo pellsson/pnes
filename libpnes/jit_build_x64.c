@@ -614,16 +614,12 @@ static pnes_inline bool emit_memory_operation(const instruction_t *p, const il_o
 			set_rm_bd(rm, pnes_reg, (page_offset + opr->addr));
 			return emit_memory_inst(p, &rm, read, write, arg, after);
 		}
-		else
-		{
-			pnes_fatal("Nah. Not enough code.");
-		}
 
-		return true;
+		pnes_fatal("Nah. Not enough code.");
 	}
 	if((oper_zpg_x == type) || (oper_zpg_y == type))
 	{
-		int index_reg = (oper_zpg_x == type) ? x_reg : y_reg;
+		u8 index_reg = (oper_zpg_x == type) ? x_reg : y_reg;
 
 		if(0 == (opr->addr & 0xFF))
 		{
@@ -645,7 +641,7 @@ static pnes_inline bool emit_memory_operation(const instruction_t *p, const il_o
 	}
 	else if((oper_abs_x == type) || (oper_abs_y == type))
 	{
-		int index_reg = (oper_abs_x == type) ? x_reg : y_reg;
+		u8 index_reg = (oper_abs_x == type) ? x_reg : y_reg;
 		if(pnes_page_idx(opr->addr) == pnes_page_idx(opr->addr + 0xFF))
 		{
 			const page_info_t *pg = pnes->page_table + pnes_page_idx(opr->addr);
@@ -767,7 +763,7 @@ static bool encode_many(const instruction_t *p, enc_nomem enc_r_i, enc_nomem enc
 	return false;
 }
 
-static bool write_op_set_flag(const instruction_t *p, int set)
+static bool write_op_set_flag(const instruction_t *p, u8 set)
 {
 	il_oper_type_t flag = p->operand[0].type;
 

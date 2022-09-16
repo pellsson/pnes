@@ -515,7 +515,7 @@ static void add_shift_instruction(block_t **b, il_cpustate_t *cs, const decode_t
 static bool add_jmp_instruction(block_t **b, u16 *inline_addr, il_cpustate_t *cs, const decode_t *d)
 {
 	u16 start = (*b)->addr;
-	u16 end = d->addr.addr + d->size;
+	u16 end = (u16)(d->addr.addr + d->size); // todo xxx wrap around? possible?
 	u16 target = d->operand.as_u16;
 	
 	if((target >= start) && (target < end))
@@ -568,11 +568,6 @@ static jit_page_t *translate_at(u16 addr)
 
 	il_cpustate_t cs;
 	memset(&cs, 0, sizeof(cs));
-
-	if(pnes->pc == 0x84AE)
-	{
-		int fdiska = 4;
-	}
 
 	for(;;)
 	{
@@ -806,7 +801,6 @@ jit_page_t *get_next_jit_page(void)
 
 u32 jit_exec(void)
 {
-	u16 addr = pnes->pc;
 	u32 reason;
 	jit_page_t *jit_page;
 
