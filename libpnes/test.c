@@ -4,7 +4,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <unistd.h>
+#include <time.h>
+
+static u32 GetTickCount(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (ts.tv_nsec / 1000000) + (ts.tv_sec * 1000);
+}
+#endif
 
 static u8 *read_file(const char *filename, size_t *size)
 {
@@ -133,7 +145,7 @@ int main()
 	memcpy(pnes->rom, test_image + 0x8000, test_size - 0x8000);
 
 	printf("Starting emulator tests...\n");
-	DWORD start = GetTickCount();
+	u32 start = GetTickCount();
 #if 1
 	for(int i = 0; i < 16; ++i)
 	{
@@ -171,7 +183,7 @@ int main()
 			break;
 		}
 	}
-	DWORD dt_ms = GetTickCount() - start;
+	u32 dt_ms = GetTickCount() - start;
 	printf("Took: %d ms\n", dt_ms);
 	printf("DT ran %lld instruction; %lld instructions per ms.\n",
 		tested_instructions, (tested_instructions / dt_ms));

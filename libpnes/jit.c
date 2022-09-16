@@ -227,8 +227,7 @@ static void convert_store_operand(il_operand_t *out, const decode_t *d)
 		return;
 	}
 
-	pnes_errorf("Unconvertable load-operand %d\n", d->op->oper);
-	pnes_trap();
+	pnes_fatal("Unconvertable load-operand %d\n", d->op->oper);
 }
 
 static void convert_load_operand(il_operand_t *out, const decode_t *d)
