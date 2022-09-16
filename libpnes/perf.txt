@@ -1,1 +1,37 @@
-./test  4.74s user 0.00s system 99% cpu 4.742 total
+Starting emulator tests...
+Test successful. Stats: 26725629 instructions, 82931866 cycles, 2784 frames!
+Test successful. Stats: 53451258 instructions, 165863732 cycles, 5569 frames!
+Test successful. Stats: 80176887 instructions, 248795598 cycles, 8354 frames!
+Test successful. Stats: 106902516 instructions, 331727464 cycles, 11139 frames!
+Test successful. Stats: 133628145 instructions, 414659330 cycles, 13924 frames!
+Test successful. Stats: 160353774 instructions, 497591196 cycles, 16708 frames!
+Test successful. Stats: 187079403 instructions, 580523062 cycles, 19493 frames!
+Test successful. Stats: 213805032 instructions, 663454928 cycles, 22278 frames!
+Test successful. Stats: 240530661 instructions, 746386794 cycles, 25063 frames!
+Test successful. Stats: 267256290 instructions, 829318660 cycles, 27848 frames!
+Test successful. Stats: 293981919 instructions, 912250526 cycles, 30632 frames!
+Test successful. Stats: 320707548 instructions, 995182392 cycles, 33417 frames!
+Test successful. Stats: 347433177 instructions, 1078114258 cycles, 36202 frames!
+Test successful. Stats: 374158806 instructions, 1161046124 cycles, 38987 frames!
+Test successful. Stats: 400884435 instructions, 1243977990 cycles, 41772 frames!
+Test successful. Stats: 427610064 instructions, 1326909856 cycles, 44557 frames!
+Took: 2265 ms
+//
+// JIT engine passing. 100% unoptimized.
+//
+Running pass to translate everything...
+Dynamic translation took: 31 ms
+Starting DT tests...
+Took: 454 ms
+DT ran 427610064 instruction; 941872 instructions per ms.
+JIT emitted 35037 instructions.
+//
+// Flag optimizations.
+//
+Running pass to translate everything...
+Dynamic translation took: 31 ms
+Starting DT tests...
+Took: 422 ms
+DT ran 0 instruction; 0 instructions per ms.
+JIT emitted 28323 instructions.
+

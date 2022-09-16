@@ -180,9 +180,7 @@ static void add_instruction(block_t **block, il_op_t op,
 	}
 	else
 	{
-		printf("old size: %d %d\n", b->num_instr, b->alloc_instr);
 		b->alloc_instr = (b->alloc_instr * 2);
-		printf("new size: %d\n", b->num_instr * 2);
 		b = realloc(b, sizeof(*b) + (sizeof(b->instr[0]) * b->alloc_instr));
 		*block = b;
 		p = b->instr + b->num_instr;
@@ -522,7 +520,7 @@ static bool add_jmp_instruction(block_t **b, u16 *inline_addr, il_cpustate_t *cs
 	
 	if((target >= start) && (target < end))
 	{
-		pnes_logf("Infinite loop?????");
+		pnes_logf("Infinite loop?????\n");
 		add_instruction(b, op_inf, il_oper_jmp, d->operand.as_u16, il_oper_none, 0, d, cs);
 		return true;
 	}
@@ -539,10 +537,33 @@ static bool add_jmp_instruction(block_t **b, u16 *inline_addr, il_cpustate_t *cs
 	return true;
 }
 
+static block_t *optimize_block(block_t *b)
+{
+	block_t *opt = create_block(b->addr);
+	instruction_t *it;
+
+	u8 unsave_flags = PNES_FLAG_N | PNES_FLAG_V | PNES_FLAG_Z | PNES_FLAG_C;
+
+	pnes_trap_assert(0 != b->num_instr, "Empty block...?");
+	//
+	// Figure out what flags we have to keep, and what flags can be omitted.
+	//
+
+	for(it = b->instr + (b->num_instr - 1); it >= b->instr; --it)
+	{
+		u8 f = it->commit_flags;
+		it->commit_flags &= unsave_flags;
+		unsave_flags &= ~(f);
+		unsave_flags |= it->org_op->rflags;
+	}
+	return opt;
+}
+
 static jit_page_t *translate_at(u16 addr)
 {
 	jit_page_t *page = NULL;
 
+	block_t *optimized = NULL;
 	block_t *b = create_block(addr);
 
 	il_cpustate_t cs;
@@ -711,7 +732,7 @@ static jit_page_t *translate_at(u16 addr)
 					continue;
 				}
 				add_instruction(&b, op_ccend, il_oper_jmp, d.operand.as_u16, il_oper_jmp, d.addr.addr + d.size, &d, &cs);
-				pnes_logf("End of block!\n");
+				// pnes_logf("End of block!\n");
 				goto end_of_block;
 			case mnem_bit:
 				add_bit_instruction(&b, &cs, &d);
@@ -727,12 +748,25 @@ end_of_block:
 	//
 	// Successfully found the entire block, JIT it!
 	//
+#ifdef _DEBUG
 	dump_block(b);
-	// jit_optimize(&b);
+#endif
+	if(NULL == (optimized = optimize_block(b)))
+	{
+		pnes_errorf("Optimizer failed...\n");
+		goto cleanup;
+	}
 	// 
 	page = jit_assemble_block(b);
 cleanup:
-	free(b);
+	if(optimized)
+	{
+		free(optimized);
+	}
+	if(b)
+	{
+		free(b);
+	}
 	return page;
 }
 

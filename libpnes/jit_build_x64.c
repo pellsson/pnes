@@ -103,6 +103,8 @@ static void emit_enc_op(u8 op, u8 reg_or_grp, const rm_operand_t *rm, u64 imm, e
 
 	pnes_trap_assert(emit_no_reg != reg_or_grp, "Nah cant do that.");
 
+	pnes->emitted_instructions += 1;
+
 	if(flags & EMIT_OPERAND_64)
 	{
 		rex |= 0x48;
@@ -375,6 +377,8 @@ static void emit_add_r64_r64(u8 dst, u8 src)
 
 static void emit_mov_r64_i64(u8 dst, u64 imm)
 {
+	pnes->emitted_instructions += 1;
+
 	emit_u8(dst >= 0x08 ? 0x49 : 0x48);
 	emit_u8(0xB8 + (dst & 0x07));
 	emit_u64(imm);
@@ -382,6 +386,8 @@ static void emit_mov_r64_i64(u8 dst, u64 imm)
 
 static void emit_mov_r32_i32(u8 dst, u32 imm)
 {
+	pnes->emitted_instructions += 1;
+
 	if(dst >= 0x08)
 	{
 		emit_u8(0x41);
@@ -437,16 +443,19 @@ static void emit_seto_m8(const rm_operand_t *rm)
 
 static void emit_stc(void)
 {
+	pnes->emitted_instructions += 1;
 	emit_u8(0xF9);
 }
 
 static void emit_clc(void)
 {
+	pnes->emitted_instructions += 1;
 	emit_u8(0xF8);
 }
 
 static void emit_cmc(void)
 {
+	pnes->emitted_instructions += 1;
 	emit_u8(0xF5);
 }
 

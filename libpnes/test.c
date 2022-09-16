@@ -62,16 +62,8 @@ static u64 tested_instructions = 0;
 
 extern bool jit_translate_at(u16 addr);
 
-static int run_test()
+static int test_emulator()
 {
-#if 1
-	u32 ret = jit_exec();
-	if(ret != JIT_EXIT_INFINITE_LOOP)
-	{
-		printf("Tests failed :(\n");
-		exit(123);
-	}
-#else
 	u16 pc_old = pnes->pc;
 	for(;;)
 	{
@@ -84,15 +76,6 @@ static int run_test()
 			return 99;
 		}
 #endif
-		/*
-		if(d.operand.as_u16 == d.addr &&
-			(oper_jmp == d.op->oper || oper_rel == d.op->oper))
-		{
-			printf("%04X %04X %04X\n", pnes->pc, d.operand.as_u16, d.addr);
-			pnes_errorf("TEST FAILED: Trapped at 0x%04X\n", pnes->pc);
-			return 100;
-		}
-		*/
 		emu_step();
 		++tested_instructions;
 
@@ -100,7 +83,7 @@ static int run_test()
 		{
 			if(0xAF6D == pnes->pc  || 0xAE30 == pnes->pc)
 			{
-				pnes_logf("Test successful. Stats: %lld instructions, %lld cycles, %lld frames!\n", (long long)tested_instructions, (long long)pnes->cpu_cycles, (long long)pnes->cpu_cycles/29780);
+				printf("Test successful. Stats: %lld instructions, %lld cycles, %lld frames!\n", (long long)tested_instructions, (long long)pnes->cpu_cycles, (long long)pnes->cpu_cycles/29780);
 				break;
 			}
 
@@ -109,7 +92,17 @@ static int run_test()
 		}
 		pc_old = pnes->pc;
 	}
-#endif
+	return 0;
+}
+
+static int test_dt()
+{
+	u32 ret = jit_exec();
+	if(ret != JIT_EXIT_INFINITE_LOOP)
+	{
+		printf("Tests failed :(\n");
+		exit(123);
+	}
 	return 0;
 }
 
@@ -138,27 +131,50 @@ int main()
 
 	memcpy(pnes->rom, test_image + 0x8000, test_size - 0x8000);
 
-	memcpy(pnes->ram, test_image, 0x400);
-	pnes->pc = 0x8000;
-	rc = run_test();
-
+	printf("Starting emulator tests...\n");
 	DWORD start = GetTickCount();
-
+#if 0
 	for(int i = 0; i < 16; ++i)
 	{
 		memcpy(pnes->ram, test_image, 0x400);
-		
 		pnes->pc = 0x8000;
-
-		rc = run_test();
-		if(0 != rc)
+		if(0 != test_emulator())
 		{
+			printf("*** TEST FAILED ***\n");
 			break;
 		}
 	}
-
 	printf("Took: %d ms\n", GetTickCount() - start);
+#endif
+	start = GetTickCount();
+	printf("Running pass to translate everything...\n");
+	memcpy(pnes->ram, test_image, 0x400);
+	pnes->pc = 0x8000;
+	rc = test_dt();
+	if(0 != rc)
+	{
+		printf("BORK\n");
+		return 123;
+	}
+	printf("Dynamic translation took: %d ms\n", GetTickCount() - start);
 
+	printf("Starting DT tests...\n");
+	start = GetTickCount();
+	for(int i = 0; i < 16; ++i)
+	{
+		memcpy(pnes->ram, test_image, 0x400);
+		pnes->pc = 0x8000;
+		if(0 != test_dt())
+		{
+			printf("*** TEST FAILED ***\n");
+			break;
+		}
+	}
+	DWORD dt_ms = GetTickCount() - start;
+	printf("Took: %d ms\n", dt_ms);
+	printf("DT ran %lld instruction; %lld instructions per ms.\n",
+		tested_instructions, (tested_instructions / dt_ms));
+	printf("JIT emitted %lld instructions.\n", pnes->emitted_instructions);
 	free(test_image);
 	return rc;
 }

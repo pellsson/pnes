@@ -111,7 +111,11 @@ typedef struct decode
 }
 decode_t;
 
-#define pnes_logf(...)		printf("[LOG] " __VA_ARGS__)
+#ifdef DEBUG
+	#define pnes_logf(...)		printf("[LOG] " __VA_ARGS__)
+#else
+	#define pnes_logf(...)
+#endif
 #define pnes_errorf(...)	printf("[ERR] " __VA_ARGS__)
 
 #define pnes_page_idx(addr) ((addr) >> PAGE_SHIFT)
