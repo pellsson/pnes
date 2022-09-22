@@ -54,6 +54,11 @@
 #define PNES_FLAG_Z 0x02
 #define PNES_FLAG_C 0x01
 
+#define PNES_REG_A 0x01
+#define PNES_REG_X 0x02
+#define PNES_REG_Y 0x04
+#define PNES_REG_SP 0x08
+
 typedef u8 (*page_read_u8_proto)(u16);
 typedef void (*page_write_u8_proto)(u16, u8);
 
@@ -75,42 +80,6 @@ typedef void (*write_cb)(u16 addr, u8 v);
 
 extern pnes_state_t *pnes;
 
-typedef struct opcode
-{
-	mnem_t mnem;
-	oper_t oper;
-	u8 rflags;
-	u8 wflags;
-}
-opcode_t;
-
-typedef union addr
-{
-	struct
-	{
-		u16 bank;
-		u16 addr;
-	};
-	u32 full;
-}
-addr_t;
-
-typedef struct decode
-{
-	const opcode_t *op;
-	addr_t addr;
-	u32 size;
-	union
-	{
-		u8 as_u8;
-		s8 as_s8;
-		u16 as_u16;
-		s16 as_s16;
-	}
-	operand;
-}
-decode_t;
-
 #ifdef DEBUG
 	#define pnes_logf(...)		printf("[LOG] " __VA_ARGS__)
 #else
@@ -131,12 +100,11 @@ void pnes_write_u8(u16 addr, u8 v);
 
 void pnes_dump(void);
 
+bool pnes_load_rom(const char *filename);
+bool pnes_load_rom_mem(const void *data, size_t size);
+
 u8 ppu_read_u8(u16 addr);
 void ppu_write_u8(u16 addr, u8 v);
-
-bool decode_at(decode_t *dis, u16 addr);
-const char *decode_get_disasm(const decode_t *dis);
-const char *decode_at_get_disasm(decode_t *dis, u16 addr);
 
 u32 jit_exec(void);
 

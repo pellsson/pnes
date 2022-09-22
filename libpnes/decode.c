@@ -1,5 +1,6 @@
 #include "pnes.h"
 
+#include "decode.h"
 #include "gen_decode.h"
 
 pnes_inline static bool read_u8(u16 addr, u8 *p)

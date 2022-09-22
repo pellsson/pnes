@@ -2,6 +2,7 @@
 #include "mapper.h"
 #include "emulator.h"
 #include "io.h"
+#include "decode.h"
 
 pnes_state_t *pnes = NULL;
 
@@ -40,6 +41,11 @@ void pnes_write_u8(u16 addr, u8 v)
 
 bool pnes_initialize(void)
 {
+	if(pnes)
+	{
+		pnes_fatal("Cant initialize pnes twice.");
+	}
+
 	if(NULL == (pnes = malloc(sizeof(*pnes))))
 	{
 		return false;
@@ -85,17 +91,8 @@ bool pnes_initialize(void)
 		goto cleanup;
 	}
 
-	if(!mapper_initialize())
-	{
-		pnes_errorf("Unable to initialize mapper...\n");
-		goto cleanup;
-	}
-
-	mapper_initialize();
-
-	emu_reset();
-
 	return true;
+
 cleanup:
 	if(pnes)
 	{
@@ -140,3 +137,189 @@ void pnes_dump(void)
 		pnes->a, pnes->x, pnes->y, 0x100 | pnes->sp, pnes->status);
 }
 
+#pragma pack(push, 1)
+typedef struct ines_header
+{
+	u32 magic;
+	u8 prg_banks; // 0x4000
+	u8 chr_banks; // 0x2000
+	struct
+	{
+		u8 mirroring : 1;
+		u8 has_prg_ram : 1;
+		u8 trainer_data : 1;
+		u8 ignore_mirror : 1;
+		u8 low_mapper : 4;
+	};
+	struct
+	{
+		u8 vs_unisystem : 1;
+		u8 playchoice_10 : 1;
+		u8 version : 2;
+		u8 hi_mapper : 4;
+	};
+	union
+	{
+		struct
+		{
+			u8 prg_ram_size;
+			struct
+			{
+				u8 tv_system : 1;
+				u8 reserved : 7;
+			};
+			u8 unofficial; // meh, doesnt seem to be used ever...
+			u8 padding[5];
+		} ines1;
+
+		struct
+		{
+			struct
+			{
+				u8 mapper_ex : 4;
+				u8 sub_mapper : 4;
+			};
+
+			u8 todo[7];
+		} ines2;
+	};
+}
+ines_header_t;
+#pragma pack(pop)
+
+#define INES_MAGIC 0x1A53454E // Endian specific, but then again, so is x64... ;)
+#define INES_ROM_BLOCK_SIZE 0x4000
+#define INES_CHR_BLOCK_SIZE 0x2000
+
+bool pnes_load_rom_mem(const void *data, size_t size)
+{
+	const ines_header_t * const h = data;
+	const u8 *rom = (const u8 *)(h + 1);
+	u32 actual_banks;
+	u16 mapper;
+	u8 sub_mapper = 0;
+
+	pnes->is_powered = 0;
+
+	if(size < sizeof(*h))
+	{
+		pnes_errorf("ROM image is too small to make sense...\n");
+		return false;
+	}
+
+	if(INES_MAGIC != h->magic)
+	{
+		pnes_errorf("Unsupported file format.\n");
+		return false;
+	}
+
+	if(h->trainer_data)
+	{
+		pnes_logf("Oh, never saw a ROM with trainer data. This probably wont work properly.");
+		rom += 0x200;
+		// TODO XXX : 512-byte trainer at $7000-$71FF (stored before PRG data)
+	}
+
+	mapper = (h->hi_mapper << 4) | h->low_mapper;
+
+	if(2 == h->version)
+	{
+		mapper |= (((u16)h->ines2.mapper_ex) << 8);
+		sub_mapper = h->ines2.sub_mapper;
+	}
+	else
+	{
+		if(!h->has_prg_ram)
+		{
+			pnes_logf("TODO - Disable PRG ram...\n");
+		}
+		else
+		{
+			// todo check how much it uses, if > 0x2000 fail.
+		}
+	}
+
+	actual_banks = h->prg_banks + (h->prg_banks & 1);
+
+	if((actual_banks * INES_ROM_BLOCK_SIZE) > (PAGE_SIZE * MAX_BANKS))
+	{
+		pnes_errorf("Too many PRG banks. Failing...\n");
+		pnes_errorf("Rebuild with more PRG banks.\n");
+		return false;
+	}
+
+	if((h->chr_banks * INES_CHR_BLOCK_SIZE) > (CHR_PAGE_SIZE * CHR_MAX_BANKS))
+	{
+		pnes_errorf("Too many CHR banks. Failing...\n");
+		pnes_errorf("Rebuild with more CHR banks.\n");
+		return false;
+	}
+
+	if(size < (sizeof(*h) + (h->prg_banks * INES_ROM_BLOCK_SIZE) + (h->chr_banks * INES_CHR_BLOCK_SIZE)))
+	{
+		pnes_errorf("Disk image is smaller than the header suggests. Fix the header\n");
+		return false;
+	}
+
+	memcpy(pnes->rom, rom, (INES_ROM_BLOCK_SIZE * h->prg_banks));
+
+	if(h->prg_banks & 0x01)
+	{
+		//
+		// If there is an uneven amount of ROM-banks, just repeat the last one again. Probably makes sense.
+		//
+		memcpy(pnes->rom + (INES_ROM_BLOCK_SIZE * h->prg_banks),
+			rom + (INES_ROM_BLOCK_SIZE * (h->prg_banks - 1)),
+			INES_ROM_BLOCK_SIZE);
+	}
+
+	memcpy(pnes->chr, rom + (INES_ROM_BLOCK_SIZE * h->prg_banks), INES_CHR_BLOCK_SIZE * h->chr_banks);
+
+	return mapper_initialize(mapper, sub_mapper);
+}
+
+bool pnes_load_rom(const char *filename)
+{
+	bool rc = false;
+	u8 *data = NULL;
+	FILE *fp = fopen(filename, "rb");
+
+	size_t size;
+
+	pnes->is_powered = 0;
+
+	if(NULL == fp)
+	{
+		return false;
+	}
+
+	fseek(fp, 0, SEEK_END);
+	size = (size_t)ftell(fp);
+	fseek(fp, 0, SEEK_SET);
+
+	if(NULL == (data = malloc(size)))
+	{
+		pnes_errorf("Unable to allocate data for ROM image (while parsing it...)\n");
+		goto cleanup;
+	}
+
+	if(size != fread(data, 1, size, fp))
+	{
+		pnes_errorf("Unable to read ROM content\n");
+		goto cleanup;
+	}
+		
+	rc = pnes_load_rom_mem(data, size);
+cleanup:
+	if(fp)
+	{
+		fclose(fp);
+	}
+
+	if(data)
+	{
+		free(data);
+	}
+
+	return rc;
+}

@@ -2,10 +2,13 @@ import gen_types
 import json
 import sys
 
-def flags(f):
-	if 0 == len(f):
+def bit_reg(pfx, a):
+	if 0 == len(a):
 		return '0'
-	return '|'.join([ 'PNES_FLAG_' + it for it in f ])
+	return '|'.join([ pfx + it for it in a ])
+
+def flags(f): return bit_reg('PNES_FLAG_', f)
+def regs(f): return bit_reg('PNES_REG_', f)
 
 j = json.loads(open(sys.argv[1], 'r').read())
 
@@ -26,7 +29,8 @@ for i in range(0, len(j)):
 	if 'INVALID' == op['mnem']:
 		print('/* 0x%02X */ { mnem_invalid, oper_none, 0, 0 },' % (i))
 	else:
-		print('/* 0x%02X */ { mnem_%s, oper_%s, %s, %s },' % (i,
+		print('/* 0x%02X */ { mnem_%s, oper_%s, %s, %s, %s, %s },' % (i,
 			op['mnem'].lower(), op['operand'].lower(),
-			flags(op['rflags']), flags(op['wflags'])))
+			flags(op['rflags']), flags(op['wflags']),
+			regs(op['rregs']), regs(op['wregs'])))
 print('};')

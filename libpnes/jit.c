@@ -541,20 +541,31 @@ static block_t *optimize_block(block_t *b)
 	block_t *opt = create_block(b->addr);
 	instruction_t *it;
 
-	u8 unsave_flags = PNES_FLAG_N | PNES_FLAG_V | PNES_FLAG_Z | PNES_FLAG_C;
+	u8 unsaved_regs = 0;
+	u8 unsaved_flags = PNES_FLAG_N | PNES_FLAG_V | PNES_FLAG_Z | PNES_FLAG_C;
 
 	pnes_trap_assert(0 != b->num_instr, "Empty block...?");
+
 	//
 	// Figure out what flags we have to keep, and what flags can be omitted.
 	//
-
 	for(it = b->instr + (b->num_instr - 1); it >= b->instr; --it)
 	{
 		u8 f = it->commit_flags;
-		it->commit_flags &= unsave_flags;
-		unsave_flags &= ~(f);
-		unsave_flags |= it->org_op->rflags;
+		it->commit_flags &= unsaved_flags;
+		unsaved_flags &= ~(f);
+		unsaved_flags |= it->org_op->rflags;
 	}
+
+	//
+	// Remove/combine opcodes
+	//
+	for(it = b->instr + (b->num_instr - 1); it >= b->instr; --it)
+	{
+
+	}
+
+	exit(0);
 	return opt;
 }
 

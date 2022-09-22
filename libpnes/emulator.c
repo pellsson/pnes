@@ -218,6 +218,8 @@ void emu_reset(void)
 
 void emu_power(void)
 {
+	pnes->is_powered = 1;
+
 	pnes->status = PNES_FLAG_X | PNES_FLAG_B;
 	pnes->a = pnes->x = pnes->y = pnes->sp = 0;
 

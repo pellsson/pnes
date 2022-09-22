@@ -2,6 +2,7 @@
 #define __JIT_PRIVATE_H_DEF__
 
 #include "types.h"
+#include "decode.h"
 
 typedef enum il_op
 {

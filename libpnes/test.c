@@ -1,5 +1,6 @@
 #include "pnes.h"
 #include "emulator.h"
+#include "mapper.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -119,7 +120,7 @@ static int test_dt()
 	return 0;
 }
 
-int main()
+int run_tests()
 {
 	int rc;
 
@@ -142,11 +143,22 @@ int main()
 		return 666;
 	}
 
+	//if(!pnes_load_rom("C:\\Users\\pelle\\Downloads\\Ice Climber (USA, Europe, Korea) (En)\\Ice Climber (USA, Europe, Korea) (En).nes"))
+	//{
+	//	return 777;
+	//}
+
+	//emu_power();
+	//jit_exec();
+
+	mapper_initialize(0, 0);
+	emu_power();
 	memcpy(pnes->rom, test_image + 0x8000, test_size - 0x8000);
 
 	printf("Starting emulator tests...\n");
+
 	u32 start = GetTickCount();
-#if 1
+#if 0
 	for(int i = 0; i < 16; ++i)
 	{
 		memcpy(pnes->ram, test_image, 0x400);
@@ -159,6 +171,7 @@ int main()
 	}
 	printf("Took: %d ms\n", GetTickCount() - start);
 #endif
+
 	start = GetTickCount();
 	printf("Running pass to translate everything...\n");
 	memcpy(pnes->ram, test_image, 0x400);
@@ -192,6 +205,10 @@ int main()
 	return rc;
 }
 
+int main()
+{
+	return run_tests();
+}
 
 
 
