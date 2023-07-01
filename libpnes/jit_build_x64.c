@@ -1300,10 +1300,12 @@ jit_page_t *jit_assemble_block(block_t *b)
 
 	emit_new_block();
 	write_prologue();
-	
+
 	for(i = 0; i < b->num_instr; ++i)
 	{
 		bool rc = true;
+
+		pnes->interpreted_instructions += 1;
 
 		if(pnes->emitter.error)
 		{

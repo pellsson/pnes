@@ -200,7 +200,8 @@ int run_tests()
 	printf("Took: %d ms\n", dt_ms);
 	printf("DT ran %lld instruction; %lld instructions per ms.\n",
 		tested_instructions, (tested_instructions / dt_ms));
-	printf("JIT emitted %lld instructions.\n", pnes->emitted_instructions);
+	printf("JIT emitted %lld instructions from %lld instructions.\n",
+		pnes->emitted_instructions, pnes->interpreted_instructions);
 	free(test_image);
 	return rc;
 }
