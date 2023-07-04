@@ -541,7 +541,7 @@ static block_t *optimize_block(block_t *b)
 	block_t *opt = create_block(b->addr);
 	instruction_t *it;
 
-	u8 unsaved_regs = 0;
+	// u8 unsaved_regs = 0;
 	u8 unsaved_flags = PNES_FLAG_N | PNES_FLAG_V | PNES_FLAG_Z | PNES_FLAG_C;
 
 	pnes_trap_assert(0 != b->num_instr, "Empty block...?");
@@ -556,7 +556,7 @@ static block_t *optimize_block(block_t *b)
 		unsaved_flags &= ~(f);
 		unsaved_flags |= it->org_op->rflags;
 	}
-
+	/*
 	//
 	// Remove/combine opcodes
 	//
@@ -564,8 +564,7 @@ static block_t *optimize_block(block_t *b)
 	{
 
 	}
-
-	exit(0);
+	*/
 	return opt;
 }
 

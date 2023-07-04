@@ -4,1371 +4,2759 @@
         "mnem": "BRK",
         "operand": "NONE",
         "rflags": [],
-        "wflags": [ "I" ]
+        "wflags": [
+            "I"
+        ],
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 6,
         "mnem": "ORA",
         "operand": "IND_X",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A",
+            "X"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 3,
         "mnem": "ORA",
         "operand": "ZPG",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A"
+        ]
     },
     {
         "cycles": 5,
         "mnem": "ASL",
         "operand": "ZPG",
         "rflags": [],
-        "wflags": [ "N", "Z", "C" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C"
+        ],
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 3,
         "mnem": "PHP",
         "operand": "NONE",
-        "rflags": [ "N", "Z", "C", "I", "D", "V" ],
-        "wflags": []
+        "rflags": [
+            "N",
+            "Z",
+            "C",
+            "I",
+            "D",
+            "V"
+        ],
+        "wflags": [],
+        "wregs": [
+            "SP"
+        ],
+        "rregs": [
+            "SP"
+        ]
     },
     {
         "cycles": 2,
         "mnem": "ORA",
         "operand": "IMM",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A"
+        ]
     },
     {
         "cycles": 2,
         "mnem": "ASL",
         "operand": "ACC",
         "rflags": [],
-        "wflags": [ "N", "Z", "C" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 4,
         "mnem": "ORA",
         "operand": "ABS",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A"
+        ]
     },
     {
         "cycles": 6,
         "mnem": "ASL",
         "operand": "ABS",
         "rflags": [],
-        "wflags": ["N", "Z", "C"]
+        "wflags": [
+            "N",
+            "Z",
+            "C"
+        ],
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 2,
         "mnem": "BPL",
         "operand": "REL",
         "rflags": "N",
-        "wflags": []
+        "wflags": [],
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 5,
         "mnem": "ORA",
         "operand": "IND_Y",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A",
+            "Y"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 4,
         "mnem": "ORA",
         "operand": "ZPG_X",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A",
+            "X"
+        ]
     },
     {
         "cycles": 6,
         "mnem": "ASL",
         "operand": "ZPG_X",
         "rflags": [],
-        "wflags": [ "N", "Z", "C" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C"
+        ],
+        "wregs": [],
+        "rregs": [
+            "X"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 2,
         "mnem": "CLC",
         "operand": "NONE",
         "rflags": [],
-        "wflags": "C"
+        "wflags": "C",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 4,
         "mnem": "ORA",
         "operand": "ABS_Y",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A",
+            "Y"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 4,
         "mnem": "ORA",
         "operand": "ABS_X",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A",
+            "X"
+        ]
     },
     {
         "cycles": 7,
         "mnem": "ASL",
         "operand": "ABS_X",
         "rflags": [],
-        "wflags": [ "N", "Z", "C" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C"
+        ],
+        "wregs": [],
+        "rregs": [
+            "X"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 6,
         "mnem": "JSR",
         "operand": "JMP",
         "rflags": [],
-        "wflags": []
+        "wflags": [],
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 6,
         "mnem": "AND",
         "operand": "IND_X",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A",
+            "X"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 3,
         "mnem": "BIT",
         "operand": "ZPG",
         "rflags": [],
-        "wflags": [ "N", "Z", "V" ]
+        "wflags": [
+            "N",
+            "Z",
+            "V"
+        ],
+        "wregs": [],
+        "rregs": [
+            "A"
+        ]
     },
     {
         "cycles": 3,
         "mnem": "AND",
         "operand": "ZPG",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A"
+        ]
     },
     {
         "cycles": 5,
         "mnem": "ROL",
         "operand": "ZPG",
-        "rflags": [ "C" ],
-        "wflags": [ "N", "Z", "C" ]
+        "rflags": [
+            "C"
+        ],
+        "wflags": [
+            "N",
+            "Z",
+            "C"
+        ],
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 4,
         "mnem": "PLP",
         "operand": "NONE",
         "rflags": [],
-        "wflags": [ "N", "Z", "C", "I", "D", "V" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C",
+            "I",
+            "D",
+            "V"
+        ],
+        "wregs": [
+            "SP"
+        ],
+        "rregs": [
+            "SP"
+        ]
     },
     {
         "cycles": 2,
         "mnem": "AND",
         "operand": "IMM",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A"
+        ]
     },
     {
         "cycles": 2,
         "mnem": "ROL",
         "operand": "ACC",
-        "rflags": [ "C" ],
-        "wflags": [ "N", "Z", "C" ]
+        "rflags": [
+            "C"
+        ],
+        "wflags": [
+            "N",
+            "Z",
+            "C"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 4,
         "mnem": "BIT",
         "operand": "ABS",
         "rflags": [],
-        "wflags": [ "N", "Z", "V" ]
+        "wflags": [
+            "N",
+            "Z",
+            "V"
+        ],
+        "wregs": [],
+        "rregs": [
+            "A"
+        ]
     },
     {
         "cycles": 4,
         "mnem": "AND",
         "operand": "ABS",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A"
+        ]
     },
     {
         "cycles": 6,
         "mnem": "ROL",
         "operand": "ABS",
         "rflags": "C",
-        "wflags": [ "N", "Z", "C" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C"
+        ],
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 2,
         "mnem": "BMI",
         "operand": "REL",
         "rflags": "N",
-        "wflags": []
+        "wflags": [],
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 5,
         "mnem": "AND",
         "operand": "IND_Y",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A",
+            "Y"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 4,
         "mnem": "AND",
         "operand": "ZPG_X",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A",
+            "X"
+        ]
     },
     {
         "cycles": 6,
         "mnem": "ROL",
         "operand": "ZPG_X",
         "rflags": "C",
-        "wflags": [ "N", "Z", "C" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C"
+        ],
+        "wregs": [],
+        "rregs": [
+            "X"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 2,
         "mnem": "SEC",
         "operand": "NONE",
         "rflags": [],
-        "wflags": [ "C" ]
+        "wflags": [
+            "C"
+        ],
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 4,
         "mnem": "AND",
         "operand": "ABS_Y",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A",
+            "Y"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 4,
         "mnem": "AND",
         "operand": "ABS_X",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A",
+            "X"
+        ]
     },
     {
         "cycles": 7,
         "mnem": "ROL",
         "operand": "ABS_X",
         "rflags": "C",
-        "wflags": [ "N", "Z", "C" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C"
+        ],
+        "wregs": [],
+        "rregs": [
+            "X"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 6,
         "mnem": "RTI",
         "operand": "NONE",
         "rflags": [],
-        "wflags": [ "N", "Z", "C", "I", "D", "V" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C",
+            "I",
+            "D",
+            "V"
+        ],
+        "wregs": [
+            "SP"
+        ],
+        "rregs": [
+            "SP"
+        ]
     },
     {
         "cycles": 6,
         "mnem": "EOR",
         "operand": "IND_X",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A",
+            "X"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 3,
         "mnem": "EOR",
         "operand": "ZPG",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A"
+        ]
     },
     {
         "cycles": 5,
         "mnem": "LSR",
         "operand": "ZPG",
         "rflags": [],
-        "wflags": [ "N", "Z", "C" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C"
+        ],
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 3,
         "mnem": "PHA",
         "operand": "NONE",
         "rflags": [],
-        "wflags": []
+        "wflags": [],
+        "wregs": [
+            "SP"
+        ],
+        "rregs": [
+            "SP",
+            "A"
+        ]
     },
     {
         "cycles": 2,
         "mnem": "EOR",
         "operand": "IMM",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A"
+        ]
     },
     {
         "cycles": 2,
         "mnem": "LSR",
         "operand": "ACC",
         "rflags": [],
-        "wflags": [ "N", "Z", "C" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 3,
         "mnem": "JMP",
         "operand": "JMP",
         "rflags": [],
-        "wflags": []
+        "wflags": [],
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 4,
         "mnem": "EOR",
         "operand": "ABS",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A"
+        ]
     },
     {
         "cycles": 6,
         "mnem": "LSR",
         "operand": "ABS",
         "rflags": [],
-        "wflags": [ "N", "Z", "C" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C"
+        ],
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 2,
         "mnem": "BVC",
         "operand": "REL",
         "rflags": "V",
-        "wflags": ""
+        "wflags": "",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 5,
         "mnem": "EOR",
         "operand": "IND_Y",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A",
+            "Y"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 4,
         "mnem": "EOR",
         "operand": "ZPG_X",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A",
+            "X"
+        ]
     },
     {
         "cycles": 6,
         "mnem": "LSR",
         "operand": "ZPG_X",
         "rflags": [],
-        "wflags": [ "N", "Z", "C" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C"
+        ],
+        "wregs": [],
+        "rregs": [
+            "X"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 2,
         "mnem": "CLI",
         "operand": "NONE",
         "rflags": [],
-        "wflags": [ "I" ]
+        "wflags": [
+            "I"
+        ],
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 4,
         "mnem": "EOR",
         "operand": "ABS_Y",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A",
+            "Y"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 4,
         "mnem": "EOR",
         "operand": "ABS_X",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A",
+            "X"
+        ]
     },
     {
         "cycles": 7,
         "mnem": "LSR",
         "operand": "ABS_X",
         "rflags": [],
-        "wflags": [ "N", "Z", "C" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C"
+        ],
+        "wregs": [],
+        "rregs": [
+            "X"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 6,
         "mnem": "RTS",
         "operand": "NONE",
         "rflags": [],
-        "wflags": []
+        "wflags": [],
+        "wregs": [
+            "SP"
+        ],
+        "rregs": [
+            "SP"
+        ]
     },
     {
         "cycles": 6,
         "mnem": "ADC",
         "operand": "IND_X",
         "rflags": "C",
-        "wflags": [ "N", "Z", "C", "V" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C",
+            "V"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A",
+            "X"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 3,
         "mnem": "ADC",
         "operand": "ZPG",
         "rflags": "C",
-        "wflags": [ "N", "Z", "C", "V" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C",
+            "V"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A"
+        ]
     },
     {
         "cycles": 5,
         "mnem": "ROR",
         "operand": "ZPG",
         "rflags": "C",
-        "wflags": [ "N", "Z", "C" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C"
+        ],
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 4,
         "mnem": "PLA",
         "operand": "NONE",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "SP",
+            "A"
+        ],
+        "rregs": [
+            "SP"
+        ]
     },
     {
         "cycles": 2,
         "mnem": "ADC",
         "operand": "IMM",
         "rflags": "C",
-        "wflags": [ "N", "Z", "C", "V" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C",
+            "V"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A"
+        ]
     },
     {
         "cycles": 2,
         "mnem": "ROR",
         "operand": "ACC",
         "rflags": "C",
-        "wflags": [ "N", "Z", "C" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 5,
         "mnem": "JMP",
         "operand": "IND",
         "rflags": [],
-        "wflags": []
+        "wflags": [],
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 4,
         "mnem": "ADC",
         "operand": "ABS",
         "rflags": "C",
-        "wflags": [ "N", "Z", "C", "V" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C",
+            "V"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A"
+        ]
     },
     {
         "cycles": 6,
         "mnem": "ROR",
         "operand": "ABS",
         "rflags": "C",
-        "wflags": [ "N", "Z", "C" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C"
+        ],
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 2,
         "mnem": "BVS",
         "operand": "REL",
         "rflags": "V",
-        "wflags": []
+        "wflags": [],
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 5,
         "mnem": "ADC",
         "operand": "IND_Y",
         "rflags": "C",
-        "wflags": [ "N", "Z", "C", "V" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C",
+            "V"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A",
+            "Y"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 4,
         "mnem": "ADC",
         "operand": "ZPG_X",
         "rflags": "C",
-        "wflags": [ "N", "Z", "C", "V" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C",
+            "V"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A",
+            "X"
+        ]
     },
     {
         "cycles": 6,
         "mnem": "ROR",
         "operand": "ZPG_X",
         "rflags": "C",
-        "wflags": [ "N", "Z", "C" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C"
+        ],
+        "wregs": [],
+        "rregs": [
+            "X"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 2,
         "mnem": "SEI",
         "operand": "NONE",
         "rflags": [],
-        "wflags": [ "I" ]
+        "wflags": [
+            "I"
+        ],
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 4,
         "mnem": "ADC",
         "operand": "ABS_Y",
         "rflags": "C",
-        "wflags": [ "N", "Z", "C", "V" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C",
+            "V"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A",
+            "Y"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 4,
         "mnem": "ADC",
         "operand": "ABS_X",
         "rflags": "C",
-        "wflags": [ "N", "Z", "C", "V" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C",
+            "V"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A",
+            "X"
+        ]
     },
     {
         "cycles": 7,
         "mnem": "ROR",
         "operand": "ABS_X",
         "rflags": "C",
-        "wflags": [ "N", "Z", "C" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C"
+        ],
+        "wregs": [],
+        "rregs": [
+            "X"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 6,
         "mnem": "STA",
         "operand": "IND_X",
         "rflags": [],
-        "wflags": []
+        "wflags": [],
+        "wregs": [],
+        "rregs": [
+            "A",
+            "X"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 3,
         "mnem": "STY",
         "operand": "ZPG",
         "rflags": [],
-        "wflags": []
+        "wflags": [],
+        "wregs": [],
+        "rregs": [
+            "Y"
+        ]
     },
     {
         "cycles": 3,
         "mnem": "STA",
         "operand": "ZPG",
         "rflags": [],
-        "wflags": []
+        "wflags": [],
+        "wregs": [],
+        "rregs": [
+            "A"
+        ]
     },
     {
         "cycles": 3,
         "mnem": "STX",
         "operand": "ZPG",
         "rflags": [],
-        "wflags": []
+        "wflags": [],
+        "wregs": [],
+        "rregs": [
+            "X"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 2,
         "mnem": "DEY",
         "operand": "NONE",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "Y"
+        ],
+        "rregs": [
+            "Y"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 2,
         "mnem": "TXA",
         "operand": "NONE",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "X"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 4,
         "mnem": "STY",
         "operand": "ABS",
         "rflags": [],
-        "wflags": []
+        "wflags": [],
+        "wregs": [],
+        "rregs": [
+            "Y"
+        ]
     },
     {
         "cycles": 4,
         "mnem": "STA",
         "operand": "ABS",
         "rflags": [],
-        "wflags": []
+        "wflags": [],
+        "wregs": [],
+        "rregs": [
+            "A"
+        ]
     },
     {
         "cycles": 4,
         "mnem": "STX",
         "operand": "ABS",
         "rflags": [],
-        "wflags": []
+        "wflags": [],
+        "wregs": [],
+        "rregs": [
+            "X"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 2,
         "mnem": "BCC",
         "operand": "REL",
         "rflags": "C",
-        "wflags": []
+        "wflags": [],
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 6,
         "mnem": "STA",
         "operand": "IND_Y",
         "rflags": [],
-        "wflags": []
+        "wflags": [],
+        "wregs": [],
+        "rregs": [
+            "A",
+            "Y"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 4,
         "mnem": "STY",
         "operand": "ZPG_X",
         "rflags": [],
-        "wflags": []
+        "wflags": [],
+        "wregs": [],
+        "rregs": [
+            "Y",
+            "X"
+        ]
     },
     {
         "cycles": 4,
         "mnem": "STA",
         "operand": "ZPG_X",
         "rflags": [],
-        "wflags": []
+        "wflags": [],
+        "wregs": [],
+        "rregs": [
+            "A",
+            "X"
+        ]
     },
     {
         "cycles": 4,
         "mnem": "STX",
         "operand": "ZPG_Y",
         "rflags": [],
-        "wflags": []
+        "wflags": [],
+        "wregs": [],
+        "rregs": [
+            "X",
+            "Y"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 2,
         "mnem": "TYA",
         "operand": "NONE",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "Y"
+        ]
     },
     {
         "cycles": 5,
         "mnem": "STA",
         "operand": "ABS_Y",
         "rflags": [],
-        "wflags": []
+        "wflags": [],
+        "wregs": [],
+        "rregs": [
+            "A",
+            "Y"
+        ]
     },
     {
         "cycles": 2,
         "mnem": "TXS",
         "operand": "NONE",
         "rflags": [],
-        "wflags": []
+        "wflags": [],
+        "wregs": [
+            "SP"
+        ],
+        "rregs": [
+            "X"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 5,
         "mnem": "STA",
         "operand": "ABS_X",
         "rflags": [],
-        "wflags": []
+        "wflags": [],
+        "wregs": [],
+        "rregs": [
+            "A",
+            "X"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 2,
         "mnem": "LDY",
         "operand": "IMM",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "Y"
+        ],
+        "rregs": []
     },
     {
         "cycles": 6,
         "mnem": "LDA",
         "operand": "IND_X",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "X"
+        ]
     },
     {
         "cycles": 2,
         "mnem": "LDX",
         "operand": "IMM",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "X"
+        ],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 3,
         "mnem": "LDY",
         "operand": "ZPG",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "Y"
+        ],
+        "rregs": []
     },
     {
         "cycles": 3,
         "mnem": "LDA",
         "operand": "ZPG",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": []
     },
     {
         "cycles": 3,
         "mnem": "LDX",
         "operand": "ZPG",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "X"
+        ],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 2,
         "mnem": "TAY",
         "operand": "NONE",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "Y"
+        ],
+        "rregs": [
+            "A"
+        ]
     },
     {
         "cycles": 2,
         "mnem": "LDA",
         "operand": "IMM",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": []
     },
     {
         "cycles": 2,
         "mnem": "TAX",
         "operand": "NONE",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "X"
+        ],
+        "rregs": [
+            "A"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 4,
         "mnem": "LDY",
         "operand": "ABS",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "Y"
+        ],
+        "rregs": []
     },
     {
         "cycles": 4,
         "mnem": "LDA",
         "operand": "ABS",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": []
     },
     {
         "cycles": 4,
         "mnem": "LDX",
         "operand": "ABS",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "X"
+        ],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 2,
         "mnem": "BCS",
         "operand": "REL",
         "rflags": "C",
-        "wflags": []
+        "wflags": [],
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 5,
         "mnem": "LDA",
         "operand": "IND_Y",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "Y"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 4,
         "mnem": "LDY",
         "operand": "ZPG_X",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "Y"
+        ],
+        "rregs": [
+            "X"
+        ]
     },
     {
         "cycles": 4,
         "mnem": "LDA",
         "operand": "ZPG_X",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "X"
+        ]
     },
     {
         "cycles": 4,
         "mnem": "LDX",
         "operand": "ZPG_Y",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "X"
+        ],
+        "rregs": [
+            "Y"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 2,
         "mnem": "CLV",
         "operand": "NONE",
         "rflags": [],
-        "wflags": [ "V" ]
+        "wflags": [
+            "V"
+        ],
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 4,
         "mnem": "LDA",
         "operand": "ABS_Y",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "Y"
+        ]
     },
     {
         "cycles": 2,
         "mnem": "TSX",
         "operand": "NONE",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "X"
+        ],
+        "rregs": [
+            "SP"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 4,
         "mnem": "LDY",
         "operand": "ABS_X",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "Y"
+        ],
+        "rregs": [
+            "X"
+        ]
     },
     {
         "cycles": 4,
         "mnem": "LDA",
         "operand": "ABS_X",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "X"
+        ]
     },
     {
         "cycles": 4,
         "mnem": "LDX",
         "operand": "ABS_Y",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "X"
+        ],
+        "rregs": [
+            "Y"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 2,
         "mnem": "CPY",
         "operand": "IMM",
         "rflags": [],
-        "wflags": [ "N", "Z", "C" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C"
+        ],
+        "wregs": [],
+        "rregs": [
+            "Y"
+        ]
     },
     {
         "cycles": 6,
         "mnem": "CMP",
         "operand": "IND_X",
         "rflags": [],
-        "wflags": [ "N", "Z", "C" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C"
+        ],
+        "wregs": [],
+        "rregs": [
+            "A",
+            "X"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 3,
         "mnem": "CPY",
         "operand": "ZPG",
         "rflags": [],
-        "wflags": [ "N", "Z", "C" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C"
+        ],
+        "wregs": [],
+        "rregs": [
+            "Y"
+        ]
     },
     {
         "cycles": 3,
         "mnem": "CMP",
         "operand": "ZPG",
         "rflags": [],
-        "wflags": [ "N", "Z", "C" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C"
+        ],
+        "wregs": [],
+        "rregs": [
+            "A"
+        ]
     },
     {
         "cycles": 5,
         "mnem": "DEC",
         "operand": "ZPG",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 2,
         "mnem": "INY",
         "operand": "NONE",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "Y"
+        ],
+        "rregs": [
+            "Y"
+        ]
     },
     {
         "cycles": 2,
         "mnem": "CMP",
         "operand": "IMM",
         "rflags": [],
-        "wflags": [ "N", "Z", "C" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C"
+        ],
+        "wregs": [],
+        "rregs": [
+            "A"
+        ]
     },
     {
         "cycles": 2,
         "mnem": "DEX",
         "operand": "NONE",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "X"
+        ],
+        "rregs": [
+            "X"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 4,
         "mnem": "CPY",
         "operand": "ABS",
         "rflags": [],
-        "wflags": [ "N", "Z", "C" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C"
+        ],
+        "wregs": [],
+        "rregs": [
+            "Y"
+        ]
     },
     {
         "cycles": 4,
         "mnem": "CMP",
         "operand": "ABS",
         "rflags": [],
-        "wflags": [ "N", "Z", "C" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C"
+        ],
+        "wregs": [],
+        "rregs": [
+            "A"
+        ]
     },
     {
         "cycles": 6,
         "mnem": "DEC",
         "operand": "ABS",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 2,
         "mnem": "BNE",
         "operand": "REL",
         "rflags": "Z",
-        "wflags": []
+        "wflags": [],
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 5,
         "mnem": "CMP",
         "operand": "IND_Y",
         "rflags": [],
-        "wflags": [ "N", "Z", "C" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C"
+        ],
+        "wregs": [],
+        "rregs": [
+            "A",
+            "Y"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 4,
         "mnem": "CMP",
         "operand": "ZPG_X",
         "rflags": [],
-        "wflags": [ "N", "Z", "C" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C"
+        ],
+        "wregs": [],
+        "rregs": [
+            "A",
+            "X"
+        ]
     },
     {
         "cycles": 6,
         "mnem": "DEC",
         "operand": "ZPG_X",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [],
+        "rregs": [
+            "X"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 2,
         "mnem": "CLD",
         "operand": "NONE",
         "rflags": [],
-        "wflags": [ "D" ]
+        "wflags": [
+            "D"
+        ],
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 4,
         "mnem": "CMP",
         "operand": "ABS_Y",
         "rflags": [],
-        "wflags": [ "N", "Z", "C" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C"
+        ],
+        "wregs": [],
+        "rregs": [
+            "A",
+            "Y"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 4,
         "mnem": "CMP",
         "operand": "ABS_X",
         "rflags": [],
-        "wflags": [ "N", "Z", "C" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C"
+        ],
+        "wregs": [],
+        "rregs": [
+            "A",
+            "X"
+        ]
     },
     {
         "cycles": 7,
         "mnem": "DEC",
         "operand": "ABS_X",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [],
+        "rregs": [
+            "X"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 2,
         "mnem": "CPX",
         "operand": "IMM",
         "rflags": [],
-        "wflags": [ "N", "Z", "C" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C"
+        ],
+        "wregs": [],
+        "rregs": [
+            "X"
+        ]
     },
     {
         "cycles": 6,
         "mnem": "SBC",
         "operand": "IND_X",
-        "rflags": [ "C" ],
-        "wflags": [ "N", "Z", "C", "V" ]
+        "rflags": [
+            "C"
+        ],
+        "wflags": [
+            "N",
+            "Z",
+            "C",
+            "V"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A",
+            "X"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 3,
         "mnem": "CPX",
         "operand": "ZPG",
         "rflags": [],
-        "wflags": [ "N", "Z", "C" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C"
+        ],
+        "wregs": [],
+        "rregs": [
+            "X"
+        ]
     },
     {
         "cycles": 3,
         "mnem": "SBC",
         "operand": "ZPG",
-        "rflags": [ "C" ],
-        "wflags": [ "N", "Z", "C", "V" ]
+        "rflags": [
+            "C"
+        ],
+        "wflags": [
+            "N",
+            "Z",
+            "C",
+            "V"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A"
+        ]
     },
     {
         "cycles": 5,
         "mnem": "INC",
         "operand": "ZPG",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 2,
         "mnem": "INX",
         "operand": "NONE",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [
+            "X"
+        ],
+        "rregs": [
+            "X"
+        ]
     },
     {
         "cycles": 2,
         "mnem": "SBC",
         "operand": "IMM",
-        "rflags": [ "C" ],
-        "wflags": [ "N", "Z", "C", "V" ]
+        "rflags": [
+            "C"
+        ],
+        "wflags": [
+            "N",
+            "Z",
+            "C",
+            "V"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A"
+        ]
     },
     {
         "cycles": 2,
         "mnem": "NOP",
         "operand": "NONE",
         "rflags": [],
-        "wflags": []
+        "wflags": [],
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 4,
         "mnem": "CPX",
         "operand": "ABS",
         "rflags": [],
-        "wflags": [ "N", "Z", "C" ]
+        "wflags": [
+            "N",
+            "Z",
+            "C"
+        ],
+        "wregs": [],
+        "rregs": [
+            "X"
+        ]
     },
     {
         "cycles": 4,
         "mnem": "SBC",
         "operand": "ABS",
-        "rflags": [ "C" ],
-        "wflags": [ "N", "Z", "C", "V" ]
+        "rflags": [
+            "C"
+        ],
+        "wflags": [
+            "N",
+            "Z",
+            "C",
+            "V"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A"
+        ]
     },
     {
         "cycles": 6,
         "mnem": "INC",
         "operand": "ABS",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 2,
         "mnem": "BEQ",
         "operand": "REL",
-        "rflags": [ "Z" ],
-        "wflags": []
+        "rflags": [
+            "Z"
+        ],
+        "wflags": [],
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 5,
         "mnem": "SBC",
         "operand": "IND_Y",
-        "rflags": [ "C" ],
-        "wflags": [ "N", "Z", "C", "V" ]
+        "rflags": [
+            "C"
+        ],
+        "wflags": [
+            "N",
+            "Z",
+            "C",
+            "V"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A",
+            "Y"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 4,
         "mnem": "SBC",
         "operand": "ZPG_X",
-        "rflags": [ "C" ],
-        "wflags": [ "N", "Z", "C", "V" ]
+        "rflags": [
+            "C"
+        ],
+        "wflags": [
+            "N",
+            "Z",
+            "C",
+            "V"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A",
+            "X"
+        ]
     },
     {
         "cycles": 6,
         "mnem": "INC",
         "operand": "ZPG_X",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [],
+        "rregs": [
+            "X"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 2,
         "mnem": "SED",
         "operand": "NONE",
         "rflags": [],
-        "wflags": [ "D" ]
+        "wflags": [
+            "D"
+        ],
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 4,
         "mnem": "SBC",
         "operand": "ABS_Y",
-        "rflags": [ "C" ],
-        "wflags": [ "N", "Z", "C", "V" ]
+        "rflags": [
+            "C"
+        ],
+        "wflags": [
+            "N",
+            "Z",
+            "C",
+            "V"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A",
+            "Y"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     },
     {
         "cycles": 4,
         "mnem": "SBC",
         "operand": "ABS_X",
-        "rflags": [ "C" ],
-        "wflags": [ "N", "Z", "C", "V" ]
+        "rflags": [
+            "C"
+        ],
+        "wflags": [
+            "N",
+            "Z",
+            "C",
+            "V"
+        ],
+        "wregs": [
+            "A"
+        ],
+        "rregs": [
+            "A",
+            "X"
+        ]
     },
     {
         "cycles": 7,
         "mnem": "INC",
         "operand": "ABS_X",
         "rflags": [],
-        "wflags": [ "N", "Z" ]
+        "wflags": [
+            "N",
+            "Z"
+        ],
+        "wregs": [],
+        "rregs": [
+            "X"
+        ]
     },
     {
-        "mnem": "INVALID"
+        "mnem": "INVALID",
+        "wregs": [],
+        "rregs": []
     }
 ]

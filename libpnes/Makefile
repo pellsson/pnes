@@ -78,7 +78,6 @@ $(OBJDIR)/%$(OBJEXT): %.c
 	@echo Compiling $<
 	$(V)$(CC) $(CDEFS) $(CWARNFLAGS) $(CFLAGS) $(GENDEPS) $< $(COUT)$@ -c
 
-
 $(OBJDIR)/%$(OBJEXT): asm/%.asm
 	@echo Assembling $<
 	$(V)$(AS) $(ADEFS) $(AFLAGS) $< -o $@

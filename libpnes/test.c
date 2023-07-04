@@ -126,7 +126,7 @@ int run_tests()
 
 #ifdef PNES_WIN
 	// test_image = read_file("test_data\\test_no_selfmod.bin", &test_size);
-	test_image = read_file("A:\\code\\pnes\\libpnes\\test_data\\test_no_selfmod.bin", &test_size);
+	test_image = read_file("test_data\\test_no_selfmod.bin", &test_size);
 #else
 	test_image = read_file("test_data/test_no_selfmod.bin", &test_size);
 #endif
@@ -158,7 +158,7 @@ int run_tests()
 	printf("Starting emulator tests...\n");
 
 	u32 start = GetTickCount();
-#if 0
+#if 1
 	for(int i = 0; i < 16; ++i)
 	{
 		memcpy(pnes->ram, test_image, 0x400);
