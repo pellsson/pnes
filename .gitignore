@@ -2,5 +2,4 @@
 *.o
 moc_*
 ui_*
-pnes
-Makefile
+bin
