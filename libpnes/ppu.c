@@ -1,5 +1,6 @@
 #include "pnes.h"
 
+/*
 pnes_inline static u8 ppu_get_open_bus(void)
 {
 	return 0;	
@@ -25,5 +26,4 @@ u8 ppu_read_2007(void)
 	return 0;
 }
 
-
-
+*/

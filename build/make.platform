@@ -1,9 +1,10 @@
 ifeq ($(platform),windows)
 	DEFINES+=_CRT_SECURE_NO_WARNINGS PNES_WIN PNES_X64 
 	DEFINES+=WIN32 # dlmalloc
-	# Lib name
+	# Target names
 	LIBPNES=pnes.lib
 	TESTBIN=test.exe
+	PNESEMU=pnes.exe
 	# Tool-chain
 	LD=link.exe
 	CC=cl.exe
@@ -39,9 +40,10 @@ ifeq ($(platform),windows)
 	LDOUT=/OUT:
 else
 	DEFINES+=PNES_LNX PNES_X64
-	# Lib name
+	# Target names
 	LIBPNES=libpnes.a
 	TESTBIN=test
+	PNESEMU=pnes
 	# Tool-chain
 	RM=rm
 	MKDIR=mkdir

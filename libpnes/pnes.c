@@ -76,8 +76,8 @@ bool pnes_initialize(void)
 	}
 
 	pnes->page_table[pnes_page_idx(0x2000)].flags = PAGE_FLAG_FIXED | PAGE_FLAG_VOLATILE | PAGE_FLAG_IO_WRITE | PAGE_FLAG_IO_READ;
-	pnes->page_table[pnes_page_idx(0x2000)].io_read = ppu_read_u8;
-	pnes->page_table[pnes_page_idx(0x2000)].io_write = ppu_write_u8;
+	pnes->page_table[pnes_page_idx(0x2000)].io_read = NULL; // ppu_read_u8;
+	pnes->page_table[pnes_page_idx(0x2000)].io_write = NULL; // ppu_write_u8;
 	pnes->page_table[pnes_page_idx(0x2000)].data = 0;
 
 	pnes->page_table[pnes_page_idx(0x6000)].flags = PAGE_FLAG_FIXED | PAGE_FLAG_VOLATILE;
@@ -275,7 +275,13 @@ bool pnes_load_rom_mem(const void *data, size_t size)
 
 	memcpy(pnes->chr, rom + (INES_ROM_BLOCK_SIZE * h->prg_banks), INES_CHR_BLOCK_SIZE * h->chr_banks);
 
-	return mapper_initialize(mapper, sub_mapper);
+	if(!mapper_initialize(mapper, sub_mapper))
+	{
+		return false;
+	}
+
+	emu_power();
+	return true;
 }
 
 bool pnes_load_rom(const char *filename)

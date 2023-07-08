@@ -1,9 +1,11 @@
+OUTDIR=../bin
+
 SOURCES=pnes.c decode.c emulator.c ppu.c jit.c mapper.c io.c
 SOURCES+=jit_build_x64.c jit_exec_x64.asm
 
 GEN_H=gen_types.h gen_decode.h gen_emulator.h gen_lookups.h gen_emit_x64.h
 
-include make.platform
+include ../build/make.platform
 
 DEFINES+=PHEAP_LOCK_PRIMITIVE=0 # no locks for pheap
 
@@ -28,10 +30,10 @@ OBJECTS+=$(OBJDIR)/pheap.obj
 
 # Targets
 
-all: $(LIBPNES) $(TESTBIN)
-	@echo Test binary successfully built.
+all: $(OUTDIR)/$(LIBPNES) $(OUTDIR)/$(TESTBIN)
+	@echo Everything is up-to-date.
 
-$(TESTBIN): $(LIBPNES) $(OBJDIR)/test$(OBJEXT)
+$(OUTDIR)/$(TESTBIN): $(OUTDIR)/$(LIBPNES) $(OBJDIR)/test$(OBJEXT)
 	@echo Linking test binary...
 	$(V)$(LD) $(OBJDIR)/test$(OBJEXT) $(OBJECTS) $(LDFLAGS) $(LDOUT)$@
 
@@ -65,10 +67,10 @@ $(OBJDIR):
 	@echo Creating object directory...
 	$(V)$(MKDIR) $(MKDIRFLAGS) $(OBJDIR)
 
-$(LIBPNES): $(GEN_H) $(OBJDIR) $(OBJECTS)
+$(OUTDIR)/$(LIBPNES): $(GEN_H) $(OBJDIR) $(OBJECTS)
 	@echo Creating static library $(LIBPNES)
 	$(V)$(RM) $(RMFLAGS) $(LIBPNES)
-	$(V)$(AR) $(ARFLAGS) $(AROUT)$(LIBPNES) $(OBJDIR)/*$(OBJEXT)
+	$(V)$(AR) $(ARFLAGS) $(AROUT)$(OUTDIR)/$(LIBPNES) $(OBJDIR)/*$(OBJEXT)
 
 $(OBJDIR)/pheap.obj: pheap/pheap.c
 	@echo Compiling PHEAP...

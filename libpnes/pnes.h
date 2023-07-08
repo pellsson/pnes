@@ -103,9 +103,6 @@ void pnes_dump(void);
 bool pnes_load_rom(const char *filename);
 bool pnes_load_rom_mem(const void *data, size_t size);
 
-u8 ppu_read_u8(u16 addr);
-void ppu_write_u8(u16 addr, u8 v);
-
 u32 jit_exec(void);
 
 #endif // __PNES_H_DEF__
