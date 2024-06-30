@@ -136,7 +136,7 @@ void pnes_dump(void)
 	}
 	printf(" ; A: %02X, X: %02X, Y: %02X, SP: %04X, P: %02X (CPU %lld, PPU: %lld)\n",
 		pnes->a, pnes->x, pnes->y, 0x100 | pnes->sp, pnes->status,
-		(long long)pnes->cpu_at_clk, (long long)pnes->ppu_at_clk);
+		(long long)pnes->cpuclk, (long long)pnes->ppuclk);
 }
 
 #pragma pack(push, 1)

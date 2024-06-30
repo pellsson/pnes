@@ -97,7 +97,7 @@ static int test_emulator()
 			if(0xAF6D == pnes->pc  || 0xAE30 == pnes->pc)
 			{
 				printf("Test successful. Stats: %lld instructions, %lld cycles, %lld frames!\n",
-					(long long)tested_instructions, (long long)pnes->emu_cpu_cycles, (long long)pnes->emu_cpu_cycles/29780);
+					(long long)tested_instructions, (long long)(pnes->emuclk / 12), (long long)(pnes->emuclk/12)/29780);
 				break;
 			}
 

@@ -17,6 +17,10 @@ struc u64
     .value resq 1
 endstruc
 
+struc enum
+	.value resd 1
+endstruc
+
 struc ptr
     .value resq 1
 endstruc
@@ -28,6 +32,8 @@ endstruc
 struc ppu_addr_t
 	.value resw 1
 endstruc
+
+%define mirroring_t enum
 
 %define read_cb  ptr
 %define write_cb ptr

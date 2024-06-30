@@ -190,8 +190,8 @@ pnes_inline static void interrupt(int_type_t type)
 #define WRITEBACK_SHIFT_ACC() pnes->a = v
 
 #define UPDATE_CYCLES(n) \
-	pnes->cpu_at_clk += PNES_CPU_CLKS(n); \
-	pnes->emu_cpu_cycles += n
+	pnes->cpuclk += PNES_CPU_TO_MASTER(n); \
+	pnes->emuclk += PNES_CPU_TO_MASTER(n)
 
 #include "gen_emulator.h"
 
@@ -220,9 +220,9 @@ void emu_reset(void)
 
 void emu_power(void)
 {
-	pnes->cpu_at_clk = 0;
-	pnes->ppu_at_clk = 0;
-	pnes->emu_cpu_cycles = 0;
+	pnes->cpuclk = 0;
+	pnes->ppuclk = 0;
+	pnes->emuclk = 0;
 	pnes->is_powered = 1;
 
 	pnes->status = PNES_FLAG_X | PNES_FLAG_B;
