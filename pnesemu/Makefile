@@ -2,9 +2,17 @@ OUTDIR=../bin
 
 SOURCES=pnesemu.c
 OBJDIR=obj
-INCLUDES=../thirdparty/raylib/include
-LIBDIRS=../thirdparty/raylib/lib
-LIBS=gdi32.lib msvcrt.lib winmm.lib shell32.lib user32.lib raylib.lib
+
+DEFINES=bool
+INCLUDES=../libpnes
+
+ifeq ($(platform),windows)
+	INCLUDES+=../thirdparty/raylib/include
+	LIBDIRS=../thirdparty/raylib/lib
+	LIBS=gdi32.lib msvcrt.lib winmm.lib shell32.lib user32.lib raylib.lib
+else
+	LIBS=-lraylib
+endif
 
 include ../build/make.platform
 

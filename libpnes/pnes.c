@@ -3,6 +3,7 @@
 #include "emulator.h"
 #include "io.h"
 #include "decode.h"
+#include "ppu.h"
 
 pnes_state_t *pnes = NULL;
 
@@ -76,8 +77,8 @@ bool pnes_initialize(void)
 	}
 
 	pnes->page_table[pnes_page_idx(0x2000)].flags = PAGE_FLAG_FIXED | PAGE_FLAG_VOLATILE | PAGE_FLAG_IO_WRITE | PAGE_FLAG_IO_READ;
-	pnes->page_table[pnes_page_idx(0x2000)].io_read = NULL; // ppu_read_u8;
-	pnes->page_table[pnes_page_idx(0x2000)].io_write = NULL; // ppu_write_u8;
+	pnes->page_table[pnes_page_idx(0x2000)].io_read = ppu_read_u8;
+	pnes->page_table[pnes_page_idx(0x2000)].io_write = ppu_write_u8;
 	pnes->page_table[pnes_page_idx(0x2000)].data = 0;
 
 	pnes->page_table[pnes_page_idx(0x6000)].flags = PAGE_FLAG_FIXED | PAGE_FLAG_VOLATILE;
@@ -133,8 +134,9 @@ void pnes_dump(void)
 			putchar(' ');
 		}
 	}
-	printf(" ; A: %02X, X: %02X, Y: %02X, SP: %04X, P: %02X\n",
-		pnes->a, pnes->x, pnes->y, 0x100 | pnes->sp, pnes->status);
+	printf(" ; A: %02X, X: %02X, Y: %02X, SP: %04X, P: %02X (CPU %lld, PPU: %lld)\n",
+		pnes->a, pnes->x, pnes->y, 0x100 | pnes->sp, pnes->status,
+		(long long)pnes->cpu_at_clk, (long long)pnes->ppu_at_clk);
 }
 
 #pragma pack(push, 1)
@@ -260,7 +262,9 @@ bool pnes_load_rom_mem(const void *data, size_t size)
 		pnes_errorf("Disk image is smaller than the header suggests. Fix the header\n");
 		return false;
 	}
-
+	//
+	// TODO : Remove pnes->rom? Why do we need it?
+	//
 	memcpy(pnes->rom, rom, (INES_ROM_BLOCK_SIZE * h->prg_banks));
 
 	if(h->prg_banks & 0x01)
@@ -280,7 +284,11 @@ bool pnes_load_rom_mem(const void *data, size_t size)
 		return false;
 	}
 
+	mapper_set_mirroring(h->mirroring ? mirroring_vertical : mirroring_horizontal);
+
 	emu_power();
+	ppu_power();
+
 	return true;
 }
 
@@ -328,4 +336,16 @@ cleanup:
 	}
 
 	return rc;
+}
+
+void pnes_emu_step(void)
+{
+	if(pnes->is_powered)
+	{
+		emu_step();
+	}
+	else
+	{
+		pnes_errorf("Cant step if it is not powered.\n");
+	}
 }

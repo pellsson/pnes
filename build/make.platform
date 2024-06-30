@@ -6,6 +6,7 @@ ifeq ($(platform),windows)
 	TESTBIN=test.exe
 	PNESEMU=pnes.exe
 	# Tool-chain
+	MAKE=build/make.exe
 	LD=link.exe
 	CC=cl.exe
 	RM=erase
@@ -45,6 +46,7 @@ else
 	TESTBIN=test
 	PNESEMU=pnes
 	# Tool-chain
+	MAKE=make
 	RM=rm
 	MKDIR=mkdir
 	PYTHON=python
@@ -59,10 +61,10 @@ else
 	CWARNFLAGS+=-Wall -Wextra
 	DFLAG=-D
 	AFLAGS=-DPNES_LNX -p nasm -f elf64 -m amd64
-	GENDEPS=-MD -MF $(OBJDIR)/$<.d
+	GENDEPS=-MD -MF $(OBJDIR)/$(notdir $<).d
 	COUT=-o
 	OBJEXT=.o
-	CFLAGS+=-Wno-unused-function
+	CFLAGS+=-Wno-unused-function -Wno-attributes
 	ifeq ($(debug),yes)
 		CFLAGS+=-O0 -g
 		DEFINES+=PNES_DEBUG
@@ -71,5 +73,5 @@ else
 	endif
 	LD=$(CC)
 	LDOUT=-o
-	LDFLAGS=-L. -lpnes -lc
+	LDFLAGS=-L../bin -lpnes -lc
 endif

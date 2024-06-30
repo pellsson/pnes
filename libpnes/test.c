@@ -97,7 +97,7 @@ static int test_emulator()
 			if(0xAF6D == pnes->pc  || 0xAE30 == pnes->pc)
 			{
 				printf("Test successful. Stats: %lld instructions, %lld cycles, %lld frames!\n",
-					(long long)tested_instructions, (long long)pnes->cpu_cycles, (long long)pnes->cpu_cycles/29780);
+					(long long)tested_instructions, (long long)pnes->emu_cpu_cycles, (long long)pnes->emu_cpu_cycles/29780);
 				break;
 			}
 
@@ -199,9 +199,9 @@ int run_tests()
 	u32 dt_ms = GetTickCount() - start;
 	printf("Took: %d ms\n", dt_ms);
 	printf("DT ran %lld instruction; %lld instructions per ms.\n",
-		tested_instructions, (tested_instructions / dt_ms));
+		(long long)tested_instructions, (long long)(tested_instructions / dt_ms));
 	printf("JIT emitted %lld instructions from %lld instructions.\n",
-		pnes->emitted_instructions, pnes->interpreted_instructions);
+		(long long)pnes->emitted_instructions, (long long)pnes->interpreted_instructions);
 	free(test_image);
 	return rc;
 }

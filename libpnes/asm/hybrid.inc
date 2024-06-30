@@ -25,6 +25,10 @@ struc pheap_t
     .value resq 1
 endstruc
 
+struc ppu_addr_t
+	.value resw 1
+endstruc
+
 %define read_cb  ptr
 %define write_cb ptr
 

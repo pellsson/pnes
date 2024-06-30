@@ -1165,7 +1165,7 @@ static bool write_op_jmp(const instruction_t *p)
 
 		if(!(pg->flags & PAGE_FLAG_FIXED))
 		{
-			pnes_fatal("Solve thso too :(");
+			pnes_fatal("Solve this too :(");
 		}
 
 		emit_mov_r64_i64(memory_reg, (uptr)(pg->data + (addr & PAGE_OFFSET_MASK)));
@@ -1193,7 +1193,7 @@ static bool write_op_ret(const instruction_t *p)
 	const il_operand_t * const dst = p->operand;
 
 	create_rm_bdi(rm, pnes_reg, sp_reg, pnes_offsetof(pnes_state_t, ram) + 0x100);
-	
+
 	emit_inc_r8(sp_reg);
 	emit_movzx_r64_m8(transfer_reg, &rm);
 	emit_inc_r8(sp_reg);

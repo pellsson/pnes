@@ -2,11 +2,7 @@
 #define __TYPES_H_DEF__
 
 #include <stdint.h>
-
-#define true 1
-#define false 0
-
-typedef int bool;
+#include <stdbool.h>
 
 typedef uint8_t u8;
 typedef uint16_t u16;

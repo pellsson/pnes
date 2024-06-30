@@ -1,6 +1,6 @@
 OUTDIR=../bin
 
-SOURCES=pnes.c decode.c emulator.c ppu.c jit.c mapper.c io.c
+SOURCES=pnes.c decode.c emulator.c ppu.c jit.c mapper.c io.c pheap/pheap.c
 SOURCES+=jit_build_x64.c jit_exec_x64.asm
 
 GEN_H=gen_types.h gen_decode.h gen_emulator.h gen_lookups.h gen_emit_x64.h
@@ -18,12 +18,11 @@ else
 	V=
 endif
 
-OBJECTS:=$(foreach file, $(SOURCES), $(OBJDIR)/$(basename $(file))$(OBJEXT))
+OBJECTS:=$(foreach file, $(SOURCES), $(OBJDIR)/$(notdir $(basename $(file)))$(OBJEXT))
 CDEFS=$(foreach define, $(DEFINES), $(DFLAG)$(define))
 ADEFS=$(foreach define, $(DEFINES), -D$(define))
 
-# pheap
-OBJECTS+=$(OBJDIR)/pheap.obj
+vpath %.c pheap/
 
 .PHONY: all
 .PHONY: clean
@@ -31,7 +30,7 @@ OBJECTS+=$(OBJDIR)/pheap.obj
 # Targets
 
 all: $(OUTDIR)/$(LIBPNES) $(OUTDIR)/$(TESTBIN)
-	@echo Everything is up-to-date.
+	@echo Everything built.
 
 $(OUTDIR)/$(TESTBIN): $(OUTDIR)/$(LIBPNES) $(OBJDIR)/test$(OBJEXT)
 	@echo Linking test binary...
@@ -72,13 +71,9 @@ $(OUTDIR)/$(LIBPNES): $(GEN_H) $(OBJDIR) $(OBJECTS)
 	$(V)$(RM) $(RMFLAGS) $(LIBPNES)
 	$(V)$(AR) $(ARFLAGS) $(AROUT)$(OUTDIR)/$(LIBPNES) $(OBJDIR)/*$(OBJEXT)
 
-$(OBJDIR)/pheap.obj: pheap/pheap.c
-	@echo Compiling PHEAP...
-	$(V)$(CC) $(CDEFS) $(CNOWARN) $(CFLAGS) $< $(COUT)$@ -c
-
 $(OBJDIR)/%$(OBJEXT): %.c
 	@echo Compiling $<
-	$(V)$(CC) $(CDEFS) $(CWARNFLAGS) $(CFLAGS) $(GENDEPS) $< $(COUT)$@ -c
+	$(V)$(CC) $(CDEFS) $(CWARNFLAGS) $(CFLAGS) $(GENDEPS) $< $(COUT)$(OBJDIR)/$(notdir $@) -c
 
 $(OBJDIR)/%$(OBJEXT): asm/%.asm
 	@echo Assembling $<

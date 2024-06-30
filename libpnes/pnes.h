@@ -42,6 +42,14 @@
 	pnes_trap(); \
 	exit(0xb00b5)
 
+#define PNES_NES_WIDTH 256
+#define PNES_NES_HEIGHT 240
+
+#define PNES_CPU_CLK_MULT 3
+#define PNES_PPU_CLK_MULT 1
+#define PNES_PPU_CLKS(n) ((n)*PNES_PPU_CLK_MULT)
+#define PNES_CPU_CLKS(n) ((n)*PNES_CPU_CLK_MULT)
+
 #define PNES_PAGE_RW 0x01
 #define PNES_PAGE_IO 0x02
 
@@ -68,10 +76,42 @@ typedef void (*page_write_u8_proto)(u16, u8);
 #define pnes_offsetof(t, m) ((u32)(uptr)(&(((const t *)0)->m)))
 #define pnes_countof(x) ((u32)(sizeof((x)) / sizeof(x[0])))
 
+typedef enum mirroring
+{
+	mirroring_vertical,
+	mirroring_horizontal
+}
+mirroring_t;
+
 #pragma pack(push, 1)
 
 typedef u8 (*read_cb)(u16 addr);
 typedef void (*write_cb)(u16 addr, u8 v);
+
+typedef union ppu_addr
+{
+	struct
+	{
+		uint16_t cx : 5;
+		uint16_t cy : 5;
+		uint16_t nt : 2;
+		uint16_t y : 3;
+	};
+
+	struct
+	{
+		uint16_t lo : 8;
+		uint16_t hi : 7;
+	};
+
+	struct
+	{
+		uint16_t addr : 14;
+	};
+
+	uint16_t reg;
+}
+ppu_addr_t;
 
 #include "hybrid.h"
 #include "pnes.hybrid"
@@ -102,6 +142,8 @@ void pnes_dump(void);
 
 bool pnes_load_rom(const char *filename);
 bool pnes_load_rom_mem(const void *data, size_t size);
+
+void pnes_emu_step(void);
 
 u32 jit_exec(void);
 

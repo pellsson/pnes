@@ -57,16 +57,16 @@ pnes_inline static void interrupt(int_type_t type)
 }
 
 #define DECODE_NONE()
-#define DECODE_ACC() uint8_t v = pnes->a
-#define DECODE_IMM() uint8_t v = pnes_read_u8(pnes->pc++)
-#define DECODE_REL() DECODE_IMM()
-#define DECODE_ZPG() uint16_t addr = pnes_read_u8(pnes->pc++)
-#define DECODE_ZPG_X() uint16_t addr = (pnes_read_u8(pnes->pc++) + pnes->x) & 0xFF
-#define DECODE_ZPG_Y() uint16_t addr = (pnes_read_u8(pnes->pc++) + pnes->y) & 0xFF
-#define DECODE_ABS() uint16_t addr = pnes_read_u16((pnes->pc += 2) - 2)
-#define DECODE_ABS_X() uint16_t addr = pnes_read_u16((pnes->pc += 2) - 2) + pnes->x
-#define DECODE_ABS_Y() uint16_t addr = pnes_read_u16((pnes->pc += 2) - 2) + pnes->y
-#define DECODE_JMP() uint16_t addr = pnes_read_u16((pnes->pc += 2) - 2)
+#define DECODE_ACC() 	uint8_t v = pnes->a
+#define DECODE_IMM() 	uint8_t v = pnes_read_u8(pnes->pc++)
+#define DECODE_REL() 	DECODE_IMM()
+#define DECODE_ZPG() 	uint16_t addr = pnes_read_u8(pnes->pc++)
+#define DECODE_ZPG_X() 	uint16_t addr = (pnes_read_u8(pnes->pc++) + pnes->x) & 0xFF
+#define DECODE_ZPG_Y() 	uint16_t addr = (pnes_read_u8(pnes->pc++) + pnes->y) & 0xFF
+#define DECODE_ABS() 	uint16_t addr = pnes_read_u16((pnes->pc += 2) - 2)
+#define DECODE_ABS_X() 	uint16_t addr = pnes_read_u16((pnes->pc += 2) - 2) + pnes->x
+#define DECODE_ABS_Y() 	uint16_t addr = pnes_read_u16((pnes->pc += 2) - 2) + pnes->y
+#define DECODE_JMP() 	uint16_t addr = pnes_read_u16((pnes->pc += 2) - 2)
 #define DECODE_IND() \
 	uint16_t addr = pnes_read_u16((pnes->pc += 2) - 2); \
 	addr = read_u16_no_carry(addr);
@@ -189,7 +189,9 @@ pnes_inline static void interrupt(int_type_t type)
 #define WRITEBACK_SHIFT_MEM() pnes_write_u8(addr, v)
 #define WRITEBACK_SHIFT_ACC() pnes->a = v
 
-#define UPDATE_CYCLES(n) pnes->cpu_cycles += (n)
+#define UPDATE_CYCLES(n) \
+	pnes->cpu_at_clk += PNES_CPU_CLKS(n); \
+	pnes->emu_cpu_cycles += n
 
 #include "gen_emulator.h"
 
@@ -218,6 +220,9 @@ void emu_reset(void)
 
 void emu_power(void)
 {
+	pnes->cpu_at_clk = 0;
+	pnes->ppu_at_clk = 0;
+	pnes->emu_cpu_cycles = 0;
 	pnes->is_powered = 1;
 
 	pnes->status = PNES_FLAG_X | PNES_FLAG_B;
@@ -225,3 +230,5 @@ void emu_power(void)
 
 	emu_reset();
 }
+
+
