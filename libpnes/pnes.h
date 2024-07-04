@@ -38,7 +38,7 @@
 	}
 
 #define pnes_fatal(...) \
-	printf("[PNES FATAL]: " __VA_ARGS__); \
+	pnes_errorf("[PNES FATAL]: " __VA_ARGS__); \
 	pnes_trap(); \
 	exit(0xb00b5)
 
@@ -128,6 +128,8 @@ extern pnes_state_t *pnes;
 #define pnes_errorf(...)	printf("[ERR] " __VA_ARGS__)
 
 #define pnes_page_idx(addr) ((addr) >> PAGE_SHIFT)
+#define chr_page_idx(addr)	((addr) / CHR_PAGE_SIZE)
+
 #define pnes_page(addr) pnes->page_table[pnes_page_idx((addr))]
 #define pnes_page_is_simple_r(addr) \
 	(PAGE_FLAG_FIXED == (pnes_page((addr)).flags & (PAGE_FLAG_FIXED | PAGE_FLAG_IO_READ)))

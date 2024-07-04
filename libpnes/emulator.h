@@ -5,6 +5,7 @@
 
 void emu_power(void);
 void emu_reset(void);
+void emu_raise_nmi(void);
 
 void emu_step(void);
 void emu_sync_to_status(void);

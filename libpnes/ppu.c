@@ -1,11 +1,14 @@
 #include "pnes.h"
 #include "ppu.h"
+#include "emulator.h"
 
-#define PPU_FRAME_CLKS PNES_PPU_CLKS(341 * 262)
-
-#define PPU_CTRL_INCR	0x04
-
-#define PPU pnes->ppu
+#define PPU					pnes->ppu
+#define PPU_FRAME_CLKS		PNES_PPU_TO_MASTER(341 * 262)
+//
+// Regs
+//
+#define CTRL_INCR		0x04
+#define NMI_BIT			0x80
 
 static u16 mirror_addr(u16 addr)
 {
@@ -43,6 +46,8 @@ u8 ppu_read_u8(u16 addr)
 {
 	u8 ret = PPU.last;
 
+	ppu_update();
+
 	switch(addr & 0x07)
 	{
 		case 0:
@@ -51,6 +56,7 @@ u8 ppu_read_u8(u16 addr)
 		case 2:
 			ret = (ret & 0x1F) | (PPU.status & 0xE0);
 			PPU.status &= 0x7F;
+			PPU.status ^= 0x40; // HACK
 			PPU.latch = 0;
 			break;
 		case 3: // todo log?
@@ -72,7 +78,7 @@ u8 ppu_read_u8(u16 addr)
 				ret = PPU.readbuf;
 				PPU.readbuf = read_u8(addr);	
 			}
-			PPU.v.addr += (PPU.ctrl & PPU_CTRL_INCR) ? 32 : 1;
+			PPU.v.addr += (PPU.ctrl & CTRL_INCR) ? 32 : 1;
 			break;
 	}
 	return ret;
@@ -82,12 +88,14 @@ void ppu_write_u8(u16 addr, u8 val)
 {
 	PPU.last = val;
 
+	ppu_update();
+
 	switch(addr & 0x07)
 	{
 		case 0x00:
 			PPU.ctrl = val;
 			PPU.t.nt = val & 3;
-			if(PPU.ctrl & PPU.status & 0x80)
+			if(PPU.ctrl & PPU.status & NMI_BIT)
 			{
 				// TODO : Immediately raise NMI
 			}
@@ -131,10 +139,41 @@ void ppu_write_u8(u16 addr, u8 val)
 	}
 }
 
+static void update(uint64_t clocks)
+{
+	pnes->ppuclk += clocks;
+
+	/*
+	if(0 == (PPU.flags & PPU_FLAG_SPR0_EVALUATED))
+	{
+		PPU.flags |= PPU_FLAG_SPR0_EVALUATED	
+	}
+	*/
+
+	if(pnes->ppuclk >= pnes->nmi_at)
+	{
+		uint64_t clks_in_frame = (pnes->ppuclk - pnes->nmi_at);
+		if(clks_in_frame > PPU_FRAME_CLKS)
+		{
+			pnes_fatal("PPU too far behind...?");
+		}
+		pnes->nmi_at += PPU_FRAME_CLKS - clks_in_frame;
+		PPU.status |= NMI_BIT;
+		if(PPU.ctrl & NMI_BIT)
+		{
+			emu_raise_nmi();
+		}
+	}
+}
+
+void ppu_update()
+{
+	pnes_trap_assert(pnes->ppuclk < pnes->cpuclk, "PPU cant be ahead of CPU");
+	update(pnes->cpuclk - pnes->ppuclk);
+}
+
 void ppu_power(void)
 {
-	//
-	// TODO - Something?
-	//
+	pnes->nmi_at = PPU_FRAME_CLKS;
 }
 

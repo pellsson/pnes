@@ -7,6 +7,7 @@ BIN_PNESEMU=$(BINDIR)/$(PNESEMU)
 
 .PHONY: all
 .PHONY: libpnes
+.PHONE: test
 .PHONY: pnesemu
 .PHONY: clean
 
@@ -17,11 +18,14 @@ $(BINDIR):
 	$(V)$(MKDIR) $(MKDIRFLAGS) $(BINDIR)
 
 libpnes: $(BINDIR)
-	(cd libpnes && $(MAKE))
+	$(MAKE) -C libpnes
 
-pnesemu: $(BINDIR)
-	(cd pnesemu && $(MAKE))
+pnesemu: $(BINDIR) libpnes
+	$(MAKE) -C pnesemu
+
+test: $(BINDIR) libpnes
+	$(MAKE) -C test
 
 clean:
-	(cd libpnes && $(MAKE) clean)
-	(cd pnesemu && $(MAKE) clean)
+	$(MAKE) -C libpnes clean
+	$(MAKE) -C pnesemu clean

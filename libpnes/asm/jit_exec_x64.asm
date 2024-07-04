@@ -34,7 +34,6 @@ bits 64
 %define transfer_reg32 edx
 %define transfer_reg16 dx
 
-
 extern pnes
 
 global jit_find_branch

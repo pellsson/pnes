@@ -120,6 +120,8 @@ static int test_dt()
 	return 0;
 }
 
+extern int bajskorv;
+
 int run_tests()
 {
 	int rc;
@@ -158,7 +160,7 @@ int run_tests()
 	printf("Starting emulator tests...\n");
 
 	u32 start = GetTickCount();
-#if 1
+#if 0
 	for(int i = 0; i < 16; ++i)
 	{
 		memcpy(pnes->ram, test_image, 0x400);

@@ -3,12 +3,13 @@
 
 static u8 read_u8(u16 addr)
 {
-	pnes_fatal("IO read (%04X)...\n", addr);
+	pnes_logf("IO read (%04X)...\n", addr);
+	return 0;
 }
 
 static void write_u8(u16 addr, u8 v)
 {
-	pnes_fatal("IO write (%04X = %02X)\n", addr, v);
+	pnes_logf("IO write (%04X = %02X)\n", addr, v);
 }
 
 bool io_initialize(void)

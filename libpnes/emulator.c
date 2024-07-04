@@ -212,6 +212,12 @@ void emu_step(void)
 	dispatch_table[pnes_read_u8(pnes->pc++)]();
 }
 
+void emu_raise_nmi(void)
+{
+	interrupt(int_type_nmi);
+	emu_sync_from_status();	
+}
+
 void emu_reset(void)
 {
 	interrupt(int_type_rst);

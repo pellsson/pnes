@@ -1,5 +1,6 @@
 #include <raylib.h>
 #include <pnes.h>
+#include <ppu.h>
 
 #include <stdio.h>
 
@@ -77,12 +78,44 @@ int main(int argc, const char *argv[])
         return 1;
     }
 
+    int last = 0;
     for(;;)
     {
         pnes_dump();
         int c = getchar();
+        if('\n' != c)
+        {
+            while('\n' != getchar());
+        }
+        else
+        {
+            if(last)
+            {
+                c = last;
+            }
+            else
+            {
+                continue;
+            }
+        }
+        printf("Got '%c'\n", c);
+        last = c;
+
         if(c == 'q') { break; }
-        else if(c == 's') { pnes_emu_step(); }
+        else if(c == 's')
+        {
+            pnes_emu_step();
+            ppu_update();
+        }
+        else if(c == 'g')
+        {
+            for(;;)
+            {
+                pnes_emu_step();
+                ppu_update();
+                pnes_dump();
+            }   
+        }
     }
     // draw();
     return 0;
