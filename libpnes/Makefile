@@ -12,12 +12,6 @@ DEFINES+=PHEAP_LOCK_PRIMITIVE=0 # no locks for pheap
 # Objects
 OBJDIR=obj
 
-ifneq ($(verbose),yes)
-	V=@
-else
-	V=
-endif
-
 OBJECTS:=$(foreach file, $(SOURCES), $(OBJDIR)/$(notdir $(basename $(file)))$(OBJEXT))
 CDEFS=$(foreach define, $(DEFINES), $(DFLAG)$(define))
 ADEFS=$(foreach define, $(DEFINES), -D$(define))

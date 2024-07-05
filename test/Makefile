@@ -8,12 +8,6 @@ INCLUDES=../libpnes
 
 include ../build/make.platform
 
-ifneq ($(verbose),yes)
-	V=@
-else
-	V=
-endif
-
 OBJECTS:=$(foreach file, $(SOURCES), $(OBJDIR)/$(basename $(file))$(OBJEXT))
 CDEFS=$(foreach define, $(DEFINES), $(DFLAG)$(define))
 INCS=$(foreach include, $(INCLUDES), -I$(include))

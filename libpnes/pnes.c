@@ -106,6 +106,12 @@ cleanup:
 	return false;
 }
 
+void pnes_set_on_frame_callback(pnes_on_frame cb, void *context)
+{
+	pnes->on_frame_callback = cb;
+	pnes->on_frame_context = context;
+}
+
 void pnes_dump(void)
 {
 	u32 i = 0;

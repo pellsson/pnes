@@ -28,7 +28,7 @@ bool mapper_initialize(u16 mapper_id, u8 sub_mapper)
 			pnes->chr_table[chr_page_idx(addr)].flags = PAGE_FLAG_FIXED;
 			pnes->chr_table[chr_page_idx(addr)].io_read = 0;
 			pnes->chr_table[chr_page_idx(addr)].io_write = 0;
-			pnes->page_table[pnes_page_idx(addr)].data = pnes->chr + addr;
+			pnes->chr_table[chr_page_idx(addr)].data = pnes->chr + addr;
 		}
 	}
 	else

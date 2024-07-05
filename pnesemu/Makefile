@@ -3,7 +3,7 @@ OUTDIR=../bin
 SOURCES=pnesemu.c
 OBJDIR=obj
 
-DEFINES=bool
+DEFINES=
 INCLUDES=../libpnes
 
 ifeq ($(platform),windows)
@@ -15,12 +15,6 @@ else
 endif
 
 include ../build/make.platform
-
-ifneq ($(verbose),yes)
-	V=@
-else
-	V=
-endif
 
 OBJECTS:=$(foreach file, $(SOURCES), $(OBJDIR)/$(basename $(file))$(OBJEXT))
 CDEFS=$(foreach define, $(DEFINES), $(DFLAG)$(define))
@@ -36,7 +30,7 @@ all: $(OUTDIR)/$(PNESEMU)
 
 $(OUTDIR)/$(PNESEMU): $(OBJDIR) $(OBJECTS) $(OUTDIR)/$(LIBPNES)
 	@echo Linking pnes binary...
-	$(V)$(LD) $(OBJECTS) $(LDFLAGS) $(LDDIRS) $(LIBS) $(LDOUT)$@
+	$(V)$(LD) $(OBJECTS) $(LDFLAGS) $(LDDIRS) $(LIBS) $(OUTDIR)/$(LIBPNES) $(LDOUT)$@
 
 clean:
 	@echo Cleaning up build...

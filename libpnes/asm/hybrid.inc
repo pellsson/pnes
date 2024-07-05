@@ -33,6 +33,10 @@ struc ppu_addr_t
 	.value resw 1
 endstruc
 
+struc pnes_on_frame
+    .value resq 1
+endstruc
+
 %define mirroring_t enum
 
 %define read_cb  ptr

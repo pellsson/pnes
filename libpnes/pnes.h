@@ -113,6 +113,10 @@ typedef union ppu_addr
 }
 ppu_addr_t;
 
+struct pnes_state;
+
+typedef void (*pnes_on_frame)(struct pnes_state *inst, void *context);
+
 #include "hybrid.h"
 #include "pnes.hybrid"
 
@@ -120,21 +124,25 @@ ppu_addr_t;
 
 extern pnes_state_t *pnes;
 
-#ifdef DEBUG
+#ifdef PNES_DEBUG
 	#define pnes_logf(...)		printf("[LOG] " __VA_ARGS__)
 #else
+	#error "no debug."
 	#define pnes_logf(...)
 #endif
 #define pnes_errorf(...)	printf("[ERR] " __VA_ARGS__)
 
 #define pnes_page_idx(addr) ((addr) >> PAGE_SHIFT)
 #define chr_page_idx(addr)	((addr) / CHR_PAGE_SIZE)
+#define chr_page_off(addr)	((addr) & (CHR_PAGE_SIZE-1))
 
 #define pnes_page(addr) pnes->page_table[pnes_page_idx((addr))]
 #define pnes_page_is_simple_r(addr) \
 	(PAGE_FLAG_FIXED == (pnes_page((addr)).flags & (PAGE_FLAG_FIXED | PAGE_FLAG_IO_READ)))
 
 bool pnes_initialize(void);
+
+void pnes_set_on_frame_callback(pnes_on_frame cb, void *context);
 
 u8 pnes_read_u8(u16 addr);
 u16 pnes_read_u16(u16 addr);

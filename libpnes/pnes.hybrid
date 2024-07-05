@@ -99,5 +99,7 @@ PNES_STRUCT_START(pnes_state)
 	PNES_STRUCT_V_X64(u8, valid_flags)
 	PNES_STRUCT_V(u8, exit_status)
 	PNES_STRUCT_V(u8, hack_commit_flags)
+	PNES_STRUCT_V(pnes_on_frame, on_frame_callback)
+	PNES_STRUCT_P(void, on_frame_context)
 PNES_STRUCT_END(pnes_state_t)
 

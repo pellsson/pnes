@@ -6,13 +6,13 @@ ifeq ($(platform),windows)
 	TESTBIN=test.exe
 	PNESEMU=pnes.exe
 	# Tool-chain
-	MAKE=build/make.exe
+	MAKE=build\\tools\\make.exe
 	LD=link.exe
 	CC=cl.exe
 	RM=erase
 	MKDIR=mkdir
 	PYTHON=python
-	AS=tools\\yasm-1.3.0-win64.exe
+	AS=..\\build\\tools\\yasm-1.3.0-win64.exe
 	AR=lib.exe
 	# Tool-flags
 	RMFLAGS=/F /Q
@@ -74,4 +74,10 @@ else
 	LD=$(CC)
 	LDOUT=-o
 	LDFLAGS=-L../bin -lpnes -lc
+endif
+
+ifneq ($(verbose),yes)
+	V=@
+else
+	V=
 endif

@@ -1,1 +1,1 @@
-build\\vsenv.bat _make-helper.bat
+build\\vsenv.bat _make-helper.bat %*
