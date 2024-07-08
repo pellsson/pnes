@@ -39,7 +39,7 @@
 
 #define pnes_fatal(...) \
 	pnes_errorf("[PNES FATAL]: " __VA_ARGS__); \
-	pnes_trap(); \
+	fflush(stdout); \
 	exit(0xb00b5)
 
 #define PNES_NES_WIDTH 256
@@ -127,7 +127,6 @@ extern pnes_state_t *pnes;
 #ifdef PNES_DEBUG
 	#define pnes_logf(...)		printf("[LOG] " __VA_ARGS__)
 #else
-	#error "no debug."
 	#define pnes_logf(...)
 #endif
 #define pnes_errorf(...)	printf("[ERR] " __VA_ARGS__)

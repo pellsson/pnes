@@ -4,6 +4,17 @@
 
 #include <stdio.h>
 
+#ifdef PNES_LNX
+#include <sys/time.h>
+
+uint64_t get_ms(void)
+{
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (uint64_t)tv.tv_sec * 1000 + (uint64_t)tv.tv_usec / 1000;
+}
+#endif
+
 #define BACK_WIDTH      (PNES_NES_WIDTH * 2)
 #define BACK_HEIGHT     (PNES_NES_HEIGHT * 2)
 
@@ -30,57 +41,63 @@ static const u32 nes_colors[] =
     rgb_u32(0xF8, 0xD8, 0x78), rgb_u32(0xD8, 0xF8, 0x78), rgb_u32(0xB8, 0xF8, 0xB8), rgb_u32(0xB8, 0xF8, 0xD8), rgb_u32(0x00, 0xFC, 0xFC), rgb_u32(0xF8, 0xD8, 0xF8), rgb_u32(0x00, 0x00, 0x00), rgb_u32(0x00, 0x00, 0x00)
 };
 
+static u64 nes_fps = 0;
+static bool draw_frames = true;
+
 static void on_frame(pnes_state_t *inst, void *context)
 {
     (void)context;
 
-    if(inst->ppu.ctrl & 0x40)
+    if(draw_frames)
     {
-        pnes_fatal("Fix 16x16 sprites.\n");
-    }
-
-    //
-    // Draw the background
-    //
-    u32 bg_base  = (inst->ppu.ctrl & 0x10) ? 0x1000 : 0x0000;
-
-    u32 tiles_width  = 32;
-    u32 tiles_height = 30;
-
-    for(u32 tile_y = 0; tile_y < tiles_height; ++tile_y)
-    {
-        for(u32 tile_x = 0; tile_x < tiles_width; ++tile_x)
+        if(inst->ppu.ctrl & 0x40)
         {
-            u32 tile_off = inst->ppu.ciram[tile_x + (tile_y * tiles_width)] * 16;
-            //if(11 == tile_x && 3 == tile_y && 0x2E == (tile_off/16))
-            //{
-            //    __debugbreak();
-            //}
-            u32 attr_x = (tile_x >> 2);
-            u32 attr_y = (tile_y >> 2);
-            u32 attr_off = 0x3C0 + attr_x + attr_y * 8;
-            u8 attr = inst->ppu.ciram[attr_off];
+            pnes_fatal("Fix 16x16 sprites.\n");
+        }
 
-            attr = (attr >> ((((tile_x&3)>>1) | (((tile_y&3)>>1)<<1)) << 1)) & 0x03;
+        //
+        // Draw the background
+        //
+        u32 bg_base  = (inst->ppu.ctrl & 0x10) ? 0x1000 : 0x0000;
 
-            for(u32 y = 0; y < 8; ++y)
+        u32 tiles_width  = 32;
+        u32 tiles_height = 30;
+
+        for(u32 tile_y = 0; tile_y < tiles_height; ++tile_y)
+        {
+            for(u32 tile_x = 0; tile_x < tiles_width; ++tile_x)
             {
-                u8 lo = inst->chr_table[chr_page_idx(bg_base + (tile_off + y))].data[chr_page_off(bg_base + (tile_off + y))];
-                u8 hi = inst->chr_table[chr_page_idx(bg_base + (tile_off + y) + 8)].data[chr_page_off(bg_base + (tile_off + y) + 8)];
-                for(u32 x = 0; x < 8; ++x)
-                {
-                    u32 shift = 7 - x;
-                    u32 bit = ((lo >> shift) & 0x01) | (((hi >> shift) & 0x01) << 1);
+                u32 tile_off = inst->ppu.ciram[tile_x + (tile_y * tiles_width)] * 16;
+                //if(11 == tile_x && 3 == tile_y && 0x2E == (tile_off/16))
+                //{
+                //    __debugbreak();
+                //}
+                u32 attr_x = (tile_x >> 2);
+                u32 attr_y = (tile_y >> 2);
+                u32 attr_off = 0x3C0 + attr_x + attr_y * 8;
+                u8 attr = inst->ppu.ciram[attr_off];
 
-                    u8 color_index = bit ? inst->ppu.palette[bit + attr*4] : inst->ppu.palette[0];
-                    back[(x + (tile_x * 8)) + (y + (tile_y * 8)) * BACK_WIDTH] = nes_colors[color_index];
+                attr = (attr >> ((((tile_x&3)>>1) | (((tile_y&3)>>1)<<1)) << 1)) & 0x03;
+
+                for(u32 y = 0; y < 8; ++y)
+                {
+                    u8 lo = inst->chr_table[chr_page_idx(bg_base + (tile_off + y))].data[chr_page_off(bg_base + (tile_off + y))];
+                    u8 hi = inst->chr_table[chr_page_idx(bg_base + (tile_off + y) + 8)].data[chr_page_off(bg_base + (tile_off + y) + 8)];
+                    for(u32 x = 0; x < 8; ++x)
+                    {
+                        u32 shift = 7 - x;
+                        u32 bit = ((lo >> shift) & 0x01) | (((hi >> shift) & 0x01) << 1);
+
+                        u8 color_index = bit ? inst->ppu.palette[bit + attr*4] : inst->ppu.palette[0];
+                        back[(x + (tile_x * 8)) + (y + (tile_y * 8)) * BACK_WIDTH] = nes_colors[color_index];
+                    }
                 }
             }
         }
+        //
+        // Add the sprites.
+        //
     }
-    //
-    // Add the sprites.
-    //
 
     wait_frame = false;
 }
@@ -101,80 +118,48 @@ static void redraw(void)
     EndDrawing();
 }
 
-static bool read_command()
+static void run_frame(void)
 {
-    int last = 0;
-    for(;;)
+    wait_frame = true;
+
+    do
     {
-        pnes_dump();
-        int c = getchar();
-        if('\n' != c)
-        {
-            while('\n' != getchar());
-        }
-        else
-        {
-            if(last)
-            {
-                c = last;
-            }
-            else
-            {
-                continue;
-            }
-        }
-        printf("Got '%c'\n", c);
-        last = c;
 
-        if(c == 'q')
-        {
-            break;
-        }
-        else if(c == 's')
-        {
-            pnes_emu_step();
-            ppu_update();
-        }
-        else if(c == 'c')
-        {
-            for(;;)
-            {
-                wait_frame = true;
-
-                do
-                {
-                    pnes_emu_step();
-                    ppu_update();
-                }
-                while(wait_frame);
-
-                redraw();
-            }
-        }
-        else if(c == 'f')
-        {
-            for(int i = 0; i < 2; ++i)
-            {
-                wait_frame = true;
-
-                do
-                {
-                    pnes_emu_step();
-                    ppu_update();
-                    // pnes_dump();
-                }
-                while(wait_frame);
-
-                redraw();
-            }
-        }
+        // pnes_emu_step();
+        jit_exec();
+        ppu_update();
     }
-    // draw();
-    return 0;    
+    while(wait_frame);
+}
+
+static bool run = false;
+
+static Color fps_color;
+static char fps_text[128];
+
+static void update_fps(void)
+{
+    if(!run)
+    {
+        snprintf(fps_text, sizeof(fps_text), "Game Stopped.");
+        fps_color = RED;
+    }
+    else
+    {
+        snprintf(fps_text, sizeof(fps_text), "FPS: %lld",
+            nes_fps);
+        fps_color = GREEN;
+    }
+
+    printf("HAAAJS???? %s\n", fps_text);
 }
 
 static void run_pnes(void)
 {
+    uint64_t next_fps = get_ms();
+    run = true;
+    draw_frames = false;
+
     for(;;)
     {
         if(WindowShouldClose())
@@ -183,7 +168,42 @@ static void run_pnes(void)
             break;
         }
 
-        read_command();
+        if(IsKeyPressed(KEY_SPACE))
+        {
+            run = !run;
+            update_fps();
+        }
+
+        if(run)
+        {
+            run_frame();
+            ++nes_fps;
+        }
+
+        if(draw_frames)
+        {
+            BeginDrawing();
+
+            ClearBackground(BLACK);
+            UpdateTexture(texture, back);
+
+            DrawTexturePro(texture, 
+                (Rectangle){ 0.0f, 0.0f, (float)texture.width, (float)texture.height },
+                (Rectangle){ 0.0f, 0.0f, (float)WINDOW_WIDTH, (float)WINDOW_HEIGHT }, 
+                (Vector2){ 0.0f, 0.0f }, 
+                0.0f, 
+                WHITE);
+
+            DrawText(fps_text, 10, 370, 24, fps_color);
+            EndDrawing();
+        }
+
+        if(get_ms() > next_fps)
+        {
+            update_fps();
+            nes_fps = 0;
+            next_fps = get_ms() + 1000;
+        }
     }
 }
 

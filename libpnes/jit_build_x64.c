@@ -562,6 +562,16 @@ typedef void (*enc_dstmem)(const rm_operand_t *rm, u8);
 typedef void (*enc_srcmem)(u8, const rm_operand_t *rm);
 typedef void (*enc_ba)(void);
 
+static pnes_inline bool is_io(const page_info_t *pg, int read_access)
+{
+	return 0 != (pg->flags & (read_access ? PAGE_FLAG_IO_READ : PAGE_FLAG_IO_WRITE));
+}
+
+static pnes_inline bool is_fixed(const page_info_t *pg)
+{
+	return 0 != (PAGE_FLAG_FIXED & pg->flags);
+}
+
 static pnes_inline bool is_fixed_and_direct(const page_info_t *pg, int read_access)
 {
 	u64 flags = PAGE_FLAG_FIXED;
@@ -608,14 +618,21 @@ static pnes_inline bool emit_memory_operation(const instruction_t *p, const il_o
 		//
 		// Always true for zpg. Or at least I should hope so hehe.
 		//
-		if(is_fixed_and_direct(pg, read_access))
+		if(is_fixed(pg))
 		{
-			u32 page_offset = (u32)(uptr)(pg->data - (u8 *)pnes);
-			set_rm_bd(rm, pnes_reg, (page_offset + opr->addr));
-			return emit_memory_inst(p, &rm, read, write, arg, after);
+			if(is_io(pg, read_access))
+			{
+				pnes_fatal("Fix IO...\n");
+			}
+			else
+			{
+				u32 page_offset = (u32)(uptr)(pg->data - (u8 *)pnes);
+				set_rm_bd(rm, pnes_reg, (page_offset + opr->addr));
+				return emit_memory_inst(p, &rm, read, write, arg, after);
+			}
 		}
 
-		pnes_fatal("Nah. Not enough code.");
+		pnes_fatal("Nah. Not enough code. PC: %08X\n", p->org_addr);
 	}
 	if((oper_zpg_x == type) || (oper_zpg_y == type))
 	{
