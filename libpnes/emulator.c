@@ -227,7 +227,6 @@ void emu_reset(void)
 void emu_power(void)
 {
 	pnes->cpuclk = 0;
-	pnes->ppuclk = 0;
 	pnes->emuclk = 0;
 	pnes->is_powered = 1;
 

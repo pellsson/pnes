@@ -15,16 +15,19 @@ static u32 back[BACK_WIDTH * BACK_HEIGHT] = { 0 };
 static Texture2D texture;
 static bool wait_frame = false;
 
+#define rgb_u32(r, g, b) \
+    (0xFF000000 | (((b) & 0xFF) << 16) | (((g) & 0xFF) << 8) | ((r) & 0xFF))
+
 static const u32 nes_colors[] = 
 {
-    0xFF7C7C7C, 0xFF0000FC, 0xFF0000BC, 0xF4428BC, 0xFF940084, 0xFFA80020, 0xFFA81000, 0xFF881400,
-    0xFF503000, 0xFF007800, 0xFF006800, 0xF005800, 0xFF004058, 0xFF000000, 0xFF000000, 0xFF000000,
-    0xFFBCBCBC, 0xFF0078F8, 0xFF0058F8, 0xF6844FC, 0xFFD800CC, 0xFFE40058, 0xFFF83800, 0xFFE45C10,
-    0xFFAC7C00, 0xFF00B800, 0xFF00A800, 0xF00A844, 0xFF008888, 0xFF000000, 0xFF000000, 0xFF000000,
-    0xFFF8F8F8, 0xFF3CBCFC, 0xFF6888FC, 0xF9878F8, 0xFFF878F8, 0xFFF85898, 0xFFF87858, 0xFFFCA044,
-    0xFFF8B800, 0xFFB8F818, 0xFF58D854, 0xF58F898, 0xFF00E8D8, 0xFF787878, 0xFF000000, 0xFF000000,
-    0xFFFCFCFC, 0xFFA4E4FC, 0xFFB8B8F8, 0xFD8B8F8, 0xFFF8B8F8, 0xFFF8A4C0, 0xFFF0D0B0, 0xFFFCE0A8,
-    0xFFF8D878, 0xFFD8F878, 0xFFB8F8B8, 0xFB8F8D8, 0xFF00FCFC, 0xFFF8D8F8, 0xFF000000, 0xFF000000
+    rgb_u32(0x7C, 0x7C, 0x7C), rgb_u32(0x00, 0x00, 0xFC), rgb_u32(0x00, 0x00, 0xBC), rgb_u32(0x44, 0x28, 0xBC), rgb_u32(0x94, 0x00, 0x84), rgb_u32(0xA8, 0x00, 0x20), rgb_u32(0xA8, 0x10, 0x00), rgb_u32(0x88, 0x14, 0x00),
+    rgb_u32(0x50, 0x30, 0x00), rgb_u32(0x00, 0x78, 0x00), rgb_u32(0x00, 0x68, 0x00), rgb_u32(0x00, 0x58, 0x00), rgb_u32(0x00, 0x40, 0x58), rgb_u32(0x00, 0x00, 0x00), rgb_u32(0x00, 0x00, 0x00), rgb_u32(0x00, 0x00, 0x00),
+    rgb_u32(0xBC, 0xBC, 0xBC), rgb_u32(0x00, 0x78, 0xF8), rgb_u32(0x00, 0x58, 0xF8), rgb_u32(0x68, 0x44, 0xFC), rgb_u32(0xD8, 0x00, 0xCC), rgb_u32(0xE4, 0x00, 0x58), rgb_u32(0xF8, 0x38, 0x00), rgb_u32(0xE4, 0x5C, 0x10),
+    rgb_u32(0xAC, 0x7C, 0x00), rgb_u32(0x00, 0xB8, 0x00), rgb_u32(0x00, 0xA8, 0x00), rgb_u32(0x00, 0xA8, 0x44), rgb_u32(0x00, 0x88, 0x88), rgb_u32(0x00, 0x00, 0x00), rgb_u32(0x00, 0x00, 0x00), rgb_u32(0x00, 0x00, 0x00),
+    rgb_u32(0xF8, 0xF8, 0xF8), rgb_u32(0x3C, 0xBC, 0xFC), rgb_u32(0x68, 0x88, 0xFC), rgb_u32(0x98, 0x78, 0xF8), rgb_u32(0xF8, 0x78, 0xF8), rgb_u32(0xF8, 0x58, 0x98), rgb_u32(0xF8, 0x78, 0x58), rgb_u32(0xFC, 0xA0, 0x44),
+    rgb_u32(0xF8, 0xB8, 0x00), rgb_u32(0xB8, 0xF8, 0x18), rgb_u32(0x58, 0xD8, 0x54), rgb_u32(0x58, 0xF8, 0x98), rgb_u32(0x00, 0xE8, 0xD8), rgb_u32(0x78, 0x78, 0x78), rgb_u32(0x00, 0x00, 0x00), rgb_u32(0x00, 0x00, 0x00),
+    rgb_u32(0xFC, 0xFC, 0xFC), rgb_u32(0xA4, 0xE4, 0xFC), rgb_u32(0xB8, 0xB8, 0xF8), rgb_u32(0xD8, 0xB8, 0xF8), rgb_u32(0xF8, 0xB8, 0xF8), rgb_u32(0xF8, 0xA4, 0xC0), rgb_u32(0xF0, 0xD0, 0xB0), rgb_u32(0xFC, 0xE0, 0xA8),
+    rgb_u32(0xF8, 0xD8, 0x78), rgb_u32(0xD8, 0xF8, 0x78), rgb_u32(0xB8, 0xF8, 0xB8), rgb_u32(0xB8, 0xF8, 0xD8), rgb_u32(0x00, 0xFC, 0xFC), rgb_u32(0xF8, 0xD8, 0xF8), rgb_u32(0x00, 0x00, 0x00), rgb_u32(0x00, 0x00, 0x00)
 };
 
 static void on_frame(pnes_state_t *inst, void *context)
@@ -36,7 +39,9 @@ static void on_frame(pnes_state_t *inst, void *context)
         pnes_fatal("Fix 16x16 sprites.\n");
     }
 
-    // u32 spr_base = (inst->ppu.ctrl & 0x08) ? 0x1000 : 0x0000;
+    //
+    // Draw the background
+    //
     u32 bg_base  = (inst->ppu.ctrl & 0x10) ? 0x1000 : 0x0000;
 
     u32 tiles_width  = 32;
@@ -47,9 +52,16 @@ static void on_frame(pnes_state_t *inst, void *context)
         for(u32 tile_x = 0; tile_x < tiles_width; ++tile_x)
         {
             u32 tile_off = inst->ppu.ciram[tile_x + (tile_y * tiles_width)] * 16;
-            u8 attr = inst->ppu.ciram[0x3C0 + (tile_x>>1) + ((tile_y>>1) * 8)];
+            //if(11 == tile_x && 3 == tile_y && 0x2E == (tile_off/16))
+            //{
+            //    __debugbreak();
+            //}
+            u32 attr_x = (tile_x >> 2);
+            u32 attr_y = (tile_y >> 2);
+            u32 attr_off = 0x3C0 + attr_x + attr_y * 8;
+            u8 attr = inst->ppu.ciram[attr_off];
 
-            attr = (attr >> (((tile_x & 1) | ((tile_y & 1) << 1)) << 1)) & 0x03;
+            attr = (attr >> ((((tile_x&3)>>1) | (((tile_y&3)>>1)<<1)) << 1)) & 0x03;
 
             for(u32 y = 0; y < 8; ++y)
             {
@@ -58,13 +70,17 @@ static void on_frame(pnes_state_t *inst, void *context)
                 for(u32 x = 0; x < 8; ++x)
                 {
                     u32 shift = 7 - x;
-                    u32 bit = (lo >> shift) | ((hi >> shift) << 1);
+                    u32 bit = ((lo >> shift) & 0x01) | (((hi >> shift) & 0x01) << 1);
 
-                    back[(x + (tile_x * 8)) + (y + (tile_y * 8)) * BACK_WIDTH] = nes_colors[bit ? inst->ppu.palette[bit + attr] : 0];
+                    u8 color_index = bit ? inst->ppu.palette[bit + attr*4] : inst->ppu.palette[0];
+                    back[(x + (tile_x * 8)) + (y + (tile_y * 8)) * BACK_WIDTH] = nes_colors[color_index];
                 }
             }
         }
     }
+    //
+    // Add the sprites.
+    //
 
     wait_frame = false;
 }
@@ -137,17 +153,20 @@ static bool read_command()
         }
         else if(c == 'f')
         {
-            wait_frame = true;
-
-            do
+            for(int i = 0; i < 2; ++i)
             {
-                pnes_emu_step();
-                ppu_update();
-                pnes_dump();
-            }
-            while(wait_frame);
+                wait_frame = true;
 
-            redraw();
+                do
+                {
+                    pnes_emu_step();
+                    ppu_update();
+                    // pnes_dump();
+                }
+                while(wait_frame);
+
+                redraw();
+            }
         }
     }
     // draw();
