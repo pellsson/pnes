@@ -27,10 +27,11 @@ print('{')
 for i in range(0, len(j)):
 	op = j[i]
 	if 'INVALID' == op['mnem']:
-		print('/* 0x%02X */ { mnem_invalid, oper_none, 0, 0, 0, 0 },' % (i))
+		print('/* 0x%02X */ { mnem_invalid, oper_none, 0, 0, 0, 0, 0 },' % (i))
 	else:
-		print('/* 0x%02X */ { mnem_%s, oper_%s, %s, %s, %s, %s },' % (i,
+		print('/* 0x%02X */ { mnem_%s, oper_%s, %s, %s, %s, %s, %d },' % (i,
 			op['mnem'].lower(), op['operand'].lower(),
 			flags(op['rflags']), flags(op['wflags']),
-			regs(op['rregs']), regs(op['wregs'])))
+			regs(op['rregs']), regs(op['wregs']),
+			op['cycles']))
 print('};')

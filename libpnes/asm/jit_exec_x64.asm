@@ -39,8 +39,6 @@ extern pnes
 global jit_find_branch
 global jit_exit
 global jit_enter
-global jit_prologue
-global jit_prologue_end
 global jit_exit_requested
 
 %macro _divmul_by_pow2shift 3
@@ -101,16 +99,6 @@ jmp_epilogue:
 jmp_epilogue_end:
 
 jmp_epilogue_size: dd (jmp_epilogue_end - jmp_epilogue)
-
-
-jit_prologue:
-		cmp byte [pnes_reg + pnes_state_t.exit_status], 0
-		jz @@gogo
-		jmp [pnes_reg + pnes_state_t.jit_func_exit_requested]
-@@gogo:
-		; TODO XXX Add cycles and stuff here?
-		; jit block emitted here
-jit_prologue_end:
 
 %macro access_page_table 1
 		mov rax, memory_reg ; effective address

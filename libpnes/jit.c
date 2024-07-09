@@ -808,8 +808,6 @@ jit_page_t *get_next_jit_page(void)
 	return translate_at(pnes->pc);
 }
 
-int bajskorv = 0;
-
 u32 jit_exec(void)
 {
 	u32 reason;
@@ -825,10 +823,6 @@ u32 jit_exec(void)
 		reason = jit_enter((jit_code_proto)jit_page->code);
 		if(JIT_EXIT_NOT_TRANSLATED == reason)
 		{
-if(bajskorv && pnes->pc >= 0x8000)
-{
-	pnes_fatal("impossible- not translated: %04X???\n", pnes->pc);
-}
 			if(NULL == (jit_page = get_next_jit_page()))
 			{
 				break;
@@ -839,7 +833,6 @@ if(bajskorv && pnes->pc >= 0x8000)
 			return reason;
 		}
 	}
-
 	return JIT_EXIT_FATAL;
 }
 
