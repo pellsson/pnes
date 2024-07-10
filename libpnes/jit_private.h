@@ -8,7 +8,8 @@ typedef enum il_op
 {
 	op_cflag,
 	op_sflag,
-	op_move,
+	op_load,
+	op_store,
 	op_cmp,
 	op_add,
 	op_nop,

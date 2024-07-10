@@ -34,6 +34,7 @@
 	if(!(cond)) \
 	{ \
 		pnes_errorf(__VA_ARGS__); \
+		fflush(stdout); \
 		pnes_trap(); \
 	}
 

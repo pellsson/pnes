@@ -11,7 +11,7 @@ BIN_PNESEMU=$(BINDIR)/$(PNESEMU)
 .PHONY: pnesemu
 .PHONY: clean
 
-all: libpnes pnesemu
+all: libpnes pnesemu test
 
 $(BINDIR):
 	@echo Creating output directory...

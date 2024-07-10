@@ -126,8 +126,16 @@ static void run_frame(void)
     {
 
         // pnes_emu_step();
-        jit_exec();
-        ppu_update();
+        u32 rc = jit_exec();
+        if(JIT_EXIT_INFINITE_LOOP == rc)
+        {
+            pnes_logf("Fast-forward PPU...\n");
+            ppu_ffwd_nmi();
+        }
+        else
+        {
+            pnes_fatal("fix the shit.\n");
+        }
     }
     while(wait_frame);
 }

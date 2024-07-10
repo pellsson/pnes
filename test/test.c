@@ -73,8 +73,6 @@ static u8 *test_image;
 static size_t test_size;
 static u64 tested_instructions = 0;
 
-extern bool jit_translate_at(u16 addr);
-
 static int test_emulator()
 {
 	u16 pc_old = pnes->pc;
@@ -119,8 +117,6 @@ static int test_dt()
 	}
 	return 0;
 }
-
-extern int bajskorv;
 
 int run_tests()
 {
@@ -184,7 +180,6 @@ int run_tests()
 		return 123;
 	}
 	printf("Dynamic translation took: %d ms\n", GetTickCount() - start);
-bajskorv=1;
 	printf("Starting DT tests...\n");
 	start = GetTickCount();
 	for(int i = 0; i < 16; ++i)

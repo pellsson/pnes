@@ -11,6 +11,7 @@ typedef struct opcode
 	u8 wflags;
 	u8 rregs;
 	u8 wregs;
+	u8 cycles;
 }
 opcode_t;
 

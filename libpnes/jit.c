@@ -294,14 +294,14 @@ static void add_load_instruction(block_t **b, il_cpustate_t *cs, const decode_t 
 		cs->reg[reg].state = il_regstate_dirty;
 		set_dirty_nz(cs);
 	}
-	add_instruction(b, op_move, reg, 0, src.type, src.value, d, cs);
+	add_instruction(b, op_load, reg, 0, src.type, src.value, d, cs);
 }
 
 static void add_store_instruction(block_t **b, il_cpustate_t *cs, const decode_t *d, il_oper_type_t reg)
 {
 	il_operand_t dst;
 	convert_store_operand(&dst, d);
-	add_instruction(b, op_move, dst.type, dst.value, reg, 0, d, cs);
+	add_instruction(b, op_store, dst.type, dst.value, reg, 0, d, cs);
 }
 
 static void add_bit_instruction(block_t **b, il_cpustate_t *cs, const decode_t *d)
@@ -331,7 +331,7 @@ static void add_transfer_instruction(block_t **b, il_cpustate_t *cs, const decod
 			set_dirty_nz(cs);
 		}
 	}
-	add_instruction(b, op_move, dst, 0, src, 0, d, cs);
+	add_instruction(b, op_store, dst, 0, src, 0, d, cs);
 }
 
 static void add_mem_add_instruction(block_t **b, il_cpustate_t *cs, const decode_t *d, u8 v)
@@ -517,9 +517,12 @@ static bool add_jmp_instruction(block_t **b, u16 *inline_addr, il_cpustate_t *cs
 	u16 end = (u16)(d->addr.addr + d->size); // todo xxx wrap around? possible?
 	u16 target = d->operand.as_u16;
 	
-	if((target >= start) && (target < end))
+	if(d->addr.addr == target)
 	{
-		pnes_logf("Infinite loop?????\n");
+		pnes_logf("Infinite jump found.\n");
+		//
+		// TODO XXX - Improve upon this in case its a single linear block that is being jmped too.
+		//
 		add_instruction(b, op_inf, il_oper_jmp, d->operand.as_u16, il_oper_none, 0, d, cs);
 		return true;
 	}
@@ -570,6 +573,8 @@ static block_t *optimize_block(block_t *b)
 
 static jit_page_t *translate_at(u16 addr)
 {
+	u16 start = addr;
+
 	jit_page_t *page = NULL;
 
 	block_t *optimized = NULL;
@@ -592,7 +597,7 @@ static jit_page_t *translate_at(u16 addr)
 		//
 		// TODO XXX : Make sure the instruction starts and end in the same bank
 		//
-		// printf("%04X: %s\n", d.addr.addr, decode_get_disasm(&d));
+		printf("%04X: %s\n", d.addr.addr, decode_get_disasm(&d));
 
 		switch(d.op->mnem)
 		{
@@ -731,9 +736,24 @@ static jit_page_t *translate_at(u16 addr)
 			case mnem_bvs:
 				if(is_unconditional(&cs, &d))
 				{
-					pnes_logf("TODO FIX ME -  Jcc is actually JMP\n");
-					addr = d.operand.as_u16;
-					continue;
+					u16 target = d.operand.as_u16;
+					if(target < start)
+					{
+						pnes_logf("Inlining const (back) Jcc (At 0x%08X in 0x%08X)\n", addr, start);
+						start = addr = target;
+						continue;
+					}
+					else if(target > addr)
+					{
+						pnes_logf("Inlining const (fwd) Jcc (At 0x%08X in 0x%08X)\n", addr, start);
+						addr = target;
+						continue;
+					}
+					else if(target == addr)
+					{
+						dump_block(b);
+						pnes_fatal("Fix this!\n");
+					}
 				}
 				add_instruction(&b, op_ccend, il_oper_jmp, d.operand.as_u16, il_oper_jmp, d.addr.addr + d.size, &d, &cs);
 				// pnes_logf("End of block!\n");
@@ -749,11 +769,13 @@ static jit_page_t *translate_at(u16 addr)
 		addr += (u16)d.size;
 	}
 end_of_block:
+
+	// pnes_logf("End of block!\n");
 	//
 	// Successfully found the entire block, JIT it!
 	//
-#ifdef _DEBUG
-	dump_block(b);
+#ifdef PNES_DEBUG
+	// dump_block(b);
 #endif
 	if(NULL == (optimized = optimize_block(b)))
 	{
@@ -820,7 +842,9 @@ u32 jit_exec(void)
 
 	for(;;)
 	{
+		pnes_logf("Entering: 0x%04X\n", pnes->pc);
 		reason = jit_enter((jit_code_proto)jit_page->code);
+		pnes_logf("Exit reason: %d (0x%04X)\n", reason, pnes->pc);
 		if(JIT_EXIT_NOT_TRANSLATED == reason)
 		{
 			if(NULL == (jit_page = get_next_jit_page()))
@@ -830,6 +854,7 @@ u32 jit_exec(void)
 		}
 		else
 		{
+			pnes_logf("Im out boiiii\n");
 			return reason;
 		}
 	}

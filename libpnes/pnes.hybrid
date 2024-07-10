@@ -69,6 +69,7 @@ PNES_STRUCT_START(ppu)
 	PNES_STRUCT_V(ppu_addr_t, t)
 	PNES_STRUCT_V(u32, num_t_updates)
 	PNES_STRUCT_V_N(t_update_t, t_updates, 16)
+	PNES_STRUCT_V_N(u8, padding, 2)
 PNES_STRUCT_END(ppu_t)
 
 PNES_STRUCT_START(pnes_state)

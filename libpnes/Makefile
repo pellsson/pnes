@@ -23,12 +23,8 @@ vpath %.c pheap/
 
 # Targets
 
-all: $(OUTDIR)/$(LIBPNES) $(OUTDIR)/$(TESTBIN)
+all: $(OUTDIR)/$(LIBPNES)
 	@echo Everything built.
-
-$(OUTDIR)/$(TESTBIN): $(OUTDIR)/$(LIBPNES) $(OBJDIR)/test$(OBJEXT)
-	@echo Linking test binary...
-	$(V)$(LD) $(OBJDIR)/test$(OBJEXT) $(OBJECTS) $(LDFLAGS) $(LDOUT)$@
 
 clean:
 	@echo Cleaning up build...
