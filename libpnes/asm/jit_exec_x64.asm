@@ -40,6 +40,8 @@ global jit_find_branch
 global jit_exit
 global jit_enter
 global jit_exit_requested
+global jit_exit_no_pc
+global jit_exit_no_pcsp
 
 %macro _divmul_by_pow2shift 3
 	%assign shift 0
@@ -137,7 +139,13 @@ jit_exit_infinite_loop:
 		mov eax, JIT_EXIT_INFINITE_LOOP
 		jmp jit_exit
 
+exit_int_reason:
+		mov eax, JIT_EXIT_INTERRUPT
+		jmp jit_exit
+
 jit_find_branch:
+		cmp dword [pnes_reg + pnes_state_t.intclk], 0
+		jle exit_int_reason
 		mov eax, transfer_reg32
 		sub eax, ROM_SIZE
 		jl @@jit_exit_not_translated
@@ -156,10 +164,11 @@ jit_find_branch:
 jit_exit:
 		mov word [pnes_reg + pnes_state_t.pc], transfer_reg16
 jit_exit_no_pc:
+		mov byte [pnes_reg + pnes_state_t.sp], sp_regb
+jit_exit_no_pcsp:
 		mov byte [pnes_reg + pnes_state_t.a], a_regb
 		mov byte [pnes_reg + pnes_state_t.x], x_regb
 		mov byte [pnes_reg + pnes_state_t.y], y_regb
-		mov byte [pnes_reg + pnes_state_t.sp], sp_regb
 		pop rcx
 		pop pnes_reg
 		pop sp_reg

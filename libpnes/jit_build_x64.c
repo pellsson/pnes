@@ -86,7 +86,8 @@ typedef enum emit_flags
 	EMIT_IMM8 = (1 << 4),
 	EMIT_IMM16 = (2 << 4),
 	EMIT_IMM32 = (4 << 4),
-	EMIT_IMM64 = (8 << 4)
+	EMIT_IMM64 = (8 << 4),
+	EMIT_NO_EMIT = 0x100,
 }
 emit_flags_t;
 
@@ -99,12 +100,42 @@ static void emit_failed(void)
 	pnes_trap();
 }
 
-static void emit_enc_op(u8 op, u8 reg_or_grp, const rm_operand_t *rm, u64 imm, emit_flags_t flags)
+#define emit_op_u8(n) \
+	if(0 == (EMIT_NO_EMIT & flags)) \
+	{ \
+		emit_u8(n); \
+	} \
+	++size
+
+#define emit_op_u16(n) \
+	if(0 == (EMIT_NO_EMIT & flags)) \
+	{ \
+		emit_u16(n); \
+	} \
+	size += 2
+
+#define emit_op_u32(n) \
+	if(0 == (EMIT_NO_EMIT & flags)) \
+	{ \
+		emit_u32(n); \
+	} \
+	size += 4
+
+#define emit_op_u64(n) \
+	if(0 == (EMIT_NO_EMIT & flags)) \
+	{ \
+		emit_u64(n); \
+	} \
+	size += 8
+
+static u32 emit_enc_op(u8 op, u8 reg_or_grp, const rm_operand_t *rm, u64 imm, emit_flags_t flags)
 {
 	u8 rex = 0;
 	u8 modrm = 0;
 	u8 sib = 0;
 	u8 base = rm->base;
+
+	u32 size = 0;
 
 	bool use_sib = false;
 	bool force_disp = false;
@@ -126,13 +157,13 @@ static void emit_enc_op(u8 op, u8 reg_or_grp, const rm_operand_t *rm, u64 imm, e
 			if(0 != rm->scale)
 			{
 				emit_failed();
-				return;
+				return 0;
 			}
 
 			if(emit_no_reg == rm->base)
 			{
 				emit_failed();
-				return;
+				return 0;
 			}
 
 			modrm |= rm->base & 0x07;
@@ -168,7 +199,7 @@ static void emit_enc_op(u8 op, u8 reg_or_grp, const rm_operand_t *rm, u64 imm, e
 			if(4 == index)
 			{
 				emit_failed();
-				return;
+				return 0;
 			}
 			else if(emit_no_reg == index)
 			{
@@ -192,7 +223,7 @@ static void emit_enc_op(u8 op, u8 reg_or_grp, const rm_operand_t *rm, u64 imm, e
 				case 8: sib |= 0xC0; break;
 				default:
 					emit_failed();
-					return;
+					return 0;
 			}
 
 			use_sib = true;
@@ -235,47 +266,49 @@ static void emit_enc_op(u8 op, u8 reg_or_grp, const rm_operand_t *rm, u64 imm, e
 
 	if(rex)
 	{
-		emit_u8(rex);
+		emit_op_u8(rex);
 	}
 
 	if(EMIT_OP_EXT & flags)
 	{
-		emit_u8(0x0F);
+		emit_op_u8(0x0F);
 	}
 
-	emit_u8(op);
-	emit_u8(modrm);
+	emit_op_u8(op);
+	emit_op_u8(modrm);
 
 	if(use_sib)
 	{
-		emit_u8(sib);
+		emit_op_u8(sib);
 	}
 
 	if(force_disp)
 	{
-		emit_u32(rm->disp);
+		emit_op_u32(rm->disp);
 	}
 	else
 	{
 		if(0x40 == (modrm & 0xC0))
 		{
-			emit_u8((u8)rm->disp);
+			emit_op_u8((u8)rm->disp);
 		}
 		else if(0x80 == (modrm & 0xC0))
 		{
-			emit_u32(rm->disp);
+			emit_op_u32(rm->disp);
 		}
 	}
 
 	switch((flags >> 4) & 0x0F)
 	{
 		case 0: break;
-		case 1: emit_u8((u8)imm);	break;
-		case 2: emit_u16((u16)imm);	break;
-		case 4: emit_u32((u32)imm);	break;
-		case 8: emit_u64((u64)imm);	break;
+		case 1: emit_op_u8((u8)imm);	break;
+		case 2: emit_op_u16((u16)imm);	break;
+		case 4: emit_op_u32((u32)imm);	break;
+		case 8: emit_op_u64((u64)imm);	break;
 		default: emit_failed(); break;
 	}
+
+	return size;
 }
 
 #define create_rm_r(name, r) \
@@ -391,6 +424,17 @@ static void emit_add_r64_r64(u8 dst, u8 src)
 	emit_enc_op(0x01, src, &rm, 0, EMIT_OPERAND_64);
 }
 
+static void emit_sub_r32_i32(u8 dst, u32 src)
+{
+	create_rm_b(rm, dst);
+	emit_enc_op(0x81, 0x05, &rm, src, EMIT_IMM32);
+}
+
+static void emit_sub_m32_i32(const rm_operand_t *rm, u32 src)
+{
+	emit_enc_op(0x81, 0x05, rm, src, EMIT_IMM32 | EMIT_MEM);
+}
+
 static void emit_sub_r64_i32(u8 dst, u32 src)
 {
 	create_rm_b(rm, dst);
@@ -448,6 +492,11 @@ static void emit_mov_r64_r64(u8 dst, u8 src)
 {
 	create_rm_r(rm, src);
 	emit_enc_op(0x8B, dst, &rm, 0, EMIT_OPERAND_64);
+}
+
+static void emit_mov_r32_m32(u8 dst, const rm_operand_t *rm)
+{
+	emit_enc_op(0x8B, dst, rm, 0, EMIT_MEM);
 }
 
 static void emit_mov_m64_r64(const rm_operand_t *rm, u8 dst)
@@ -530,9 +579,20 @@ static void emit_jmp_m64(const rm_operand_t *rm)
 	emit_enc_op(0xFF, 4, rm, 0, EMIT_MEM | EMIT_USE_GROUP);
 }
 
+static u32 len_jmp_m64(const rm_operand_t *rm)
+{
+	return emit_enc_op(0xFF, 4, rm, 0, EMIT_MEM | EMIT_USE_GROUP | EMIT_NO_EMIT);
+}
+
 static void emit_call_m64(const rm_operand_t *rm)
 {
 	emit_enc_op(0xFF, 2, rm, 0, EMIT_MEM | EMIT_USE_GROUP);
+}
+
+static void emit_short_jz(s8 dist)
+{
+	emit_u8(0x75);
+	emit_u8(((u8)dist) + 2);
 }
 
 static void commit_nz(u8 flags)
@@ -706,7 +766,6 @@ static pnes_inline bool emit_memory_inst(const instruction_t *p, const rm_operan
 	{
 		read(arg, rm);
 		after();
-		pnes_logf("Hello flags: %08X\n", p->commit_flags);
 		reg_commit_flags(arg, p->commit_flags);
 	}
 	else
@@ -758,6 +817,8 @@ static bool emit_io_inst_abs(const instruction_t *p, u16 addr, u8 offset_reg, en
 	// Technically you could do 0x1FFF,x where X is 1 to go into the IO page.
 	// Cant be bother to fix this now as it will probably never happen. but yeah, should be fixed.
 	//
+	rm_operand_t rm;
+
 	u32 page_off = pnes_offsetof(pnes_state_t, page_table)
 		+ (sizeof(page_info_t) * pnes_page_idx(addr));
 	u32 read_off = page_off + pnes_offsetof(page_info_t, io_read);
@@ -776,7 +837,7 @@ static bool emit_io_inst_abs(const instruction_t *p, u16 addr, u8 offset_reg, en
 		{
 			emit_add_r64_r64(arg0_reg, offset_reg);
 		}
-		create_rm_bd(rm, pnes_reg, read_off);
+		set_rm_bd(rm, pnes_reg, read_off);
 		emit_call_m64(&rm);
 
 		pnes->valid_flags = 0;
@@ -796,12 +857,27 @@ static bool emit_io_inst_abs(const instruction_t *p, u16 addr, u8 offset_reg, en
 		{
 			emit_add_r64_r64(arg0_reg, offset_reg);
 		}
-		create_rm_bd(rm, pnes_reg, write_off);
+		set_rm_bd(rm, pnes_reg, write_off);
 		emit_call_m64(&rm);
 		pnes->valid_flags = 0;
 	}
 
 	end_call();
+
+#if 0
+	//
+	// if(pnes->io_quick_exit) { jmp [pnes->exit] }
+	//
+	// Never tested, but might work. Doesnt preserve flags correctly though so that needs fixing.
+	//
+	set_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, io_quick_exit));
+	emit_mov_r32_m32(rax, &rm);
+	emit_or_r32_r32(rax, rax);
+	set_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, jit_func_exit));
+	emit_short_jz(len_jmp_m64(&rm));
+	emit_mov_r32_i32(transfer_reg, p->org_addr);
+	emit_jmp_m64(&rm);
+#endif
 
 	return true;
 }
@@ -826,8 +902,9 @@ static pnes_inline bool emit_memory_operation(const instruction_t *p, const il_o
 		}
 		else if(is_fixed(pg))
 		{
-			u32 page_offset = (u32)(uptr)(pg->data - (u8 *)pnes);
-			set_rm_bd(rm, pnes_reg, (page_offset + opr->addr));
+			u32 base_off = (u32)(uptr)(pg->data - (u8 *)pnes);
+			u32 off = (opr->addr < PAGE_SIZE) ? (opr->addr & 0x7FF) : pnes_page_off(opr->addr);
+			set_rm_bd(rm, pnes_reg, (base_off + off));
 			return emit_memory_inst(p, &rm, read, write, arg, after);
 		}
 		pnes_fatal("Fix switchable bank access. PC: %08X\n", p->org_addr);
@@ -857,7 +934,7 @@ static pnes_inline bool emit_memory_operation(const instruction_t *p, const il_o
 	else if((oper_abs_x == type) || (oper_abs_y == type))
 	{
 		u8 index_reg = (oper_abs_x == type) ? x_reg : y_reg;
-		if(pnes_page_idx(opr->addr) == pnes_page_idx(opr->addr + 0xFF))
+		if(pnes_page_idx(opr->addr) == pnes_page_idx(opr->addr + 0xFF) || 1) // TODO XXX  FIX THIS PROPERLY
 		{
 			const page_info_t *pg = pnes->page_table + pnes_page_idx(opr->addr);
 
@@ -867,8 +944,8 @@ static pnes_inline bool emit_memory_operation(const instruction_t *p, const il_o
 			}
 			else if(is_fixed(pg))
 			{
-				u32 page_offset = (u32)(uptr)(pg->data - (u8 *)pnes);
-				set_rm_bid(rm, pnes_reg, index_reg, (page_offset + opr->addr));
+				u32 base_off = (u32)(uptr)(pg->data - (u8 *)pnes);
+				set_rm_bid(rm, pnes_reg, index_reg, (base_off + pnes_page_off(opr->addr)));
 				return emit_memory_inst(p, &rm, read, write, arg, after);
 			}
 			else
@@ -972,7 +1049,6 @@ static bool encode_many(const instruction_t *p, enc_nomem enc_r_i, enc_nomem enc
 		{
 			if(is_gpr(dst->type))
 			{
-				pnes_logf("Skooo???\n");
 				return emit_memory_operation(p, src, enc_r_m, 0, enc_io, to_x64reg(dst->type), after);
 			}
 			else
@@ -1629,6 +1705,8 @@ static void write_prologue(const block_t *b)
 
 	create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, cpuclk));
 	emit_add_m64_i32(&rm, cycles);
+	set_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, intclk));
+	emit_sub_m32_i32(&rm, cycles);
 }
 
 static jit_page_t *insert_jit_block(const block_t *b, u8 *code)
@@ -1646,6 +1724,8 @@ static jit_page_t *insert_jit_block(const block_t *b, u8 *code)
 	return page;
 }
 
+static int kuk = 0;
+
 jit_page_t *jit_assemble_block(block_t *b)
 {
 	u32 i;
@@ -1654,6 +1734,13 @@ jit_page_t *jit_assemble_block(block_t *b)
 	pnes_trap_assert(0 != b->num_instr, "Nah?? Or?? Wat???");
 
 	emit_new_block();
+/*
+	if(0x9061 == p->org_addr || kuk)
+	{
+		emit_u8(0xCC);
+		kuk = 1;
+	}
+*/
 	write_prologue(b);
 
 	for(i = 0; i < b->num_instr; ++i)

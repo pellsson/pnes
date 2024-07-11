@@ -191,7 +191,8 @@ pnes_inline static void interrupt(int_type_t type)
 
 #define UPDATE_CYCLES(n) \
 	pnes->cpuclk += PNES_CPU_TO_MASTER(n); \
-	pnes->emuclk += PNES_CPU_TO_MASTER(n)
+	pnes->emuclk += PNES_CPU_TO_MASTER(n); \
+	pnes->intclk -= PNES_CPU_TO_MASTER(n)
 
 #include "gen_emulator.h"
 

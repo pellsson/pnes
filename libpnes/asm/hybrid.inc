@@ -17,6 +17,22 @@ struc u64
     .value resq 1
 endstruc
 
+struc s8
+    .value resb 1
+endstruc
+
+struc s16
+    .value resw 1
+endstruc
+
+struc s32
+    .value resd 1
+endstruc
+
+struc s64
+    .value resq 1
+endstruc
+
 struc enum
 	.value resd 1
 endstruc

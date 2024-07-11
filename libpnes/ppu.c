@@ -25,8 +25,7 @@
 //
 // Internal Flags
 //
-#define FLAG_FRAME_INITIALIZED	0x01
-#define FLAG_NMI_DISPATCHED		0x02
+#define FLAG_RESET_AT_PRE		0x01
 #define FLAG_SPRITE_OF_EVAL		0x04
 #define FLAG_SPRITE_HIT_EVAL	0x08
 
@@ -50,18 +49,23 @@ static pnes_inline bool is_rendering(void)
 
 static pnes_inline s64 clks_in_frame(void)
 {
-	return (s64)(pnes->ppuclk - pnes->frame_start_clk);
+	return (s64)(pnes->cpuclk - pnes->frame_start_clk);
 }
 
 static pnes_inline bool is_visible_scanline(s64 clock)
 {
-	return (clock>= 0) && (clock < PPU_START_TO_POST_CLKS);
+	return (clock >= 0) && (clock < PPU_START_TO_POST_CLKS);
 }
 
 static pnes_inline bool in_visible_scanline(void)
 {
 	s64 frame_clks = clks_in_frame();
 	return (frame_clks >= 0) && frame_clks < PPU_START_TO_POST_CLKS;
+}
+
+static pnes_inline bool entered_visible_scanlines(s64 clks)
+{
+	return clks >= 0;
 }
 
 static u16 mirror_addr(u16 addr)
@@ -227,89 +231,99 @@ static pnes_inline u64 bg_collision_map(u16 nt_pos, u32 sx, u32 sy)
 	pnes_fatal("Fix fine y scroll collision stuff.\n");
 }
 
-static pnes_inline void evaluate_sprites(void)
+static pnes_inline void update_2002(s64 clks)
 {
-	if(!in_visible_scanline())
+	if(PPU.flags & FLAG_RESET_AT_PRE)
+	{
+		//
+		// Reset when we enter the pre-scanline
+		//
+		if(clks >= -PPU_SCANLINE_CLKS)
+		{
+			PPU.status &= ~(STATUS_SPROVF | STATUS_SPRHIT);
+			PPU.flags &= ~FLAG_RESET_AT_PRE;
+		}
+	}
+
+	if(!entered_visible_scanlines(clks))
 	{
 		return;		
 	}
 
-	if(0 == (PPU.flags & FLAG_FRAME_INITIALIZED))
+	pnes_trap_assert(0 == (PPU.flags & FLAG_RESET_AT_PRE), "Wat? PRE not seen yet?");
+
+	if(!is_rendering())
 	{
-		pnes_fatal("Is this possible...?????\n");
 		return;
 	}
 
-	if(is_rendering())
+	if(0 == (FLAG_SPRITE_OF_EVAL & PPU.flags))
 	{
-		if(0 == (FLAG_SPRITE_OF_EVAL & PPU.flags))
+		u8 spr_on_scanline[VISIBLE_SCANLINES + 7] = {0};
+		for(u32 i = 0; i < 64; ++i)
 		{
-			u8 spr_on_scanline[VISIBLE_SCANLINES + 7] = {0};
-			for(u32 i = 0; i < 64; ++i)
+			if(PPU.oam[i].y >=(VISIBLE_SCANLINES-1))
 			{
-				if(PPU.oam[i].y >=(VISIBLE_SCANLINES-1))
-				{
-					continue;
-				}
-				//
-				// Use actual SSE here instead of this homemade hack?
-				//
-				u64 *lines = (u64 *)(spr_on_scanline + PPU.oam[i].y);
-				*lines += 0x0101010101010101ULL;
-				u64 v = *lines;
-				if(v != (v & 0x0707070707070707ULL))
-				{
-					//
-					// TODO XXX - Determine the exact scanline + x clock where to set the flag.
-					// TODO XXX - At the very least set it in the future...?
-					//
-					PPU.status |= STATUS_SPROVF;
-					break;
-				}
+				continue;
 			}
-
-			PPU.flags |= FLAG_SPRITE_OF_EVAL;
+			//
+			// Use actual SSE here instead of this homemade hack?
+			//
+			u64 *lines = (u64 *)(spr_on_scanline + PPU.oam[i].y);
+			*lines += 0x0101010101010101ULL;
+			u64 v = *lines;
+			if(v != (v & 0x0707070707070707ULL))
+			{
+				//
+				// TODO XXX - Determine the exact scanline + x clock where to set the flag.
+				// TODO XXX - At the very least set it in the future...?
+				//
+				PPU.status |= STATUS_SPROVF;
+				break;
+			}
 		}
-		if(0 == (FLAG_SPRITE_HIT_EVAL & PPU.flags))
+
+		PPU.flags |= FLAG_SPRITE_OF_EVAL;
+	}
+	if(0 == (FLAG_SPRITE_HIT_EVAL & PPU.flags))
+	{
+		s64 eval_spr0 = (s64)PNES_PPU_TO_MASTER(((u64)PPU.oam[0].x) + (((u64)PPU.oam[0].y) * PPU_W));
+		if(clks_in_frame() >= eval_spr0)
 		{
-			s64 eval_spr0 = (s64)PNES_PPU_TO_MASTER(((u64)PPU.oam[0].x) + (((u64)PPU.oam[0].y) * PPU_W));
-			if(clks_in_frame() >= eval_spr0)
+			ppu_addr_t t;
+
+			u32 fx;
+			u32 cx;
+			u32 x;
+			u32 cy;
+			u32 fy;
+
+			get_t_at(eval_spr0, &t, &fx);
+
+			x = fx + PPU.oam[0].x + (t.cx * 8);
+			cx = x >> 3;
+			fx = x & 0x07;
+			cy = t.cy + (PPU.oam[0].y >> 3);
+			fy = t.y + (PPU.oam[0].y & 0x07);
+			//
+			// Get background pixels
+			//
+			u32 nt_pos = 0x2000 + (t.nt * 0x400) + cx + (cy * 32);
+			u64 bg_coll = bg_collision_map((u16)nt_pos, fx, fy); // TODO XXX y+1?
+			u64 spr_coll = get_spr_coll(PPU.oam[0].tile);
+
+			//printf("%llx vs %llx (%02X, %02X, %02X)\n",
+			//	bg_coll, spr_coll,
+			//	PPU.oam[0].x, PPU.oam[0].y, PPU.oam[0].tile);
+
+			//printf("Sprite 0 check...\n");
+			if(bg_coll & spr_coll)
 			{
-				ppu_addr_t t;
-
-				u32 fx;
-				u32 cx;
-				u32 x;
-				u32 cy;
-				u32 fy;
-
-				get_t_at(eval_spr0, &t, &fx);
-
-				x = fx + PPU.oam[0].x + (t.cx * 8);
-				cx = x >> 3;
-				fx = x & 0x07;
-				cy = t.cy + (PPU.oam[0].y >> 3);
-				fy = t.y + (PPU.oam[0].y & 0x07);
-				//
-				// Get background pixels
-				//
-				u32 nt_pos = 0x2000 + (t.nt * 0x400) + cx + (cy * 32);
-				u64 bg_coll = bg_collision_map((u16)nt_pos, fx, fy); // TODO XXX y+1?
-				u64 spr_coll = get_spr_coll(PPU.oam[0].tile);
-
-				/*
-				printf("%llx vs %llx (%02X, %02X, %02X)\n",
-					bg_coll, spr_coll,
-					PPU.oam[0].x, PPU.oam[0].y, PPU.oam[0].tile);
-				*/
-
-				if(bg_coll & spr_coll)
-				{
-					PPU.status |= STATUS_SPRHIT;				
-				}
-
-				PPU.flags |= FLAG_SPRITE_HIT_EVAL;
+				// printf("...Sprite 0 hit!\n");
+				PPU.status |= STATUS_SPRHIT;				
 			}
+
+			PPU.flags |= FLAG_SPRITE_HIT_EVAL;
 		}
 	}
 }
@@ -317,7 +331,6 @@ static pnes_inline void evaluate_sprites(void)
 u8 ppu_read_u8(u16 addr)
 {
 	u8 ret = PPU.last;
-	ppu_update();
 
 	switch(addr & 0x07)
 	{
@@ -325,7 +338,7 @@ u8 ppu_read_u8(u16 addr)
 		case 1: // todo log?
 			break;
 		case 2:
-			evaluate_sprites();
+			update_2002(clks_in_frame());
 			ret = (ret & 0x1F) | (PPU.status & 0xE0);
 			PPU.status &= 0x7F;
 			PPU.latch = 0;
@@ -369,7 +382,7 @@ static pnes_inline void push_t_update(void)
 
 	t_update_t *tu = (PPU.t_updates + PPU.num_t_updates++);
 
-	tu->clk = pnes->ppuclk;
+	tu->clk = pnes->cpuclk;
 	tu->t.reg = PPU.t.reg;
 	tu->x = PPU.x;
 }
@@ -377,7 +390,6 @@ static pnes_inline void push_t_update(void)
 void ppu_write_u8(u16 addr, u8 val)
 {
 	PPU.last = val;
-	ppu_update();
 
 	switch(addr & 0x07)
 	{
@@ -440,84 +452,44 @@ void ppu_write_u8(u16 addr, u8 val)
 	}
 }
 
-static void init_frame(void)
+void ppu_raise_nmi(void)
 {
-	if(0 == (PPU.flags & FLAG_FRAME_INITIALIZED))
+	pnes_trap_assert(clks_in_frame() >= PPU_START_TO_NMI_CLKS, "NMI too early?");
+
+	PPU.status |= NMI_BIT;
+
+	if(PPU.ctrl & NMI_BIT)
 	{
-		PPU.status &= ~(STATUS_SPROVF | STATUS_SPRHIT);
-		PPU.flags = FLAG_FRAME_INITIALIZED;
+		emu_raise_nmi();
 	}
-}
 
-static void update(uint64_t clocks)
-{
-	pnes->ppuclk += clocks;
-
-	if(pnes->ppuclk < pnes->frame_start_clk)
+	if(pnes->on_frame_callback)
 	{
-		//
-		// Nothing to do.
-		//
-		return;
+		pnes->on_frame_callback(pnes, pnes->on_frame_context);
 	}
-	//
-	// First time we can possible get here is px0 in pre.
-	//
-	s64 frame_clks = clks_in_frame();
 
-	init_frame();	
-
-	if(0 == (PPU.flags & FLAG_NMI_DISPATCHED) && (frame_clks >= PPU_START_TO_NMI_CLKS))
-	{
-		if(frame_clks > PPU_FRAME_CLKS)
-		{
-			pnes_fatal("PPU too far behind\n");
-		}
-
-		PPU.status |= NMI_BIT;
-		if(PPU.ctrl & NMI_BIT)
-		{
-			emu_raise_nmi();
-		}
-		if(pnes->on_frame_callback)
-		{
-			pnes->on_frame_callback(pnes, pnes->on_frame_context);
-		}
-		pnes_trap_assert(0 != (PPU.flags & FLAG_FRAME_INITIALIZED), "wat...?\n");
-		//
-		// Set dispatched, clear initialized.
-		//
-		PPU.flags ^= FLAG_NMI_DISPATCHED | FLAG_FRAME_INITIALIZED;
-		pnes->frame_start_clk += PPU_FRAME_CLKS;
-		PPU.num_t_updates = 0;
-		PPU.v.reg = PPU.t.reg;
-	}
+	PPU.flags = FLAG_RESET_AT_PRE;
+	pnes->frame_start_clk += PPU_FRAME_CLKS;
+	pnes->intclk = (u32)((pnes->frame_start_clk + PPU_START_TO_NMI_CLKS) - pnes->cpuclk);
+	PPU.v.reg = PPU.t.reg;
+	PPU.num_t_updates = 0;
 }
 
 void ppu_ffwd_nmi(void)
 {
-	init_frame();
-	
 	s64 clks = clks_in_frame();
-	if(clks < PPU_START_TO_NMI_CLKS)
-	{
-		u64 advance = (u64)(((s64)PPU_START_TO_NMI_CLKS) - clks);
-		pnes->ppuclk += advance;
-		pnes->cpuclk += advance;
-	}
-	evaluate_sprites();
-	update(0);
-}
 
-void ppu_update()
-{
-	pnes_trap_assert(pnes->ppuclk <= pnes->cpuclk, "PPU cant be ahead of CPU (%lld vs %lld)", pnes->ppuclk, pnes->cpuclk);
-	update(pnes->cpuclk - pnes->ppuclk);
+	pnes_trap_assert(clks < PPU_START_TO_NMI_CLKS, "wat? ahead of NMI @ forward?");
+
+	u64 advance = (u64)(((s64)PPU_START_TO_NMI_CLKS) - clks);
+	pnes->cpuclk += advance;
+
+	ppu_raise_nmi();
 }
 
 void ppu_power(void)
 {
-	pnes->ppuclk = 0;
-	pnes->frame_start_clk = pnes->ppuclk;
+	pnes->frame_start_clk = pnes->cpuclk;
+	pnes->intclk = (pnes->frame_start_clk + PPU_START_TO_NMI_CLKS);
 }
 

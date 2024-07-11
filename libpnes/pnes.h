@@ -133,6 +133,7 @@ extern pnes_state_t *pnes;
 #define pnes_errorf(...)	printf("[ERR] " __VA_ARGS__)
 
 #define pnes_page_idx(addr) ((addr) >> PAGE_SHIFT)
+#define pnes_page_off(addr) ((addr) & PAGE_OFFSET_MASK)
 #define chr_page_idx(addr)	((addr) / CHR_PAGE_SIZE)
 #define chr_page_off(addr)	((addr) & (CHR_PAGE_SIZE-1))
 
@@ -153,7 +154,9 @@ void pnes_dump(void);
 bool pnes_load_rom(const char *filename);
 bool pnes_load_rom_mem(const void *data, size_t size);
 
-void pnes_emu_step(void);
+bool pnes_emu_step(void);
+bool pnes_emu_run_frame(void);
+bool pnes_jit_run_frame(void);
 
 u32 jit_exec(void);
 

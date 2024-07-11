@@ -9,6 +9,8 @@ pnes_state_t *pnes = NULL;
 
 extern void jit_find_branch(void);
 extern void jit_exit_requested(void);
+extern void jit_exit_no_pc(void);
+extern void jit_exit_no_pcsp(void);
 extern void jit_exit(void);
 
 u8 pnes_read_u8(u16 addr)
@@ -65,6 +67,8 @@ bool pnes_initialize(void)
 	pnes->mapper_id = 0;
 	pnes->num_prg_banks = 1;
 	pnes->jit_func_exit = (void *)jit_exit;
+	pnes->jit_func_exit_no_pc = (void *)jit_exit_no_pc;
+	pnes->jit_func_exit_no_pcsp = (void *)jit_exit_no_pcsp;
 	pnes->jit_func_find_branch = (void *)jit_find_branch;
 	pnes->jit_func_exit_requested = (void *)jit_exit_requested;
 
@@ -140,9 +144,9 @@ void pnes_dump(void)
 			putchar(' ');
 		}
 	}
-	printf(" ; A: %02X, X: %02X, Y: %02X, SP: %04X, P: %02X (CPU %lld, PPU: %lld)\n",
+	printf(" ; A: %02X, X: %02X, Y: %02X, SP: %04X, P: %02X (CLOCKS %lld)\n",
 		pnes->a, pnes->x, pnes->y, 0x100 | pnes->sp, pnes->status,
-		(long long)pnes->cpuclk, (long long)pnes->ppuclk);
+		(long long)pnes->cpuclk);
 }
 
 #pragma pack(push, 1)
@@ -344,14 +348,67 @@ cleanup:
 	return rc;
 }
 
-void pnes_emu_step(void)
+bool pnes_emu_step(void)
 {
-	if(pnes->is_powered)
-	{
-		emu_step();
-	}
-	else
+	if(!pnes->is_powered)
 	{
 		pnes_errorf("Cant step if it is not powered.\n");
+		return false;
 	}
+	emu_step();
+	return true;
+}
+
+bool pnes_emu_run_frame(void)
+{
+	if(!pnes->is_powered)
+	{
+		pnes_errorf("Cant emulate frame if it is not powered.\n");
+		return false;	
+	}
+
+	for(;;)
+	{
+		emu_step();
+		if(pnes->intclk <= 0)
+		{
+			ppu_raise_nmi();
+			break;
+		}
+	}
+
+	return true;
+}
+
+bool pnes_jit_run_frame(void)
+{
+	if(!pnes->is_powered)
+	{
+		pnes_errorf("Cant emulate frame if it is not powered.\n");
+		return false;	
+	}
+
+	for(;;)
+	{
+		u32 rc = jit_exec();
+
+		if(JIT_EXIT_INFINITE_LOOP == rc)
+		{
+			// printf("FFWD...\n");
+			ppu_ffwd_nmi();
+			break;
+		}
+		else if(JIT_EXIT_INTERRUPT == rc)
+		{
+			// printf("INT (%ld)...\n", pnes->cpuclk);
+			ppu_raise_nmi();
+			break;
+		}
+		else
+		{
+			pnes_fatal("Fix exit: 0x%08X\n", rc);
+			return false;
+		}
+	}
+	return true;
 }

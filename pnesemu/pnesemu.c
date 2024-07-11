@@ -118,28 +118,6 @@ static void redraw(void)
     EndDrawing();
 }
 
-static void run_frame(void)
-{
-    wait_frame = true;
-
-    do
-    {
-
-        // pnes_emu_step();
-        u32 rc = jit_exec();
-        if(JIT_EXIT_INFINITE_LOOP == rc)
-        {
-            pnes_logf("Fast-forward PPU...\n");
-            ppu_ffwd_nmi();
-        }
-        else
-        {
-            pnes_fatal("fix the shit.\n");
-        }
-    }
-    while(wait_frame);
-}
-
 static bool run = false;
 
 static Color fps_color;
@@ -184,7 +162,7 @@ static void run_pnes(void)
 
         if(run)
         {
-            run_frame();
+            // run_frame();
             ++nes_fps;
         }
 
@@ -221,9 +199,25 @@ int main(int argc, const char *argv[])
 {
     if(argc < 2)
     {
-        printf("Usage: %s <rom>\n", argv[0]);
+        printf("Usage: %s <rom> [options]\n", argv[0]);
         return 1;
     }
+
+    bool emulate = false;
+
+    for(int i = 2; i < argc; ++i)
+    {
+        if(0 == strcmp(argv[i], "--emu"))
+        {
+            emulate = true;
+        }
+        else
+        {
+            pnes_fatal("No idea what '%s' does...?\n", argv[i]);
+        }
+    }
+
+    const char *rom = argv[1];
 
     if(!pnes_initialize())
     {
@@ -231,14 +225,37 @@ int main(int argc, const char *argv[])
         return 1;
     }
 
-    if(!pnes_load_rom(argv[1]))
+    if(!pnes_load_rom(rom))
     {
         printf("Unable to load rom: %s\n", argv[1]);
         return 1;
     }
 
-    pnes_set_on_frame_callback(on_frame, 0);
+    // pnes_set_on_frame_callback(on_frame, 0);
 
+    uint64_t next_fps = get_ms() + 1000;
+    u32 frames = 0;
+    for(;;)
+    {
+        if(emulate)
+        {
+            pnes_emu_run_frame();
+        }
+        else
+        {
+            pnes_jit_run_frame();
+        }
+
+        ++frames;
+        if(next_fps < get_ms())
+        {
+            printf("FPS: %d\n", frames);
+            next_fps = get_ms() + 1000;
+            frames = 0;
+        }
+    }
+
+    /*
     InitWindow(WINDOW_WIDTH, WINDOW_HEIGHT, "PNESEMU");
 
     memset(back, 0, sizeof(back));
@@ -251,6 +268,7 @@ int main(int argc, const char *argv[])
     UnloadImage(image);
     UnloadTexture(texture);
     CloseWindow();
+    */
 
     return 0;
 }

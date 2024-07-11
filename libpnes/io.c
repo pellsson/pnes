@@ -8,6 +8,8 @@ static u8 read_u8(u16 addr)
 	return 0;
 }
 
+static int kuk = 0;
+
 static void write_u8(u16 addr, u8 v)
 {
 	(void)addr;
@@ -15,7 +17,6 @@ static void write_u8(u16 addr, u8 v)
 	if(0x4014 == addr)
 	{
 		memcpy(pnes->ppu.oam, pnes->ram + (0x100 * v), 0x100);
-		printf("COPYING BAJSHORA: %d\n", v);
 	}
 }
 

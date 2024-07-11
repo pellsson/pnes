@@ -513,8 +513,8 @@ static void add_shift_instruction(block_t **b, il_cpustate_t *cs, const decode_t
 
 static bool add_jmp_instruction(block_t **b, u16 *inline_addr, il_cpustate_t *cs, const decode_t *d)
 {
-	u16 start = (*b)->addr;
-	u16 end = (u16)(d->addr.addr + d->size); // todo xxx wrap around? possible?
+	// u16 start = (*b)->addr;
+	// u16 end = (u16)(d->addr.addr + d->size); // todo xxx wrap around? possible?
 	u16 target = d->operand.as_u16;
 	
 	if(d->addr.addr == target)
@@ -597,7 +597,7 @@ static jit_page_t *translate_at(u16 addr)
 		//
 		// TODO XXX : Make sure the instruction starts and end in the same bank
 		//
-		printf("%04X: %s\n", d.addr.addr, decode_get_disasm(&d));
+		// printf("%04X: %s\n", d.addr.addr, decode_get_disasm(&d));
 
 		switch(d.op->mnem)
 		{
@@ -842,9 +842,9 @@ u32 jit_exec(void)
 
 	for(;;)
 	{
-		pnes_logf("Entering: 0x%04X\n", pnes->pc);
+		// pnes_logf("Entering: 0x%04X\n", pnes->pc);
 		reason = jit_enter((jit_code_proto)jit_page->code);
-		pnes_logf("Exit reason: %d (0x%04X)\n", reason, pnes->pc);
+		// pnes_logf("Exit reason: %d (0x%04X)\n", reason, pnes->pc);
 		if(JIT_EXIT_NOT_TRANSLATED == reason)
 		{
 			if(NULL == (jit_page = get_next_jit_page()))
@@ -854,7 +854,6 @@ u32 jit_exec(void)
 		}
 		else
 		{
-			pnes_logf("Im out boiiii\n");
 			return reason;
 		}
 	}
