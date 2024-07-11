@@ -934,29 +934,30 @@ static pnes_inline bool emit_memory_operation(const instruction_t *p, const il_o
 	else if((oper_abs_x == type) || (oper_abs_y == type))
 	{
 		u8 index_reg = (oper_abs_x == type) ? x_reg : y_reg;
-		if(pnes_page_idx(opr->addr) == pnes_page_idx(opr->addr + 0xFF) || 1) // TODO XXX  FIX THIS PROPERLY
-		{
-			const page_info_t *pg = pnes->page_table + pnes_page_idx(opr->addr);
+		const page_info_t *pg = pnes->page_table + pnes_page_idx(opr->addr);
 
-			if(is_io(p, pg))
+		if(pnes_page_idx(opr->addr) != pnes_page_idx(opr->addr + 0xFF))
+		{
+			const page_info_t *pg2 = pnes->page_table + pnes_page_idx(opr->addr);
+			if(is_io(p, pg2) || !is_fixed(pg2))
 			{
-				return emit_io_inst_abs(p, opr->addr, index_reg, io, arg);
+				pnes_fatal("Fix this strange page overlap hackery.");
 			}
-			else if(is_fixed(pg))
-			{
-				u32 base_off = (u32)(uptr)(pg->data - (u8 *)pnes);
-				set_rm_bid(rm, pnes_reg, index_reg, (base_off + pnes_page_off(opr->addr)));
-				return emit_memory_inst(p, &rm, read, write, arg, after);
-			}
-			else
-			{
-				pnes_fatal("Solve !fixed abs+n");
-			}
+		}
+
+		if(is_io(p, pg))
+		{
+			return emit_io_inst_abs(p, opr->addr, index_reg, io, arg);
+		}
+		else if(is_fixed(pg))
+		{
+			u32 base_off = (u32)(uptr)(pg->data - (u8 *)pnes);
+			set_rm_bid(rm, pnes_reg, index_reg, (base_off + pnes_page_off(opr->addr)));
+			return emit_memory_inst(p, &rm, read, write, arg, after);
 		}
 		else
 		{
-			// Solve this. Must go via page-table
-			pnes_fatal("Must go via page-table for abs,x|y in case of (jit)page boundary.");
+			pnes_fatal("Solve !fixed abs+n");
 		}
 	}
 	else if(oper_ind_x == type)
