@@ -123,7 +123,7 @@ typedef void (*pnes_on_frame)(struct pnes_state *inst, void *context);
 
 #pragma pack(pop)
 
-extern pnes_state_t *pnes;
+__declspec(thread) extern pnes_state_t *pnes;
 
 #ifdef PNES_DEBUG
 	#define pnes_logf(...)		printf("[LOG] " __VA_ARGS__)

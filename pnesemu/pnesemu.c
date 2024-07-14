@@ -16,7 +16,10 @@ uint64_t get_ms(void)
 
 #elif defined(PNES_WIN)
 
+typedef u32 (*start_addr)(void *);
+
 __declspec(dllimport) u64 GetTickCount64(void);
+__declspec(dllimport) u32 CreateThread(void *, void *, start_addr, void *, void *, void *);
 
 #define get_ms GetTickCount64
 
@@ -169,7 +172,38 @@ static void run_pnes(void)
     }
 }
 
+static u64 total_frames = 0;
+static u64 frames = 0;
 
+static u32 gogo_bajs(void *p)
+{
+    (void)p;
+    if(!pnes_initialize())
+    {
+        printf("Unable to initialize libpnes...\n");
+        return 1;
+    }
+
+    if(!pnes_load_rom((const char *)p))
+    {
+        printf("Unable to load rom: %s\n", (char *)p);
+        return 1;
+    }
+
+    for(;;)
+    {
+        if(emulate)
+        {
+            pnes_emu_run_frame();
+        }
+        else
+        {
+            pnes_jit_run_frame();
+        }
+
+       _InterlockedIncrement64(&frames);
+   }
+}
 
 int main(int argc, const char *argv[])
 {
@@ -218,9 +252,12 @@ int main(int argc, const char *argv[])
         printf("Press something to gogo %p...\n", pnes->ram + 0x86);
         getchar();
 
-        u64 total_frames = 0;
+        for(u32 i = 0; i < 31; ++i)
+        {
+            CreateThread(0,0, gogo_bajs, (void *)rom, 0,0);
+        }
+
         uint64_t next_fps = get_ms() + 1000;
-        u32 frames = 0;
         for(;;)
         {
 #if 0            
@@ -242,10 +279,11 @@ int main(int argc, const char *argv[])
                 pnes_jit_run_frame();
             }
 
-            ++frames;
+            _InterlockedIncrement64(&frames);
+
             if(next_fps < get_ms())
             {
-                printf("FPS: %d\n", frames);
+                printf("FPS: %lld\n", frames);
                 next_fps = get_ms() + 1000;
                 frames = 0;
             }

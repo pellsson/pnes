@@ -183,9 +183,9 @@ jit_enter:
 		push sp_reg
 		push pnes_reg
 		push rcx ; maintain stack alignment.
-		mov pnes_reg, qword [rel pnes]
+		mov pnes_reg, arg0_reg
 		movzx a_reg, byte [pnes_reg + pnes_state_t.a]
 		movzx x_reg, byte [pnes_reg + pnes_state_t.x]
 		movzx y_reg, byte [pnes_reg + pnes_state_t.y]
 		movzx sp_reg, byte [pnes_reg + pnes_state_t.sp]
-		jmp arg0_reg
+		jmp arg1_reg

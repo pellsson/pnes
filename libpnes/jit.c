@@ -982,7 +982,7 @@ pnes_inline static jit_page_t *get_curr_jit_page(u16 addr)
 
 typedef u32 (*jit_code_proto)(pnes_state_t *state);
 
-u32 jit_enter(jit_code_proto code);
+u32 jit_enter(pnes_state_t *state, jit_code_proto code);
 
 jit_page_t *get_next_jit_page(void)
 {
@@ -1021,7 +1021,7 @@ u32 jit_exec(void)
 	for(;;)
 	{
 		// pnes_logf("Entering: 0x%04X\n", pnes->pc);
-		reason = jit_enter((jit_code_proto)jit_page->entrypoint);
+		reason = jit_enter(pnes, (jit_code_proto)jit_page->entrypoint);
 		// pnes_logf("Exit reason: %d (0x%04X)\n", reason, pnes->pc);
 		if(JIT_EXIT_NOT_TRANSLATED == reason)
 		{
