@@ -9,9 +9,8 @@ pnes_state_t *pnes = NULL;
 
 extern void jit_find_branch(void);
 extern void jit_exit_requested(void);
-extern void jit_exit_no_pc(void);
-extern void jit_exit_no_pcsp(void);
 extern void jit_exit(void);
+extern void jit_exit_int_reason(void);
 
 u8 pnes_read_u8(u16 addr)
 {
@@ -66,11 +65,10 @@ bool pnes_initialize(void)
 
 	pnes->mapper_id = 0;
 	pnes->num_prg_banks = 1;
-	pnes->jit_func_exit = (void *)jit_exit;
-	pnes->jit_func_exit_no_pc = (void *)jit_exit_no_pc;
-	pnes->jit_func_exit_no_pcsp = (void *)jit_exit_no_pcsp;
-	pnes->jit_func_find_branch = (void *)jit_find_branch;
-	pnes->jit_func_exit_requested = (void *)jit_exit_requested;
+
+	pnes->jit_find_branch = (void *)jit_find_branch;
+	pnes->jit_exit = (void *)jit_exit;
+	pnes->jit_exit_int_reason = (void *)jit_exit_int_reason;
 
 	for(u32 i = 0; i < 4; ++i)
 	{

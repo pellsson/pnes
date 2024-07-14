@@ -589,10 +589,16 @@ static void emit_call_m64(const rm_operand_t *rm)
 	emit_enc_op(0xFF, 2, rm, 0, EMIT_MEM | EMIT_USE_GROUP);
 }
 
-static void emit_short_jz(s8 dist)
+static void emit_short_jz(u8 dist)
 {
 	emit_u8(0x75);
-	emit_u8(((u8)dist) + 2);
+	emit_u8(dist);
+}
+
+static void emit_short_jle(u8 dist)
+{
+	emit_u8(0x7E);
+	emit_u8(dist);
 }
 
 static void commit_nz(u8 flags)
@@ -874,7 +880,7 @@ static bool emit_io_inst_abs(const instruction_t *p, u16 addr, u8 offset_reg, en
 	emit_mov_r32_m32(rax, &rm);
 	emit_or_r32_r32(rax, rax);
 	set_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, jit_func_exit));
-	emit_short_jz(len_jmp_m64(&rm));
+	emit_short_jz(len_jmp_m64(&rm) + 2);
 	emit_mov_r32_i32(transfer_reg, p->org_addr);
 	emit_jmp_m64(&rm);
 #endif
@@ -1688,39 +1694,79 @@ static bool write_op_inf(const instruction_t *p)
 
 	emit_mov_r32_i32(rax, JIT_EXIT_INFINITE_LOOP);
 	emit_mov_r32_i32(transfer_reg, p->operand[0].addr);
-	create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, jit_func_exit));
+	create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, jit_exit));
 	emit_jmp_m64(&rm);
 
 	return true;
 }
 
-static void write_prologue(const block_t *b)
+static bool has_internal_branching(const block_t *b)
 {
-	u32 cycles = 0;
 	for(u32 i = 0; i < b->num_instr; ++i)
 	{
-		cycles += b->instr[i].org_op->cycles;
+		const instruction_t *p = (b->instr + i);
+		if(op_ccycles == p->operation)
+		{
+			return true;
+		}
 	}
-
-	// emit_u8(0xcc);
-
-	create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, cpuclk));
-	emit_add_m64_i32(&rm, cycles);
-	set_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, intclk));
-	emit_sub_m32_i32(&rm, cycles);
+	return false;
 }
 
-static jit_page_t *insert_jit_block(const block_t *b, u8 *code)
+static bool write_op_cycles(const instruction_t *p, s32 dist_exit)
+{
+	const il_operand_t *operand = (p->operand + 0);
+	
+	if(il_oper_clocks != operand->type)
+	{
+		pnes_fatal("Broken operand type clocks\n");
+	}
+
+	create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, cpuclk));
+	emit_add_m64_i32(&rm, operand->value);
+	set_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, intclk));
+	emit_sub_m32_i32(&rm, operand->value);
+
+	pnes->valid_flags = 0;
+
+	if(op_ccycles == p->operation)
+	{
+		//
+		// TODO XXX - This is fucking ungodly.
+		//
+		s8 rel = ((s8)dist_exit) - 2;
+		emit_short_jle(rel);
+	}
+
+	return true;
+}
+
+static u32 write_prologue(const block_t *b)
+{
+	u32 entrypoint = 0;
+
+	if(has_internal_branching(b))
+	{
+		create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, jit_exit_int_reason));
+		emit_jmp_m64(&rm);
+
+		entrypoint = len_jmp_m64(&rm);
+	}
+
+	emit_u8(0xcc);
+	return entrypoint;
+}
+
+static jit_page_t *insert_jit_block(const block_t *b, u8 *alloc, u8 *ep)
 {
 	pnes_trap_assert(b->addr >= 0x8000, "out of bounds...");
 	
 	jit_page_t *page = pnes->jit_pages + JIT_INDEX(b->addr);
 
-	pnes_trap_assert(0 == page->code, "JIT page already translated.");
+	pnes_trap_assert(0 == page->allocation, "JIT page already translated.");
 
-	page->code = code; // const?
-	page->cycles = 0x1337;
-	page->flags = 0;
+	page->allocation = alloc;
+	page->entrypoint = ep;
 
 	return page;
 }
@@ -1731,6 +1777,7 @@ jit_page_t *jit_assemble_block(block_t *b)
 {
 	u32 i;
 	instruction_t *p = b->instr;
+	u32 ep_offset;
 
 	pnes_trap_assert(0 != b->num_instr, "Nah?? Or?? Wat???");
 
@@ -1742,7 +1789,7 @@ jit_page_t *jit_assemble_block(block_t *b)
 		kuk = 1;
 	}
 */
-	write_prologue(b);
+	ep_offset = write_prologue(b);
 
 	for(i = 0; i < b->num_instr; ++i)
 	{
@@ -1757,6 +1804,10 @@ jit_page_t *jit_assemble_block(block_t *b)
 
 		switch(p->operation)
 		{
+			case op_ccycles:
+			case op_cycles:
+				rc = write_op_cycles(p, ((s32)ep_offset) * -1);
+				break;
 			case op_cflag:
 				rc = write_op_set_flag(p, 0);
 				break;
@@ -1841,7 +1892,8 @@ jit_page_t *jit_assemble_block(block_t *b)
 		pnes_fatal("Errored 2 :((\n");
 	}
 
-	return insert_jit_block(b, emit_finish_block(NULL));
+	u8 *allocation = emit_finish_block(NULL);
+	return insert_jit_block(b, allocation, allocation + ep_offset);
 }
 
 

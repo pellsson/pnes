@@ -167,24 +167,31 @@ static block_t *create_block(u16 addr)
 	return b;
 }
 
+static block_t *ensure_free_instruction(block_t **block)
+{
+	block_t *b = *block;
+
+	if(b->num_instr >= b->alloc_instr)
+	{
+		b->alloc_instr = (b->alloc_instr * 2);
+		if(NULL == (b = realloc(b, sizeof(*b) + (sizeof(b->instr[0]) * b->alloc_instr))))
+		{
+			pnes_fatal("Out of mem (allocating instruction)\n");
+		}
+		*block = b;
+	}
+
+	return *block;
+}
+
 static void add_instruction(block_t **block, il_op_t op,
 	il_oper_type_t dst_type, u32 dst, il_oper_type_t src_type, u32 src,
 	const decode_t *d, const il_cpustate_t *cs)
 {
 	instruction_t *p;
-	block_t *b = *block;
+	block_t *b = ensure_free_instruction(block);
 
-	if(b->num_instr < b->alloc_instr)
-	{
-		p = b->instr + b->num_instr;
-	}
-	else
-	{
-		b->alloc_instr = (b->alloc_instr * 2);
-		b = realloc(b, sizeof(*b) + (sizeof(b->instr[0]) * b->alloc_instr));
-		*block = b;
-		p = b->instr + b->num_instr;
-	}
+	p = b->instr + b->num_instr;
 
 	p->operation = op;
 	p->org_addr = d->addr.addr;
@@ -192,8 +199,39 @@ static void add_instruction(block_t **block, il_op_t op,
 	p->operand[0].value = dst;
 	p->operand[1].type = src_type;
 	p->operand[1].value = src;
-	p->org_op = d->op;
+	p->org_op = (d ? d->op : NULL);
 	p->commit_flags = d->op->wflags;
+	memcpy(&p->state, cs, sizeof(p->state));
+
+	++b->num_instr;
+}
+
+static void insert_instruction(block_t **block, u32 index, il_op_t op,
+	il_oper_type_t dst_type, u32 dst, il_oper_type_t src_type, u32 src,
+	const decode_t *d, const il_cpustate_t *cs)
+{
+	block_t *b = ensure_free_instruction(block);
+	instruction_t *p;
+	if(index > b->num_instr)
+	{
+		pnes_fatal("Insert got strange index...");
+	}
+
+	for(int i = b->num_instr; i > (int)index; --i)
+	{
+		b->instr[i] = b->instr[i - 1];
+	}
+
+	p = b->instr + index;
+
+	p->operation = op;
+	p->org_addr = (d ? d->addr.addr : 0);
+	p->operand[0].type = dst_type;
+	p->operand[0].value = dst;
+	p->operand[1].type = src_type;
+	p->operand[1].value = src;
+	p->org_op = (d ? d->op : NULL);
+	p->commit_flags = (d ? d->op->wflags : 0);
 	memcpy(&p->state, cs, sizeof(p->state));
 
 	++b->num_instr;
@@ -554,10 +592,13 @@ static block_t *optimize_block(block_t *b)
 	//
 	for(it = b->instr + (b->num_instr - 1); it >= b->instr; --it)
 	{
-		u8 f = it->commit_flags;
-		it->commit_flags &= unsaved_flags;
-		unsaved_flags &= ~(f);
-		unsaved_flags |= it->org_op->rflags;
+		if(it->org_op)
+		{
+			u8 f = it->commit_flags;
+			it->commit_flags &= unsaved_flags;
+			unsaved_flags &= ~(f);
+			unsaved_flags |= it->org_op->rflags;
+		}
 	}
 	/*
 	//
@@ -569,6 +610,118 @@ static block_t *optimize_block(block_t *b)
 	}
 	*/
 	return opt;
+}
+
+static instruction_t *get_instruction_from_addr(block_t *b, u16 addr)
+{
+	for(u32 i = 0; i < b->num_instr; ++i)
+	{
+		if(b->instr[i].org_addr == addr)
+		{
+			return b->instr + i;
+		}
+	}
+	return NULL;
+}
+
+static bool has_internal_branches(const block_t *b)
+{
+	for(u32 i = 0; i < b->num_instr; ++i)
+	{
+		const instruction_t *p = b->instr + i;
+		if(p->flags & JIT_IFLAG_BRANCH_TARGET)
+		{
+			return true;
+		}
+	}
+
+	return false;
+}
+
+static u32 add_next_cycles_op(block_t **block, u32 index)
+{
+	il_cpustate_t cs;
+	block_t *b = *block;
+	const instruction_t *prev = (b->instr + index);
+	u32 cycles = prev->org_op->cycles;
+
+	il_op_t op = (prev->flags & JIT_IFLAG_BRANCH_TARGET)
+		? op_ccycles
+		: op_cycles;
+
+	if(0 == index)
+	{
+		memset(&cs, 0, sizeof(cs));
+	}
+	else
+	{
+		memcpy(&cs, &b->instr[index - 1].state, sizeof(cs));
+		set_dirty_nz(&cs);
+		set_dirty_cv(&cs);
+	}
+
+	for(u32 n = (index + 1); n < b->num_instr; ++n)
+	{
+		const instruction_t *next = (b->instr + n);
+
+		if(next->flags & JIT_IFLAG_BRANCH_TARGET)
+		{
+			insert_instruction(block, index, op, il_oper_clocks,
+				cycles, il_oper_none, 0, NULL, &cs);
+			return (n + 1);
+		}
+		
+		cycles += next->org_op->cycles;
+
+		if(op_jcc == next->operation)
+		{
+			insert_instruction(block, index, op, il_oper_clocks,
+				cycles, il_oper_none, 0, NULL, &cs);
+			return (n + 2); // skip inserted, skip jcc.
+		}
+	}
+
+	insert_instruction(block, index, op, il_oper_clocks,
+		cycles, il_oper_none, 0, NULL, &cs); // cs fucked.
+	return 0;
+}
+
+static void insert_cycle_counts(block_t **block)
+{
+	block_t *b = ensure_free_instruction(block);
+
+	if(0 == b->num_instr)
+	{
+		pnes_fatal("No instructions!?\n");
+	}
+
+	//
+	// Does the block branch internally? If not, just subtract everything at the top.
+	//
+	if(!has_internal_branches(b))
+	{
+		u32 cycles = 0;
+		il_cpustate_t cs;
+		memset(&cs, 0, sizeof(cs));
+
+		for(u32 i = 0; i < b->num_instr; ++i)
+		{
+			cycles += b->instr[i].org_op->cycles;
+		}
+
+		insert_instruction(block, 0, op_cycles, il_oper_clocks, cycles, il_oper_none, 0,
+			NULL, &cs);
+		return;
+	}
+
+	u32 index = 0;
+	while(index < b->num_instr)
+	{
+		if(0 == (index = add_next_cycles_op(block, index)))
+		{
+			break;
+		}
+	}
 }
 
 static jit_page_t *translate_at(u16 addr)
@@ -734,9 +887,23 @@ static jit_page_t *translate_at(u16 addr)
 			case mnem_bpl:
 			case mnem_bvc:
 			case mnem_bvs:
-				if(is_unconditional(&cs, &d))
+			{
+				u16 target = d.operand.as_u16;
+				instruction_t *to = get_instruction_from_addr(b, target);
+				//
+				// If this branches to an already seen instruction in this block, inline
+				// the bcc and have the target check for interrupts.
+				//
+				if(to)
 				{
-					u16 target = d.operand.as_u16;
+					pnes_logf("BRANCHING IN BLOCK MAKE SURE THIS WORKS\n");
+					to->flags |= JIT_IFLAG_BRANCH_TARGET;
+					add_instruction(&b, op_jcc, il_oper_jmp, d.operand.as_u16,
+						il_oper_none, 0, &d, &cs);
+					break;
+				}
+				else if(is_unconditional(&cs, &d))
+				{
 					if(target < start)
 					{
 						pnes_logf("Inlining const (back) Jcc (At 0x%08X in 0x%08X)\n", addr, start);
@@ -755,9 +922,10 @@ static jit_page_t *translate_at(u16 addr)
 						pnes_fatal("Fix this!\n");
 					}
 				}
+
 				add_instruction(&b, op_ccend, il_oper_jmp, d.operand.as_u16, il_oper_jmp, d.addr.addr + d.size, &d, &cs);
-				// pnes_logf("End of block!\n");
-				goto end_of_block;
+			}
+			goto end_of_block;
 			case mnem_bit:
 				add_bit_instruction(&b, &cs, &d);
 				break;
@@ -777,6 +945,9 @@ end_of_block:
 #ifdef PNES_DEBUG
 	// dump_block(b);
 #endif
+
+	insert_cycle_counts(&b);
+
 	if(NULL == (optimized = optimize_block(b)))
 	{
 		pnes_errorf("Optimizer failed...\n");
@@ -823,7 +994,7 @@ jit_page_t *get_next_jit_page(void)
 	}
 
 	page = get_curr_jit_page(pnes->pc);
-	if(page->code)
+	if(page->allocation)
 	{
 		return page;
 	}
@@ -843,7 +1014,7 @@ u32 jit_exec(void)
 	for(;;)
 	{
 		// pnes_logf("Entering: 0x%04X\n", pnes->pc);
-		reason = jit_enter((jit_code_proto)jit_page->code);
+		reason = jit_enter((jit_code_proto)jit_page->entrypoint);
 		// pnes_logf("Exit reason: %d (0x%04X)\n", reason, pnes->pc);
 		if(JIT_EXIT_NOT_TRANSLATED == reason)
 		{

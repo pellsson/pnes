@@ -26,9 +26,12 @@ typedef enum il_op
 	op_pop,
 	op_bit,
 	op_ret,
+	op_jcc,
 	op_jmpend,
 	op_ccend,
-	op_inf
+	op_inf,
+	op_cycles,	// just add cycles.
+	op_ccycles,	// add cycles, conditionally check for exit.
 }
 il_op_t;
 
@@ -51,7 +54,8 @@ typedef enum il_oper_type
 	il_oper_imm,
 	il_oper_mem,
 	il_oper_jmp_ind,
-	il_oper_jmp
+	il_oper_jmp,
+	il_oper_clocks
 }
 il_oper_type_t;
 
@@ -93,14 +97,17 @@ typedef struct il_operand
 }
 il_operand_t;
 
+#define JIT_IFLAG_BRANCH_TARGET	0x01
+
 typedef struct instruction
 {
-	u16 org_addr;
 	il_op_t operation;
 	il_operand_t operand[2];
-	il_cpustate_t state;
-	u8 commit_flags;
 	const opcode_t *org_op;
+	il_cpustate_t state;
+	u16 org_addr;
+	u8 flags;
+	u8 commit_flags;
 }
 instruction_t;
 

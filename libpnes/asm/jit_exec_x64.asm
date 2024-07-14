@@ -39,9 +39,8 @@ extern pnes
 global jit_find_branch
 global jit_exit
 global jit_enter
+global jit_exit_int_reason
 global jit_exit_requested
-global jit_exit_no_pc
-global jit_exit_no_pcsp
 
 %macro _divmul_by_pow2shift 3
 	%assign shift 0
@@ -76,7 +75,7 @@ global jit_exit_no_pcsp
 		mov ecx, 0xB00BFACE
 		mov transfer_reg32, 0xB00BFACE
 		%2 transfer_reg32, ecx
-		jmp [pnes_reg + pnes_state_t.jit_func_find_branch]
+		jmp [pnes_reg + pnes_state_t.jit_find_branch]
 	bcc_epilogue_%1_end
 %endmacro
 
@@ -97,7 +96,7 @@ global jmp_epilogue
 global jmp_epilogue_size
 
 jmp_epilogue:
-		jmp [pnes_reg + pnes_state_t.jit_func_find_branch]
+		jmp [pnes_reg + pnes_state_t.jit_find_branch]
 jmp_epilogue_end:
 
 jmp_epilogue_size: dd (jmp_epilogue_end - jmp_epilogue)
@@ -139,13 +138,13 @@ jit_exit_infinite_loop:
 		mov eax, JIT_EXIT_INFINITE_LOOP
 		jmp jit_exit
 
-exit_int_reason:
+jit_exit_int_reason:
 		mov eax, JIT_EXIT_INTERRUPT
 		jmp jit_exit
 
 jit_find_branch:
 		cmp dword [pnes_reg + pnes_state_t.intclk], 0
-		jle exit_int_reason
+		jle jit_exit_int_reason
 		mov eax, transfer_reg32
 		sub eax, ROM_SIZE
 		jl @@jit_exit_not_translated
@@ -155,7 +154,7 @@ jit_find_branch:
 		mul_by_power2 ecx, ROM_SIZE
 		add eax, ecx
 		mul_by_power2 eax, jit_page_t_size
-		mov rax, qword [pnes_reg + rax + (pnes_state_t.jit_pages + jit_page_t.code)]
+		mov rax, qword [pnes_reg + rax + (pnes_state_t.jit_pages + jit_page_t.entrypoint)]
 		or rax, rax
 		jz @@jit_exit_not_translated
 		jmp rax
