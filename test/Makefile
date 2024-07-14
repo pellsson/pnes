@@ -22,7 +22,7 @@ all: $(OUTDIR)/$(TESTBIN)
 
 $(OUTDIR)/$(TESTBIN): $(OBJDIR) $(OBJECTS) $(OUTDIR)/$(LIBPNES)
 	@echo Linking test binary...
-	$(V)$(LD) $(OBJECTS) $(LDFLAGS) $(LDDIRS) $(LIBS) $(LDOUT)$@
+	$(V)$(LD) $(OBJECTS) $(LDFLAGS) $(LDDIRS) $(LIBS) $(OUTDIR)/$(LIBPNES) $(LDOUT)$@
 
 clean:
 	@echo Cleaning up build...

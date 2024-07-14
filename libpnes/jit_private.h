@@ -105,6 +105,7 @@ typedef struct instruction
 	il_operand_t operand[2];
 	const opcode_t *org_op;
 	il_cpustate_t state;
+	u32 emit_offset;
 	u16 org_addr;
 	u8 flags;
 	u8 commit_flags;

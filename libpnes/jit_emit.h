@@ -75,6 +75,11 @@ static bool realloc_emitter(u64 n)
 	return true;
 }
 
+static u32 emit_current_offset(void)
+{
+	return (u32)pnes->emitter.offset;
+}
+
 static void emit_bytes(const void *p, u64 n)
 {
 	code_emitter_t *ce = &pnes->emitter;

@@ -589,17 +589,125 @@ static void emit_call_m64(const rm_operand_t *rm)
 	emit_enc_op(0xFF, 2, rm, 0, EMIT_MEM | EMIT_USE_GROUP);
 }
 
+static void emit_short_jo(u8 dist)
+{
+	emit_u8(0x70); emit_u8(dist);
+}
+
+static void emit_short_jno(u8 dist)
+{
+	emit_u8(0x71); emit_u8(dist);
+}
+
+static void emit_short_jc(u8 dist)
+{
+	emit_u8(0x72); emit_u8(dist);
+}
+
+static void emit_short_jnc(u8 dist)
+{
+	emit_u8(0x73); emit_u8(dist);
+}
+
 static void emit_short_jz(u8 dist)
 {
-	emit_u8(0x75);
-	emit_u8(dist);
+	emit_u8(0x74); emit_u8(dist);
+}
+
+static void emit_short_jnz(u8 dist)
+{
+	emit_u8(0x75); emit_u8(dist);
+}
+
+static void emit_short_js(u8 dist)
+{
+	emit_u8(0x78); emit_u8(dist);
+}
+
+static void emit_short_jns(u8 dist)
+{
+	emit_u8(0x79); emit_u8(dist);
 }
 
 static void emit_short_jle(u8 dist)
 {
-	emit_u8(0x7E);
-	emit_u8(dist);
+	emit_u8(0x7E); emit_u8(dist);
 }
+
+static void emit_long_jo(u32 dist)
+{
+	emit_u8(0x0F); emit_u8(0x80); emit_u32(dist);
+}
+
+static void emit_long_jno(u32 dist)
+{
+	emit_u8(0x0F); emit_u8(0x81); emit_u32(dist);
+}
+
+static void emit_long_jc(u32 dist)
+{
+	emit_u8(0x0F); emit_u8(0x82); emit_u32(dist);
+}
+
+static void emit_long_jnc(u32 dist)
+{
+	emit_u8(0x0F); emit_u8(0x83); emit_u32(dist);
+}
+
+static void emit_long_jz(u32 dist)
+{
+	emit_u8(0x0F); emit_u8(0x84); emit_u32(dist);
+}
+
+static void emit_long_jnz(u32 dist)
+{
+	emit_u8(0x0F); emit_u8(0x85); emit_u32(dist);
+}
+
+static void emit_long_js(u32 dist)
+{
+	emit_u8(0x0F); emit_u8(0x88); emit_u32(dist);
+}
+
+static void emit_long_jns(u32 dist)
+{
+	emit_u8(0x0F); emit_u8(0x89); emit_u32(dist);
+}
+
+static void emit_long_jle(u32 dist)
+{
+	emit_u8(0x0F); emit_u8(0x8E); emit_u32(dist);
+}
+
+#define make_emit_rel_jcc(cond) \
+static pnes_inline void emit_rel_##cond(u64 from, u64 to) \
+{ \
+	u64 dist = (to - from) - 2; \
+	if(dist <= 0x7F || dist >= 0xFFFFFFFFFFFFFF80) \
+	{ \
+		emit_short_##cond((u8)dist); \
+		return; \
+	} \
+	dist = (to - from) - 6; \
+	if(dist <= 0x7FFFFFFF || dist >= 0xFFFFFFFF80000000) \
+	{ \
+		emit_long_##cond((u32)dist); \
+	} \
+	else \
+	{ \
+		pnes_fatal("Branching too far for relative Jcc.\n"); \
+	} \
+}
+
+make_emit_rel_jcc(jo);
+make_emit_rel_jcc(jno);
+make_emit_rel_jcc(jnc);
+make_emit_rel_jcc(jc);
+make_emit_rel_jcc(jz);
+make_emit_rel_jcc(jnz);
+make_emit_rel_jcc(js);
+make_emit_rel_jcc(jns);
+make_emit_rel_jcc(jle);
 
 static void commit_nz(u8 flags)
 {
@@ -1713,7 +1821,7 @@ static bool has_internal_branching(const block_t *b)
 	return false;
 }
 
-static bool write_op_cycles(const instruction_t *p, s32 dist_exit)
+static bool write_op_cycles(const instruction_t *p, u32 exit_at)
 {
 	const il_operand_t *operand = (p->operand + 0);
 	
@@ -1731,13 +1839,53 @@ static bool write_op_cycles(const instruction_t *p, s32 dist_exit)
 
 	if(op_ccycles == p->operation)
 	{
-		//
-		// TODO XXX - This is fucking ungodly.
-		//
-		s8 rel = ((s8)dist_exit) - 2;
-		emit_short_jle(rel);
+		(void)exit_at;
+		// emit_rel_jle(emit_current_offset(), exit_at);
 	}
 
+	return true;
+}
+
+const instruction_t *get_target_instruction(const block_t *b, u16 addr)
+{
+	for(u32 i = 0; i < b->num_instr; ++i)
+	{
+		if(b->instr[i].org_addr == addr)
+		{
+			return b->instr + i;
+		}
+	}
+
+	return NULL;
+}
+
+static bool write_op_jcc(const block_t *b, const instruction_t *p)
+{
+	const instruction_t *to = get_target_instruction(b, p->operand[0].addr);
+	if(!to)
+	{
+		pnes_fatal("Branch target is not in the block!?\n");
+	}
+	
+	if(to->emit_offset >= p->emit_offset)
+	{
+		pnes_fatal("We support this!?");
+	}
+
+	// load_flags(p);
+	switch(p->org_op->mnem)
+	{
+		case mnem_bne: emit_rel_jnz(p->emit_offset, to->emit_offset);	break;
+		case mnem_beq: emit_rel_jz(p->emit_offset, to->emit_offset);	break;
+		case mnem_bcc: emit_rel_jnc(p->emit_offset, to->emit_offset);	break;
+		case mnem_bcs: emit_rel_jc(p->emit_offset, to->emit_offset);	break;
+		case mnem_bpl: emit_rel_jns(p->emit_offset, to->emit_offset);	break;
+		case mnem_bmi: emit_rel_js(p->emit_offset, to->emit_offset);	break;
+		case mnem_bvc: emit_rel_jno(p->emit_offset, to->emit_offset);	break;
+		case mnem_bvs: emit_rel_jo(p->emit_offset, to->emit_offset);	break;
+		default:
+			pnes_fatal("What kind of jump is this...?\n");
+	}
 	return true;
 }
 
@@ -1753,7 +1901,7 @@ static u32 write_prologue(const block_t *b)
 		entrypoint = len_jmp_m64(&rm);
 	}
 
-	emit_u8(0xcc);
+	// emit_u8(0xcc);
 	return entrypoint;
 }
 
@@ -1802,11 +1950,16 @@ jit_page_t *jit_assemble_block(block_t *b)
 			pnes_fatal("Errored :((\n");
 		}
 
+		p->emit_offset = emit_current_offset();
+
 		switch(p->operation)
 		{
 			case op_ccycles:
 			case op_cycles:
-				rc = write_op_cycles(p, ((s32)ep_offset) * -1);
+				rc = write_op_cycles(p, 0);
+				break;
+			case op_jcc:
+				rc = write_op_jcc(b, p);
 				break;
 			case op_cflag:
 				rc = write_op_set_flag(p, 0);

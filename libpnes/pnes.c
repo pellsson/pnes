@@ -405,7 +405,6 @@ bool pnes_jit_run_frame(void)
 		else
 		{
 			pnes_fatal("Fix exit: 0x%08X\n", rc);
-			return false;
 		}
 	}
 	return true;

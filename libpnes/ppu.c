@@ -233,6 +233,11 @@ static pnes_inline u64 bg_collision_map(u16 nt_pos, u32 sx, u32 sy)
 
 static pnes_inline void update_2002(s64 clks)
 {
+	if(clks >= PPU_START_TO_NMI_CLKS)
+	{
+		PPU.status |= NMI_BIT;
+	}
+
 	if(PPU.flags & FLAG_RESET_AT_PRE)
 	{
 		//
@@ -489,7 +494,7 @@ void ppu_ffwd_nmi(void)
 
 void ppu_power(void)
 {
-	pnes->frame_start_clk = pnes->cpuclk;
-	pnes->intclk = (pnes->frame_start_clk + PPU_START_TO_NMI_CLKS);
+	pnes->frame_start_clk = 0;
+	pnes->intclk = (u32)(pnes->frame_start_clk + PPU_START_TO_NMI_CLKS);
 }
 

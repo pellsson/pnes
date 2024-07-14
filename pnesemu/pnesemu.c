@@ -13,6 +13,13 @@ uint64_t get_ms(void)
     gettimeofday(&tv, NULL);
     return (uint64_t)tv.tv_sec * 1000 + (uint64_t)tv.tv_usec / 1000;
 }
+
+#elif defined(PNES_WIN)
+
+__declspec(dllimport) u64 GetTickCount64(void);
+
+#define get_ms GetTickCount64
+
 #endif
 
 #define BACK_WIDTH      (PNES_NES_WIDTH * 2)
@@ -232,6 +239,7 @@ int main(int argc, const char *argv[])
     }
 
     // pnes_set_on_frame_callback(on_frame, 0);
+getchar();
 
     uint64_t next_fps = get_ms() + 1000;
     u32 frames = 0;
@@ -270,6 +278,6 @@ int main(int argc, const char *argv[])
     CloseWindow();
     */
 
-    return 0;
+    // return 0;
 }
 
