@@ -1830,12 +1830,15 @@ static bool write_op_cycles(const instruction_t *p, u32 exit_at)
 		pnes_fatal("Broken operand type clocks\n");
 	}
 
-	create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, cpuclk));
-	emit_add_m64_i32(&rm, operand->value);
-	set_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, intclk));
-	emit_sub_m32_i32(&rm, operand->value);
+	if(op_ccycles != p->operation)
+	{
+		create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, cpuclk));
+		emit_add_m64_i32(&rm, operand->value);
+		set_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, intclk));
+		emit_sub_m32_i32(&rm, operand->value);
+	}
 
-	pnes->valid_flags = 0;
+	// pnes->valid_flags = 0;
 
 	if(op_ccycles == p->operation)
 	{

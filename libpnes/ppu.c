@@ -233,9 +233,10 @@ static pnes_inline u64 bg_collision_map(u16 nt_pos, u32 sx, u32 sy)
 
 static pnes_inline void update_2002(s64 clks)
 {
-	if(clks >= PPU_START_TO_NMI_CLKS)
+	// if(clks >= PPU_START_TO_NMI_CLKS)
 	{
 		PPU.status |= NMI_BIT;
+		PPU.status ^= STATUS_SPROVF | STATUS_SPRHIT;
 	}
 
 	if(PPU.flags & FLAG_RESET_AT_PRE)
