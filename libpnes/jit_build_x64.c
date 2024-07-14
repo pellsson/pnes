@@ -897,6 +897,19 @@ extern void jit_read_page_table_end(void);
 extern void jit_write_page_table(void);
 extern void jit_write_page_table_end(void);
 
+static void quick_save_flags_rax(void)
+{
+	emit_lahf();
+	create_rm_b(rm, rax);
+	emit_seto_r8(&rm);
+}
+
+static void quick_load_flags_rax(void)
+{
+	emit_ror_r8_i8(rax, 1); // sets overflow
+	emit_sahf();
+}
+
 static pnes_inline void begin_call(void)
 {
 	//
@@ -904,13 +917,6 @@ static pnes_inline void begin_call(void)
 	//
 	create_rm_bd(rm, rsp, (0x28 ^ 0xFFFFFFFF) + 1); // -1
 	emit_lea_r64_m64(rsp, &rm);
-	/*
-	emit_lahf();
-	set_rm_b(rm, rax);
-	emit_seto_r8(&rm);
-	set_rm_bd(rm, rsp, 0x28);
-	emit_mov_m64_r64(&rm, rax)
-	*/
 }
 
 static pnes_inline void end_call(void)
@@ -919,8 +925,7 @@ static pnes_inline void end_call(void)
 	emit_lea_r64_m64(rsp, &rm);
 	/*
 	emit_pop_r64(rax);
-	emit_ror_r8_i8(rax, 1); // sets overflow
-	emit_sahf();
+
 	*/
 }
 
@@ -1037,8 +1042,13 @@ static pnes_inline bool emit_memory_operation(const instruction_t *p, const il_o
 			//
 			// Zero-page indexing is WITHOUT carry
 			//
+			quick_save_flags_rax();
+
 			emit_movzx_r64_r8(memory_reg, index_reg);
 			emit_add_r8_i8(memory_reg, (u8)opr->addr);
+
+			quick_load_flags_rax();
+
 			set_rm_bid(rm, pnes_reg, memory_reg,
 				pnes_offsetof(pnes_state_t, ram) + (opr->addr & ~0xFF));
 		}
@@ -1830,15 +1840,12 @@ static bool write_op_cycles(const instruction_t *p, u32 exit_at)
 		pnes_fatal("Broken operand type clocks\n");
 	}
 
-	if(op_ccycles != p->operation)
-	{
-		create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, cpuclk));
-		emit_add_m64_i32(&rm, operand->value);
-		set_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, intclk));
-		emit_sub_m32_i32(&rm, operand->value);
-	}
+	create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, cpuclk));
+	emit_add_m64_i32(&rm, operand->value);
+	set_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, intclk));
+	emit_sub_m32_i32(&rm, operand->value);
 
-	// pnes->valid_flags = 0;
+	pnes->valid_flags = 0;
 
 	if(op_ccycles == p->operation)
 	{
@@ -1933,14 +1940,27 @@ jit_page_t *jit_assemble_block(block_t *b)
 	pnes_trap_assert(0 != b->num_instr, "Nah?? Or?? Wat???");
 
 	emit_new_block();
-/*
-	if(0x9061 == p->org_addr || kuk)
+
+	ep_offset = write_prologue(b);
+
+#if 0
+	if(kuk)
 	{
 		emit_u8(0xCC);
-		kuk = 1;
 	}
-*/
-	ep_offset = write_prologue(b);
+	else
+	{
+		for(i = 0; i < b->num_instr; ++i)
+		{
+			const instruction_t *find = b->instr + i;
+			if(find->org_addr == 0x0F1F6)
+			{
+				emit_u8(0xCC);
+				kuk = 1;
+			}
+		}
+	}
+#endif
 
 	for(i = 0; i < b->num_instr; ++i)
 	{

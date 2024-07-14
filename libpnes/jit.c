@@ -1013,8 +1013,6 @@ u32 jit_exec(void)
 	u32 reason;
 	jit_page_t *jit_page;
 
-	// printf("Running from: %04X\n", pnes->pc);
-
 	if(NULL == (jit_page = get_next_jit_page()))
 	{
 		pnes_fatal("Unable to progress.");

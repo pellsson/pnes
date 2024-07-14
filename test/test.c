@@ -109,11 +109,22 @@ static int test_emulator()
 
 static int test_dt()
 {
-	u32 ret = jit_exec();
-	if(ret != JIT_EXIT_INFINITE_LOOP)
+	for(;;)
 	{
-		printf("Tests failed :(\n");
-		exit(123);
+		u32 ret = jit_exec();
+		if(JIT_EXIT_INFINITE_LOOP == ret)
+		{
+			break;
+		}
+		else if(JIT_EXIT_INTERRUPT == ret)
+		{
+			pnes->intclk = 0x7FFFFFFF;			
+		}
+		else
+		{
+			printf("Tests failed: %d\n", ret);
+			exit(123);
+		}
 	}
 	return 0;
 }

@@ -233,12 +233,15 @@ static pnes_inline u64 bg_collision_map(u16 nt_pos, u32 sx, u32 sy)
 
 static pnes_inline void update_2002(s64 clks)
 {
-	// if(clks >= PPU_START_TO_NMI_CLKS)
-	{
-		PPU.status |= NMI_BIT;
-		PPU.status ^= STATUS_SPROVF | STATUS_SPRHIT;
-	}
+	//if(clks >= PPU_START_TO_NMI_CLKS)
+	//{
+	//	PPU.status |= NMI_BIT; // TODO XXX DEBUG TEST HACK ! REMOOOOOOOOOOOOVE 
+	//}
+	(void)clks;
+	PPU.status ^= (NMI_BIT | STATUS_SPROVF | STATUS_SPRHIT);
 
+	return;
+/*
 	if(PPU.flags & FLAG_RESET_AT_PRE)
 	{
 		//
@@ -250,7 +253,7 @@ static pnes_inline void update_2002(s64 clks)
 			PPU.flags &= ~FLAG_RESET_AT_PRE;
 		}
 	}
-
+	
 	if(!entered_visible_scanlines(clks))
 	{
 		return;		
@@ -329,9 +332,10 @@ static pnes_inline void update_2002(s64 clks)
 				PPU.status |= STATUS_SPRHIT;				
 			}
 
-			PPU.flags |= FLAG_SPRITE_HIT_EVAL;
+			// PPU.flags |= FLAG_SPRITE_HIT_EVAL;
 		}
 	}
+*/
 }
 
 u8 ppu_read_u8(u16 addr)
