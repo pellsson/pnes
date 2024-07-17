@@ -59,7 +59,7 @@ $(OBJDIR):
 $(OUTDIR)/$(LIBPNES): $(GEN_H) $(OBJDIR) $(OBJECTS)
 	@echo Creating static library $(LIBPNES)
 	$(V)$(RM) $(RMFLAGS) $(LIBPNES)
-	$(V)$(AR) $(ARFLAGS) $(AROUT)$(OUTDIR)/$(LIBPNES) $(OBJDIR)/*$(OBJEXT)
+	$(V)$(AR) $(ARFLAGS) $(AROUT)$(OUTDIR)/$(LIBPNES) $(OBJECTS)
 
 $(OBJDIR)/%$(OBJEXT): %.c
 	@echo Compiling $<

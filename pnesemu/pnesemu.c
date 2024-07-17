@@ -6,12 +6,24 @@
 
 #ifdef PNES_LNX
 #include <sys/time.h>
+#include <pthread.h>
+
+extern __thread pnes_state_t *pnes;
 
 uint64_t get_ms(void)
 {
     struct timeval tv;
     gettimeofday(&tv, NULL);
     return (uint64_t)tv.tv_sec * 1000 + (uint64_t)tv.tv_usec / 1000;
+}
+
+#define lock_inc64(v) __sync_fetch_and_add(&v, 1)
+typedef void *(*pt_ep)(void *);
+
+#define create_thread(addr, arg) \
+{ \
+    pthread_t bleed; \
+    pthread_create(&bleed, 0, ((pt_ep)(void *)(addr)), (void *)arg); \
 }
 
 #elif defined(PNES_WIN)
@@ -21,6 +33,8 @@ typedef u32 (*start_addr)(void *);
 __declspec(dllimport) u64 GetTickCount64(void);
 __declspec(dllimport) u32 CreateThread(void *, void *, start_addr, void *, void *, void *);
 
+#define lock_inc64(v) _InterlockedIncrement64(&v)
+#define create_thread(addr, arg) CreateThread(0, 0, addr, (void *)arg, 0, 0)
 #define get_ms GetTickCount64
 
 #endif
@@ -201,7 +215,7 @@ static u32 gogo_bajs(void *p)
             pnes_jit_run_frame();
         }
 
-       _InterlockedIncrement64(&frames);
+       lock_inc64(frames);
    }
 }
 
@@ -251,12 +265,12 @@ int main(int argc, const char *argv[])
     {
         printf("Press something to gogo %p...\n", pnes->ram + 0x86);
         getchar();
-
-        for(u32 i = 0; i < 31; ++i)
+/*
+        for(u32 i = 0; i < 3; ++i)
         {
-            CreateThread(0,0, gogo_bajs, (void *)rom, 0,0);
+            create_thread(gogo_bajs, rom);
         }
-
+*/
         uint64_t next_fps = get_ms() + 1000;
         for(;;)
         {
@@ -279,7 +293,7 @@ int main(int argc, const char *argv[])
                 pnes_jit_run_frame();
             }
 
-            _InterlockedIncrement64(&frames);
+            lock_inc64(frames);
 
             if(next_fps < get_ms())
             {

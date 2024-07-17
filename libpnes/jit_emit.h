@@ -6,7 +6,8 @@
 static void emit_new_block(void)
 {
 	code_emitter_t *ce = &pnes->emitter;
-	pnes_trap_assert(0 == ce->error && 0 == ce->code, "Bad emit state.");
+
+	pnes_trap_assert(0 == ce->error && 0 == ce->code, "Bad emit state.\n");
 	pnes->valid_flags = 0;
 }
 

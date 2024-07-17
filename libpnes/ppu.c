@@ -238,7 +238,7 @@ static pnes_inline void update_2002(s64 clks)
 	//	PPU.status |= NMI_BIT; // TODO XXX DEBUG TEST HACK ! REMOOOOOOOOOOOOVE 
 	//}
 	(void)clks;
-	PPU.status ^= (NMI_BIT | STATUS_SPROVF | STATUS_SPRHIT);
+	PPU.status ^= (STATUS_SPROVF | STATUS_SPRHIT);
 
 	return;
 /*
@@ -464,7 +464,7 @@ void ppu_write_u8(u16 addr, u8 val)
 
 void ppu_raise_nmi(void)
 {
-	pnes_trap_assert(clks_in_frame() >= PPU_START_TO_NMI_CLKS, "NMI too early?");
+	// pnes_trap_assert(clks_in_frame() >= PPU_START_TO_NMI_CLKS, "NMI too early?");
 
 	PPU.status |= NMI_BIT;
 
@@ -473,7 +473,7 @@ void ppu_raise_nmi(void)
 		emu_raise_nmi();
 	}
 
-	if(pnes->on_frame_callback)
+	if(pnes->on_frame_callback) // TODO XXX REMOVE THIS
 	{
 		pnes->on_frame_callback(pnes, pnes->on_frame_context);
 	}

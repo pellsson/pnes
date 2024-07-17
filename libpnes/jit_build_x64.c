@@ -1,5 +1,5 @@
-#include "pnes.h"
 #include "jit_private.h"
+#include "pnes.h"
 #include "gen_lookups.h"
 
 #include <stdlib.h>
@@ -480,6 +480,12 @@ static void emit_mov_r32_i32(u8 dst, u32 imm)
 	}
 	emit_u8(0xB8 + (dst & 0x07));
 	emit_u32(imm);
+}
+
+static u32 len_mov_r32_i32(u8 dst, u32 imm)
+{
+	(void)imm;
+	return (dst >= 0x08) ? 6 : 5;
 }
 
 static void emit_mov_r32_r32(u8 dst, u8 src)
@@ -1042,12 +1048,9 @@ static pnes_inline bool emit_memory_operation(const instruction_t *p, const il_o
 			//
 			// Zero-page indexing is WITHOUT carry
 			//
-			quick_save_flags_rax();
-
-			emit_movzx_r64_r8(memory_reg, index_reg);
-			emit_add_r8_i8(memory_reg, (u8)opr->addr);
-
-			quick_load_flags_rax();
+			set_rm_bd(rm, index_reg, (opr->addr & 0xFF));
+			emit_lea_r64_m64(memory_reg, &rm);
+			emit_movzx_r64_r8(memory_reg, memory_reg);
 
 			set_rm_bid(rm, pnes_reg, memory_reg,
 				pnes_offsetof(pnes_state_t, ram) + (opr->addr & ~0xFF));
@@ -1818,20 +1821,7 @@ static bool write_op_inf(const instruction_t *p)
 	return true;
 }
 
-static bool has_internal_branching(const block_t *b)
-{
-	for(u32 i = 0; i < b->num_instr; ++i)
-	{
-		const instruction_t *p = (b->instr + i);
-		if(op_ccycles == p->operation)
-		{
-			return true;
-		}
-	}
-	return false;
-}
-
-static bool write_op_cycles(const instruction_t *p, u32 exit_at)
+static bool write_op_cycles(const instruction_t *p, u32 exit_to)
 {
 	const il_operand_t *operand = (p->operand + 0);
 	
@@ -1840,8 +1830,10 @@ static bool write_op_cycles(const instruction_t *p, u32 exit_at)
 		pnes_fatal("Broken operand type clocks\n");
 	}
 
-	create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, cpuclk));
-	emit_add_m64_i32(&rm, operand->value);
+	rm_operand_t rm;
+
+	// set_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, cpuclk));
+	// emit_add_m64_i32(&rm, operand->value);
 	set_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, intclk));
 	emit_sub_m32_i32(&rm, operand->value);
 
@@ -1849,8 +1841,7 @@ static bool write_op_cycles(const instruction_t *p, u32 exit_at)
 
 	if(op_ccycles == p->operation)
 	{
-		(void)exit_at;
-		// emit_rel_jle(emit_current_offset(), exit_at);
+		emit_rel_jle(emit_current_offset(), exit_to);
 	}
 
 	return true;
@@ -1899,19 +1890,29 @@ static bool write_op_jcc(const block_t *b, const instruction_t *p)
 	return true;
 }
 
+static u32 len_cond_cycle_exit(void)
+{
+	create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, jit_exit_int_reason));
+	return len_mov_r32_i32(transfer_reg, 1234) + len_jmp_m64(&rm);
+}
+
 static u32 write_prologue(const block_t *b)
 {
 	u32 entrypoint = 0;
 
-	if(has_internal_branching(b))
+	for(u32 i = 0; i < b->num_instr; ++i)
 	{
-		create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, jit_exit_int_reason));
-		emit_jmp_m64(&rm);
+		const instruction_t *p = b->instr + i;
+		if(op_ccycles == p->operation)
+		{
+			emit_mov_r32_i32(transfer_reg, p->org_addr);
+			create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, jit_exit_int_reason));
+			emit_jmp_m64(&rm);
 
-		entrypoint = len_jmp_m64(&rm);
+			entrypoint += len_mov_r32_i32(transfer_reg, p->org_addr) + len_jmp_m64(&rm);
+		}
 	}
 
-	// emit_u8(0xcc);
 	return entrypoint;
 }
 
@@ -1936,6 +1937,7 @@ jit_page_t *jit_assemble_block(block_t *b)
 	u32 i;
 	instruction_t *p = b->instr;
 	u32 ep_offset;
+	u32 cycle_exit_len = len_cond_cycle_exit();
 
 	pnes_trap_assert(0 != b->num_instr, "Nah?? Or?? Wat???");
 
@@ -1953,7 +1955,7 @@ jit_page_t *jit_assemble_block(block_t *b)
 		for(i = 0; i < b->num_instr; ++i)
 		{
 			const instruction_t *find = b->instr + i;
-			if(find->org_addr == 0x0F1F6)
+			if(find->org_addr == 0x800A)
 			{
 				emit_u8(0xCC);
 				kuk = 1;
@@ -1962,10 +1964,12 @@ jit_page_t *jit_assemble_block(block_t *b)
 	}
 #endif
 
+	u32 curr_ccycle = 0;
+
 	for(i = 0; i < b->num_instr; ++i)
 	{
 		bool rc = true;
-
+		u32 cycle_exit = 0;
 		pnes->interpreted_instructions += 1;
 
 		if(pnes->emitter.error)
@@ -1978,8 +1982,12 @@ jit_page_t *jit_assemble_block(block_t *b)
 		switch(p->operation)
 		{
 			case op_ccycles:
+				printf("HEJ: %d, %d\n", curr_ccycle, cycle_exit_len);
+				cycle_exit = curr_ccycle * cycle_exit_len;
+				++curr_ccycle;
+				// fall-through
 			case op_cycles:
-				rc = write_op_cycles(p, 0);
+				rc = write_op_cycles(p, cycle_exit);
 				break;
 			case op_jcc:
 				rc = write_op_jcc(b, p);

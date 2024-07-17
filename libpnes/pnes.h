@@ -11,17 +11,19 @@
 #include <string.h>
 
 #if defined(PNES_WIN)
+	#define pnes_tls			__declspec(thread)
 	#define pnes_inline 		__forceinline
 	#define pnes_no_inline 		__noinline
 	#define pnes_likely(x)		(x)
 	#define pnes_unlikely(x)	(x)
 	#define pnes_trap()			__debugbreak()
 #elif defined(PNES_LNX)
+	#define pnes_tls			__thread
 	#define pnes_inline 		__attribute__((always_inline)) inline 
 	#define pnes_no_inline		__attribute__ ((noinline))
 	#define pnes_likely(x)      __builtin_expect((x),1)
 	#define pnes_unlikely(x)    __builtin_expect((x),0)
-	#define pnes_trap()			asm("int3")
+	#define pnes_trap()			__asm__("int3")
 #else
 	#error Must define what platform to build for
 #endif
@@ -123,8 +125,6 @@ typedef void (*pnes_on_frame)(struct pnes_state *inst, void *context);
 
 #pragma pack(pop)
 
-__declspec(thread) extern pnes_state_t *pnes;
-
 #ifdef PNES_DEBUG
 	#define pnes_logf(...)		printf("[LOG] " __VA_ARGS__)
 #else
@@ -159,6 +159,8 @@ bool pnes_emu_run_frame(void);
 bool pnes_jit_run_frame(void);
 
 u32 jit_exec(void);
+
+extern pnes_tls pnes_state_t *pnes;
 
 #endif // __PNES_H_DEF__
 

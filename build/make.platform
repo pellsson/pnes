@@ -64,7 +64,7 @@ else
 	GENDEPS=-MD -MF $(OBJDIR)/$(notdir $<).d
 	COUT=-o
 	OBJEXT=.o
-	CFLAGS+=-Wno-unused-function -Wno-attributes
+	CFLAGS+=-Wno-unused-function -Wno-attributes -fPIE -pthread
 	ifeq ($(debug),yes)
 		CFLAGS+=-O0 -g
 		DEFINES+=PNES_DEBUG
@@ -73,7 +73,7 @@ else
 	endif
 	LD=$(CC)
 	LDOUT=-o
-	LDFLAGS=-L../bin -lpnes -lc
+	LDFLAGS=-L../bin -lpnes -lc -pthread
 endif
 
 ifneq ($(verbose),yes)

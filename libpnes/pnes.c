@@ -5,7 +5,7 @@
 #include "decode.h"
 #include "ppu.h"
 
-__declspec(thread) pnes_state_t *pnes = NULL;
+pnes_tls pnes_state_t *pnes = NULL;
 
 extern void jit_find_branch(void);
 extern void jit_exit_requested(void);
