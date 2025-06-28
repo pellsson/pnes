@@ -1930,8 +1930,6 @@ static jit_page_t *insert_jit_block(const block_t *b, u8 *alloc, u8 *ep)
 	return page;
 }
 
-static int kuk = 0;
-
 jit_page_t *jit_assemble_block(block_t *b)
 {
 	u32 i;
@@ -1944,25 +1942,6 @@ jit_page_t *jit_assemble_block(block_t *b)
 	emit_new_block();
 
 	ep_offset = write_prologue(b);
-
-#if 0
-	if(kuk)
-	{
-		emit_u8(0xCC);
-	}
-	else
-	{
-		for(i = 0; i < b->num_instr; ++i)
-		{
-			const instruction_t *find = b->instr + i;
-			if(find->org_addr == 0x800A)
-			{
-				emit_u8(0xCC);
-				kuk = 1;
-			}
-		}
-	}
-#endif
 
 	u32 curr_ccycle = 0;
 
@@ -1982,7 +1961,6 @@ jit_page_t *jit_assemble_block(block_t *b)
 		switch(p->operation)
 		{
 			case op_ccycles:
-				printf("HEJ: %d, %d\n", curr_ccycle, cycle_exit_len);
 				cycle_exit = curr_ccycle * cycle_exit_len;
 				++curr_ccycle;
 				// fall-through

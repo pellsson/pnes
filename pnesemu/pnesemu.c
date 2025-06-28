@@ -265,12 +265,12 @@ int main(int argc, const char *argv[])
     {
         printf("Press something to gogo %p...\n", pnes->ram + 0x86);
         getchar();
-/*
+
         for(u32 i = 0; i < 3; ++i)
         {
             create_thread(gogo_bajs, rom);
         }
-*/
+
         uint64_t next_fps = get_ms() + 1000;
         for(;;)
         {
@@ -279,6 +279,7 @@ int main(int argc, const char *argv[])
                 total_frames, pnes->ram[0x770], pnes->ram[0x772], pnes->ram[0x0e], pnes->ram[0x73F], pnes->ram[0x740]);
 			printf(" Player_X_Position: 0x%02X (%p)\n", pnes->ram[0x86], pnes->ram + 0x86);
 #endif
+
             if(step)
             {
                 getchar();
@@ -295,7 +296,7 @@ int main(int argc, const char *argv[])
 
             lock_inc64(frames);
 
-            if(next_fps < get_ms())
+            if(get_ms() >= next_fps)
             {
                 printf("FPS: %lld\n", frames);
                 next_fps = get_ms() + 1000;

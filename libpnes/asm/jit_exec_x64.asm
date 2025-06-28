@@ -145,6 +145,9 @@ jit_find_branch:
 		jle jit_exit_int_reason
 		mov eax, transfer_reg32
 		sub eax, ROM_SIZE
+		; TODO XXX This explodes on ram access, why are we trying to translate ram?
+		; Just remove this vvv jl and run the tests and it explodes.
+		jl @@jit_exit_not_translated
 		mov ecx, transfer_reg32
 		shr ecx, PAGE_SHIFT
 		movzx ecx, byte [pnes_reg + rcx + pnes_state_t.addr_to_bank_id]

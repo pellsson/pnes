@@ -28,6 +28,9 @@
 #define FLAG_RESET_AT_PRE		0x01
 #define FLAG_SPRITE_OF_EVAL		0x04
 #define FLAG_SPRITE_HIT_EVAL	0x08
+#define FLAG_IS_WAIT_PRE		0x10
+#define FLAG_PRE_SKIP			0x20
+#define FLAG_IS_WAIT_HIT		0x40
 
 //
 // Regs
@@ -233,30 +236,36 @@ static pnes_inline u64 bg_collision_map(u16 nt_pos, u32 sx, u32 sy)
 
 static pnes_inline void update_2002(s64 clks)
 {
-	//if(clks >= PPU_START_TO_NMI_CLKS)
-	//{
-	//	PPU.status |= NMI_BIT; // TODO XXX DEBUG TEST HACK ! REMOOOOOOOOOOOOVE 
-	//}
-	(void)clks;
-	PPU.status ^= (STATUS_SPROVF | STATUS_SPRHIT);
-
-	return;
-/*
-	if(PPU.flags & FLAG_RESET_AT_PRE)
+	if(0 == (PPU.flags & FLAG_PRE_SKIP))
 	{
-		//
-		// Reset when we enter the pre-scanline
-		//
-		if(clks >= -PPU_SCANLINE_CLKS)
+		if(PPU.flags & FLAG_IS_WAIT_PRE)
 		{
+			pnes->cpuclk = pnes->frame_start_clk;
 			PPU.status &= ~(STATUS_SPROVF | STATUS_SPRHIT);
-			PPU.flags &= ~FLAG_RESET_AT_PRE;
+			PPU.flags &= ~(FLAG_IS_WAIT_PRE | FLAG_RESET_AT_PRE);
+			PPU.flags |= FLAG_PRE_SKIP;
 		}
-	}
-	
-	if(!entered_visible_scanlines(clks))
-	{
-		return;		
+		else
+		{
+			if(PPU.flags & FLAG_RESET_AT_PRE)
+			{
+				//
+				// Reset when we enter the pre-scanline
+				//
+				if(clks >= -PPU_SCANLINE_CLKS)
+				{
+					PPU.status &= ~(STATUS_SPROVF | STATUS_SPRHIT);
+					PPU.flags &= ~FLAG_RESET_AT_PRE;
+				}
+
+				PPU.flags |= FLAG_IS_WAIT_PRE;
+			}
+			
+			if(!entered_visible_scanlines(clks))
+			{
+				return;
+			}
+		}
 	}
 
 	pnes_trap_assert(0 == (PPU.flags & FLAG_RESET_AT_PRE), "Wat? PRE not seen yet?");
@@ -268,6 +277,8 @@ static pnes_inline void update_2002(s64 clks)
 
 	if(0 == (FLAG_SPRITE_OF_EVAL & PPU.flags))
 	{
+		/*
+		printf("NOF: %04x\n", pnes->pc);
 		u8 spr_on_scanline[VISIBLE_SCANLINES + 7] = {0};
 		for(u32 i = 0; i < 64; ++i)
 		{
@@ -293,11 +304,29 @@ static pnes_inline void update_2002(s64 clks)
 		}
 
 		PPU.flags |= FLAG_SPRITE_OF_EVAL;
+		*/
 	}
 	if(0 == (FLAG_SPRITE_HIT_EVAL & PPU.flags))
 	{
-		s64 eval_spr0 = (s64)PNES_PPU_TO_MASTER(((u64)PPU.oam[0].x) + (((u64)PPU.oam[0].y) * PPU_W));
-		if(clks_in_frame() >= eval_spr0)
+		u64 eval_spr0 = pnes->frame_start_clk + (s64)PNES_PPU_TO_MASTER(((u64)PPU.oam[0].x) + (((u64)PPU.oam[0].y) * PPU_W));
+
+		if(FLAG_IS_WAIT_HIT & PPU.flags)
+		{
+			if(pnes->pc == PPU.wait_hit_pc)
+			{
+				// printf("XX - %04X vs %04X\n", pnes->pc, PPU.wait_hit_pc);
+				if(pnes->cpuclk < eval_spr0)
+				{
+					// printf("Do CPU (hit wait) ffwd...\n");
+					pnes->cpuclk = eval_spr0;
+				}
+
+				// printf("now at %lld, spr0 at %lld\n", pnes->cpuclk, eval_spr0);
+			}
+			PPU.flags &= ~FLAG_IS_WAIT_HIT;
+		}
+
+		if(pnes->cpuclk >= eval_spr0)
 		{
 			ppu_addr_t t;
 
@@ -325,17 +354,19 @@ static pnes_inline void update_2002(s64 clks)
 			//	bg_coll, spr_coll,
 			//	PPU.oam[0].x, PPU.oam[0].y, PPU.oam[0].tile);
 
-			//printf("Sprite 0 check...\n");
 			if(bg_coll & spr_coll)
 			{
-				// printf("...Sprite 0 hit!\n");
 				PPU.status |= STATUS_SPRHIT;				
 			}
 
-			// PPU.flags |= FLAG_SPRITE_HIT_EVAL;
+			PPU.flags |= FLAG_SPRITE_HIT_EVAL;
+		}
+		else
+		{
+			PPU.wait_hit_pc = pnes->pc;
+			PPU.flags |= FLAG_IS_WAIT_HIT;
 		}
 	}
-*/
 }
 
 u8 ppu_read_u8(u16 addr)

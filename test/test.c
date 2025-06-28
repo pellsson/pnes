@@ -166,7 +166,7 @@ int run_tests()
 	printf("Starting emulator tests...\n");
 
 	u32 start = GetTickCount();
-#if 0
+#if 1
 	for(int i = 0; i < 16; ++i)
 	{
 		memcpy(pnes->ram, test_image, 0x400);
@@ -191,6 +191,8 @@ int run_tests()
 		return 123;
 	}
 	printf("Dynamic translation took: %d ms\n", GetTickCount() - start);
+	printf("Press for fisk...\n");
+	getchar();
 	printf("Starting DT tests...\n");
 	start = GetTickCount();
 	for(int i = 0; i < 16; ++i)

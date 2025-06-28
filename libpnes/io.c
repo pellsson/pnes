@@ -8,8 +8,6 @@ static u8 read_u8(u16 addr)
 	return 0;
 }
 
-static int kuk = 0;
-
 static void write_u8(u16 addr, u8 v)
 {
 	(void)addr;

@@ -755,7 +755,7 @@ static jit_page_t *translate_at(u16 addr)
 		//
 		// TODO XXX : Make sure the instruction starts and end in the same bank
 		//
-		printf("%04X: %s\n", d.addr.addr, decode_get_disasm(&d));
+		// printf("%04X: %s\n", d.addr.addr, decode_get_disasm(&d));
 
 		switch(d.op->mnem)
 		{

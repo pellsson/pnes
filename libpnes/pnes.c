@@ -398,7 +398,7 @@ bool pnes_jit_run_frame(void)
 		}
 		else if(JIT_EXIT_INTERRUPT == rc)
 		{
-			// printf("INT (%ld)...\n", pnes->cpuclk);
+			printf("INT at 0x%04X (%ld)...\n", pnes->pc, pnes->cpuclk);
 			ppu_raise_nmi();
 			break;
 		}
