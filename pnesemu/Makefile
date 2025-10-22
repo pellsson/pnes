@@ -34,8 +34,8 @@ $(OUTDIR)/$(PNESEMU): $(OBJDIR) $(OBJECTS) $(OUTDIR)/$(LIBPNES)
 
 clean:
 	@echo Cleaning up build...
-	$(V)$(RM) $(RMFLAGS) $(OBJDIR)
-	$(V)$(RM) $(RMFLAGS) $(OUTDIR)/$(PNESEMU)
+	$(V)$(RM) $(RMFLAGS) $(call make_path,$(OBJDIR))
+	$(V)$(RM) $(RMFLAGS) $(call make_path,$(OUTDIR))
 
 $(OBJDIR):
 	@echo Creating object directory...

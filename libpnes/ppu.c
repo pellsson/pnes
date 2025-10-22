@@ -2,8 +2,6 @@
 #include "ppu.h"
 #include "emulator.h"
 
-#define PPU_W 341
-
 #define VISIBLE_SCANLINES		240
 
 //
@@ -221,6 +219,7 @@ static pnes_inline u64 bg_collision_map(u16 nt_pos, u32 sx, u32 sy)
 	if(0 == sy)
 	{
 		u64 left = get_bg_coll(read_u8(nt_pos));
+		// todo - THIS is wrong if your on the edge of the screen? surely it wont collide with something ofscreen
 		u64 right = get_bg_coll(read_u8(nt_pos + 1));
 
 		u64 mask = left_x_coll_mask[sx];
@@ -336,6 +335,9 @@ static pnes_inline void update_2002(s64 clks)
 			u32 cy;
 			u32 fy;
 
+			//
+			// TODO XXX - All this logic is probably wrong if sprite 0 is cut at the left or right edge of the screen.
+			//
 			get_t_at(eval_spr0, &t, &fx);
 
 			x = fx + PPU.oam[0].x + (t.cx * 8);

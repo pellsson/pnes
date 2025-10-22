@@ -1,4 +1,7 @@
 ifeq ($(platform),windows)
+define make_path
+$(subst /,\,$(1))
+endef
 	DEFINES+=_CRT_SECURE_NO_WARNINGS PNES_WIN PNES_X64 
 	DEFINES+=WIN32 # dlmalloc
 	# Target names
@@ -27,7 +30,7 @@ ifeq ($(platform),windows)
 	OBJEXT=.obj
 	# warning C4200: nonstandard extension used: zero-sized array in struct/union
 	CNOWARN=/w
-	CWARNFLAGS+=/W4 /wd4200 /wd4201 /WX
+	CWARNFLAGS+=/W4 /wd4200 /wd4201 /wd5287 /WX
 	CFLAGS=/nologo
 	LDFLAGS=/NOLOGO kernel32.lib user32.lib
 	ifeq ($(debug),yes)
@@ -40,6 +43,9 @@ ifeq ($(platform),windows)
 	endif
 	LDOUT=/OUT:
 else
+define make_path
+$(1)
+endef
 	DEFINES+=PNES_LNX PNES_X64
 	# Target names
 	LIBPNES=libpnes.a

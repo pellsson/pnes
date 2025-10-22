@@ -53,6 +53,8 @@
 #define PNES_PPU_TO_MASTER(n) ((n)*PNES_PPU_CLK_MULT)
 #define PNES_CPU_TO_MASTER(n) ((n)*PNES_CPU_CLK_MULT)
 
+#define PPU_W 341
+
 #define PNES_PAGE_RW 0x01
 #define PNES_PAGE_IO 0x02
 
@@ -126,6 +128,10 @@ typedef void (*pnes_on_frame)(struct pnes_state *inst, void *context);
 #pragma pack(pop)
 
 #ifdef PNES_DEBUG
+	#define PNES_WITH_LOGGING
+#endif
+
+#ifdef PNES_WITH_LOGGING
 	#define pnes_logf(...)		printf("[LOG] " __VA_ARGS__)
 #else
 	#define pnes_logf(...)
@@ -141,7 +147,7 @@ typedef void (*pnes_on_frame)(struct pnes_state *inst, void *context);
 #define pnes_page_is_simple_r(addr) \
 	(PAGE_FLAG_FIXED == (pnes_page((addr)).flags & (PAGE_FLAG_FIXED | PAGE_FLAG_IO_READ)))
 
-bool pnes_initialize(void);
+bool pnes_initialize(const pheap_alloc_config_t *mem_alloc, const pheap_alloc_config_t *exec_alloc);
 
 void pnes_set_on_frame_callback(pnes_on_frame cb, void *context);
 

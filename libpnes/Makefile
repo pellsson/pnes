@@ -28,9 +28,10 @@ all: $(OUTDIR)/$(LIBPNES)
 
 clean:
 	@echo Cleaning up build...
-	$(V)$(RM) $(RMFLAGS) $(GEN_H)
-	$(V)$(RM) $(RMFLAGS) $(OBJDIR)
-	$(V)$(RM) $(RMFLAGS) $(LIBPNES)
+	$(V)$(RM) $(RMFLAGS) $(call make_path,$(GEN_H))
+	$(V)$(RM) $(RMFLAGS) $(call make_path,$(OBJDIR))
+	$(V)$(RM) $(RMFLAGS) $(call make_path,$(OUTDIR))
+	@echo Success.
 
 gen_types.h: gen/gen_types.py gen/opcodes.json
 	@echo Generating types...

@@ -98,6 +98,8 @@ typedef struct il_operand
 il_operand_t;
 
 #define JIT_IFLAG_BRANCH_TARGET	0x01
+#define JIT_IFLAG_COMPOSITE 0x02
+#define JIT_IFLAG_DONT_ASSEMBLE 0x04
 
 typedef struct instruction
 {

@@ -41,25 +41,34 @@ void pnes_write_u8(u16 addr, u8 v)
 	pg->data[addr & PAGE_OFFSET_MASK] = v;
 }
 
-bool pnes_initialize(void)
+bool pnes_initialize(const pheap_alloc_config_t *mem_alloc, const pheap_alloc_config_t *exec_alloc)
 {
 	if(pnes)
 	{
 		pnes_fatal("Cant initialize pnes twice.");
 	}
 
-	if(NULL == (pnes = malloc(sizeof(*pnes))))
+	// todo xxx store this vvv
+	pheap_t alloc = mem_alloc
+		? pheap_create_custom(mem_alloc)
+		: pheap_create(0);
+
+	if(!alloc)
 	{
 		return false;
 	}
 
-	memset(pnes, 0, sizeof(*pnes));
-
-	pnes->exec = pheap_create(PHEAP_FLAG_EXEC);
-
-	if(NULL == pnes->exec)
+	if(NULL == (pnes = pheap_zalloc(alloc, sizeof(*pnes))))
 	{
-		free(pnes);
+		goto cleanup;
+	}
+
+	pnes->exec = exec_alloc
+		? pheap_create_custom(exec_alloc)
+		: pheap_create(PHEAP_FLAG_EXEC);
+
+	if(!pnes->exec)
+	{
 		goto cleanup;
 	}
 
@@ -97,13 +106,13 @@ bool pnes_initialize(void)
 	return true;
 
 cleanup:
-	if(pnes)
+	if(alloc)
 	{
 		if(pnes->exec)
 		{
 			pheap_destory(pnes->exec);
 		}
-		free(pnes);
+		pheap_destory(alloc);
 	}
 	return false;
 }
@@ -398,7 +407,7 @@ bool pnes_jit_run_frame(void)
 		}
 		else if(JIT_EXIT_INTERRUPT == rc)
 		{
-			printf("INT at 0x%04X (%ld)...\n", pnes->pc, pnes->cpuclk);
+			printf("INT at 0x%04X (%lld)...\n", pnes->pc, pnes->cpuclk);
 			ppu_raise_nmi();
 			break;
 		}

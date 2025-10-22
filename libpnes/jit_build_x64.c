@@ -482,6 +482,12 @@ static void emit_mov_r32_i32(u8 dst, u32 imm)
 	emit_u32(imm);
 }
 
+static void emit_mov_m16_i16(const rm_operand_t *rm, u16 imm)
+{
+	emit_u8(0x66);
+	emit_enc_op(0xC7, 0, rm, imm, EMIT_IMM16 | EMIT_MEM);
+}
+
 static u32 len_mov_r32_i32(u8 dst, u32 imm)
 {
 	(void)imm;
@@ -1721,7 +1727,7 @@ static bool write_op_ret(const instruction_t *p)
 	create_rm_bid(rm, pnes_reg, sp_reg, pnes_offsetof(pnes_state_t, ram) + 0x100);
 
 	emit_inc_r8(sp_reg);
-	emit_movzx_r64_m8(transfer_reg, &rm);
+	emit_movzx_r32_m8(transfer_reg, &rm);
 	emit_inc_r8(sp_reg);
 	emit_movzx_r32_m8(clobber0_reg, &rm);
 	emit_shl_r32_i8(clobber0_reg, 8);
@@ -1949,6 +1955,13 @@ jit_page_t *jit_assemble_block(block_t *b)
 	{
 		bool rc = true;
 		u32 cycle_exit = 0;
+
+		if(p->flags & JIT_IFLAG_DONT_ASSEMBLE)
+		{
+			++p;
+			continue;
+		}
+
 		pnes->interpreted_instructions += 1;
 
 		if(pnes->emitter.error)
@@ -1957,6 +1970,10 @@ jit_page_t *jit_assemble_block(block_t *b)
 		}
 
 		p->emit_offset = emit_current_offset();
+		//if(p->org_addr == 0x8000)
+		//{
+		//	emit_u8(0xcc);
+		//}
 
 		switch(p->operation)
 		{

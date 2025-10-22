@@ -141,8 +141,9 @@ jit_exit_int_reason:
 		jmp jit_exit
 
 jit_find_branch:
-		cmp dword [pnes_reg + pnes_state_t.intclk], 0
-		jle jit_exit_int_reason
+		; todo do we need this??
+		; cmp dword [pnes_reg + pnes_state_t.intclk], 0
+		; jle jit_exit_int_reason
 		mov eax, transfer_reg32
 		sub eax, ROM_SIZE
 		; TODO XXX This explodes on ram access, why are we trying to translate ram?

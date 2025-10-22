@@ -7,9 +7,9 @@
 
 static const char *op_to_name[] =
 {
-	"CFL", "SFL", "MOV", "CMP", "ADD", "NOP", "ADC", "SBC",
+	"CFL", "SFL", "LD ", "STR", "CMP", "ADD", "NOP", "ADC", "SBC",
 	"AND", "XOR", "OR ", "ASL", "LSR", "ROL", "ROR", "PSH",
-	"POP", "BIT", "RET", "JMP", "CCE"
+	"POP", "BIT", "RET", "JCC", "JND", "CCE", "INF", "CYC", "CCY"
 };
 
 static const char *oper_to_name[] =
@@ -74,6 +74,24 @@ void dump_block(const block_t *b)
 			}
 #endif
 			printf_cols(7, "%s:%s:%02X", oper_to_name[reg], state_to_name[r->state], r->value);
+		}
+
+		if (inst->flags)
+		{
+			printf(" ; ");
+
+			if (inst->flags & JIT_IFLAG_BRANCH_TARGET)
+			{
+				printf(" TARGET ");
+			}
+			if (inst->flags & JIT_IFLAG_COMPOSITE)
+			{
+				printf(" COMP ");
+			}
+			if (inst->flags & JIT_IFLAG_DONT_ASSEMBLE)
+			{
+				printf(" NO_ASS");
+			}
 		}
 #ifndef PNES_WIN
 		printf("\x1b[0m\n");
@@ -184,12 +202,12 @@ static block_t *ensure_free_instruction(block_t **block)
 	return *block;
 }
 
-static void add_instruction(block_t **block, il_op_t op,
+static void add_instruction_with_flags(block_t** block, il_op_t op,
 	il_oper_type_t dst_type, u32 dst, il_oper_type_t src_type, u32 src,
-	const decode_t *d, const il_cpustate_t *cs)
+	const decode_t* d, const il_cpustate_t* cs, u8 flags)
 {
-	instruction_t *p;
-	block_t *b = ensure_free_instruction(block);
+	instruction_t* p;
+	block_t* b = ensure_free_instruction(block);
 
 	p = b->instr + b->num_instr;
 
@@ -201,12 +219,22 @@ static void add_instruction(block_t **block, il_op_t op,
 	p->operand[1].value = src;
 	p->org_op = (d ? d->op : NULL);
 	p->commit_flags = d->op->wflags;
-	p->flags = 0;
+	p->flags = flags;
 	p->emit_offset = 0;
 	memcpy(&p->state, cs, sizeof(p->state));
 
 	++b->num_instr;
 }
+
+static void add_instruction(block_t **block, il_op_t op,
+	il_oper_type_t dst_type, u32 dst, il_oper_type_t src_type, u32 src,
+	const decode_t *d, const il_cpustate_t *cs)
+{
+	add_instruction_with_flags(block, op, dst_type, dst, src_type, src, d, cs, 0);
+}
+
+#define set_flags_on_last(block, flg) \
+	b->instr[b->num_instr - 1].flags |= flg
 
 static void insert_instruction(block_t **block, u32 index, il_op_t op,
 	il_oper_type_t dst_type, u32 dst, il_oper_type_t src_type, u32 src,
@@ -581,10 +609,56 @@ static bool add_jmp_instruction(block_t **b, u16 *inline_addr, il_cpustate_t *cs
 	return true;
 }
 
+static bool try_trivial_merge(instruction_t *a, instruction_t *b)
+{
+	switch (a->operation)
+	{
+	case op_add:
+	case op_asl:
+	case op_lsr:
+	case op_rol:
+	case op_ror:
+		break;
+	default:
+		return false;
+	}
+
+	il_operand_t *adst = a->operand + 0;
+	il_operand_t *asrc = a->operand + 1;
+
+	if(asrc->type != il_oper_imm)
+	{
+		return false;
+	}
+
+	il_operand_t *bdst = b->operand + 0;
+	il_operand_t *bsrc = b->operand + 1;
+
+	if (a->operation == b->operation
+		&& adst->type == bdst->type && adst->value == bdst->value
+		&& asrc->type == bsrc->type
+		&& a->flags == b->flags)
+	{
+		if ((asrc->immidiate & 0x80) != ((asrc->immidiate + bsrc->immidiate) & 0x80))
+		{
+			return false;
+		}
+		asrc->immidiate += bsrc->immidiate;
+		a->commit_flags |= b->commit_flags;
+
+		b->flags |= JIT_IFLAG_DONT_ASSEMBLE;
+
+		return true;
+	}
+
+	return false;
+}
+
 static block_t *optimize_block(block_t *b)
 {
 	block_t *opt = create_block(b->addr);
 	instruction_t *it;
+	instruction_t * const last_inst = b->instr + (b->num_instr - 1);
 
 	// u8 unsaved_regs = 0;
 	u8 unsaved_flags = PNES_FLAG_N | PNES_FLAG_V | PNES_FLAG_Z | PNES_FLAG_C;
@@ -594,7 +668,7 @@ static block_t *optimize_block(block_t *b)
 	//
 	// Figure out what flags we have to keep, and what flags can be omitted.
 	//
-	for(it = b->instr + (b->num_instr - 1); it >= b->instr; --it)
+	for(it = last_inst; it >= b->instr; --it)
 	{
 		if(it->org_op)
 		{
@@ -604,15 +678,27 @@ static block_t *optimize_block(block_t *b)
 			unsaved_flags |= it->org_op->rflags;
 		}
 	}
-	/*
 	//
-	// Remove/combine opcodes
+	// Merge trivial neighbours.
 	//
-	for(it = b->instr + (b->num_instr - 1); it >= b->instr; --it)
+	it = b->instr;
+	while(it < last_inst)
 	{
+		instruction_t* next = (it + 1);
 
+		if (next->flags & JIT_IFLAG_BRANCH_TARGET)
+		{
+			++it;
+			continue;
+		}
+
+		while(try_trivial_merge(it, next))
+		{
+			next = next + 1;
+		}
+
+		it = next;
 	}
-	*/
 	return opt;
 }
 
@@ -667,6 +753,11 @@ static u32 add_next_cycles_op(block_t **block, u32 index)
 	for(u32 n = (index + 1); n < b->num_instr; ++n)
 	{
 		const instruction_t *next = (b->instr + n);
+
+		if (next->flags & JIT_IFLAG_COMPOSITE)
+		{
+			continue;
+		}
 
 		if(next->flags & JIT_IFLAG_BRANCH_TARGET)
 		{
@@ -752,6 +843,7 @@ static jit_page_t *translate_at(u16 addr)
 			pnes_errorf("Unable to translate at %04x:%04X\n", pnes->addr_to_bank_id[addr >> PAGE_SHIFT], addr);
 			goto cleanup;
 		}
+
 		//
 		// TODO XXX : Make sure the instruction starts and end in the same bank
 		//
@@ -851,11 +943,12 @@ static jit_page_t *translate_at(u16 addr)
 
 			case mnem_jsr:
 				add_instruction(&b, op_push, il_oper_none, 0, il_oper_imm, (addr + 2) >> 8, &d, &cs);
-				add_instruction(&b, op_push, il_oper_none, 0, il_oper_imm, (addr + 2) & 0xFF, &d, &cs);
+				add_instruction_with_flags(&b, op_push, il_oper_none, 0, il_oper_imm, (addr + 2) & 0xFF, &d, &cs, JIT_IFLAG_COMPOSITE);
 				if(!add_jmp_instruction(&b, &addr, &cs, &d))
 				{
 					continue;
 				}
+				set_flags_on_last(b, JIT_IFLAG_COMPOSITE);
 				goto end_of_block;
 			
 			case mnem_rts:
@@ -873,16 +966,16 @@ static jit_page_t *translate_at(u16 addr)
 				brk_addr = pnes_read_u16(0xFFFE);
 				// BRK actually increments by 2.
 				add_instruction(&b, op_push, il_oper_none, 0, il_oper_imm, (addr + 2) >> 8, &d, &cs);
-				add_instruction(&b, op_push, il_oper_none, 0, il_oper_imm, (addr + 2) & 0xFF, &d, &cs);
-				add_instruction(&b, op_push, il_oper_none, 0, il_oper_p, 0, &d, &cs);
+				add_instruction_with_flags(&b, op_push, il_oper_none, 0, il_oper_imm, (addr + 2) & 0xFF, &d, &cs, JIT_IFLAG_COMPOSITE);
+				add_instruction_with_flags(&b, op_push, il_oper_none, 0, il_oper_p, 0, &d, &cs, JIT_IFLAG_COMPOSITE);
 				add_set_flag_instruction(&b, &cs, &d, il_oper_flag_i);
-
-				add_instruction(&b, op_jmpend, il_oper_jmp, brk_addr, il_oper_none, 0, &d, &cs);
+				set_flags_on_last(b, JIT_IFLAG_COMPOSITE);
+				add_instruction_with_flags(&b, op_jmpend, il_oper_jmp, brk_addr, il_oper_none, 0, &d, &cs, JIT_IFLAG_COMPOSITE);
 			}
 			goto end_of_block;
 			case mnem_rti:
 				add_instruction(&b, op_pop, il_oper_p, 0, il_oper_none, 0, &d, &cs);
-				add_instruction(&b, op_ret, il_oper_imm, 0, il_oper_none, 0, &d, &cs);
+				add_instruction_with_flags(&b, op_ret, il_oper_imm, 0, il_oper_none, 0, &d, &cs, JIT_IFLAG_COMPOSITE);
 				goto end_of_block;
 			case mnem_bcc:
 			case mnem_bcs:
@@ -945,21 +1038,31 @@ static jit_page_t *translate_at(u16 addr)
 	}
 end_of_block:
 
-	pnes_logf("End of block!\n");
 	//
 	// Successfully found the entire block, JIT it!
 	//
 #ifdef PNES_DEBUG
-	// dump_block(b);
+	pnes_logf("---  PRE optimization ---\n");
+	dump_block(b);
 #endif
 
 	insert_cycle_counts(&b);
 
+	// todo xxx this return value is not used. its done inplace.
 	if(NULL == (optimized = optimize_block(b)))
 	{
 		pnes_errorf("Optimizer failed...\n");
 		goto cleanup;
 	}
+
+#ifdef PNES_DEBUG
+	pnes_logf("--- POST optimization ---\n");
+	dump_block(b);
+	pnes_logf("-------------------------\n\n");
+#endif
+
+	// getchar();
+
 	// 
 	page = jit_assemble_block(b);
 cleanup:

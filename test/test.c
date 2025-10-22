@@ -114,6 +114,7 @@ static int test_dt()
 		u32 ret = jit_exec();
 		if(JIT_EXIT_INFINITE_LOOP == ret)
 		{
+			printf("Infinite loop at: 0x%04X\n", pnes->pc);
 			break;
 		}
 		else if(JIT_EXIT_INTERRUPT == ret)
@@ -145,7 +146,7 @@ int run_tests()
 		return 123;
 	}
 
-	if(!pnes_initialize())
+	if(!pnes_initialize(NULL, NULL))
 	{
 		pnes_errorf("No emu :(\n");
 		return 666;
@@ -163,10 +164,13 @@ int run_tests()
 	emu_power();
 	memcpy(pnes->rom, test_image + 0x8000, test_size - 0x8000);
 
+	// printf("Press for fisk...\n");
+	// getchar();
+
 	printf("Starting emulator tests...\n");
 
 	u32 start = GetTickCount();
-#if 1
+#if 0
 	for(int i = 0; i < 16; ++i)
 	{
 		memcpy(pnes->ram, test_image, 0x400);
@@ -191,8 +195,6 @@ int run_tests()
 		return 123;
 	}
 	printf("Dynamic translation took: %d ms\n", GetTickCount() - start);
-	printf("Press for fisk...\n");
-	getchar();
 	printf("Starting DT tests...\n");
 	start = GetTickCount();
 	for(int i = 0; i < 16; ++i)
