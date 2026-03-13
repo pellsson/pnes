@@ -946,6 +946,7 @@ static jit_page_t *translate_at(u16 addr)
 				add_instruction_with_flags(&b, op_push, il_oper_none, 0, il_oper_imm, (addr + 2) & 0xFF, &d, &cs, JIT_IFLAG_COMPOSITE);
 				if(!add_jmp_instruction(&b, &addr, &cs, &d))
 				{
+					pnes_logf("Inlined JSR...\n");
 					continue;
 				}
 				set_flags_on_last(b, JIT_IFLAG_COMPOSITE);

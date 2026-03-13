@@ -637,13 +637,16 @@ int main(int argc, const char *argv[])
 
     if(!gui)
     {
+#if 0
+        printf("Press something to gogo %p...\n", pnes->ram + 0x86);
+        getchar();
 
         if(gogo)
         {
             // rom is unsafe here, but whatever.
             for_each_cpu(gogo_bajs, (void *)rom);
         }
-
+#endif
         uint64_t next_fps = get_ms() + 1000;
         for(;;)
         {
