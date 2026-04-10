@@ -188,6 +188,7 @@ static void resolve_pending_patches(u16 nes_addr)
 #define rdx 2
 #define rbx 3
 #define rsp 4
+#define rbp 5
 #define rsi 6
 #define rdi 7
 
@@ -2128,12 +2129,7 @@ static bool write_op_cycles(const instruction_t *p, u32 exit_to)
 		pnes_fatal("Broken operand type clocks\n");
 	}
 
-	rm_operand_t rm;
-
-	// set_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, cpuclk));
-	// emit_add_m64_i32(&rm, operand->value);
-	set_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, intclk));
-	emit_sub_m32_i32(&rm, operand->value);
+	emit_sub_r32_i32(rbp, operand->value);
 
 	pnes->valid_flags = 0;
 
