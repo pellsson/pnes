@@ -3,8 +3,182 @@
 #include "gen_lookups.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 #include "jit_emit.h"
+
+//
+// Block chaining — direct jcc/jmp between compiled blocks instead of
+// going through jit_find_branch dispatcher each time.
+//
+
+//
+// Build-time context for block chaining. Lives on the stack of
+// jit_assemble_block — one block can have at most one exit, which
+// produces at most 2 rel32 fixups (jcc + jmp) or 1 deferred patch.
+//
+typedef struct jit_chain_ctx
+{
+	// rel32 fixups applied after emit_finish_block
+	struct { u32 offset; u8 *target; } fixups[2];
+	u32 num_fixups;
+
+	// deferred backpatch (unlinked epilogue that needs patching later)
+	u32 deferred_epilogue_offset;
+	u16 deferred_taken;
+	u16 deferred_fallthrough;
+	u8 deferred_cc;
+	u8 deferred_epilogue_size;
+	u8 deferred_is_conditional;
+	u8 has_deferred;
+}
+jit_chain_ctx_t;
+
+static void chain_add_fixup(jit_chain_ctx_t *ctx, u32 offset, u8 *target)
+{
+	pnes_trap_assert(ctx->num_fixups < 2, "Too many chain fixups");
+	ctx->fixups[ctx->num_fixups].offset = offset;
+	ctx->fixups[ctx->num_fixups].target = target;
+	++ctx->num_fixups;
+}
+
+static u8 *get_block_entrypoint(u16 addr)
+{
+	if(addr < ROM_BASE)
+	{
+		return NULL;
+	}
+
+	jit_page_t *page = pnes->jit_pages + JIT_INDEX(addr);
+	return page->entrypoint;
+}
+
+//
+// Backpatch registry — simple growable array. Scanned linearly when a new
+// block is compiled. Only runs at translation time, never in the hot path.
+//
+
+typedef struct jit_patch_site
+{
+	u8 *epilogue_addr;
+	u16 taken_addr;
+	u16 fallthrough_addr;
+	u8 cc;
+	u8 epilogue_size;
+	u8 is_conditional;
+}
+jit_patch_site_t;
+
+typedef struct jit_patch_list
+{
+	jit_patch_site_t *entries;
+	u32 count;
+	u32 capacity;
+}
+jit_patch_list_t;
+
+static jit_patch_list_t *get_patch_list(void)
+{
+	if(pnes_unlikely(!pnes->jit_patch_table))
+	{
+		pnes->jit_patch_table = calloc(1, sizeof(jit_patch_list_t));
+	}
+
+	return (jit_patch_list_t *)pnes->jit_patch_table;
+}
+
+static void add_pending_patch(jit_patch_site_t *site)
+{
+	jit_patch_list_t *l = get_patch_list();
+
+	if(l->count == l->capacity)
+	{
+		l->capacity = l->capacity ? l->capacity * 2 : 64;
+		l->entries = realloc(l->entries, l->capacity * sizeof(jit_patch_site_t));
+	}
+
+	l->entries[l->count++] = *site;
+}
+
+static void patch_write_rel32(u8 *site, u8 *target)
+{
+	s64 rel64 = (s64)(target - (site + 4));
+	pnes_trap_assert(rel64 >= INT32_MIN && rel64 <= INT32_MAX,
+		"Block chain target out of rel32 range");
+	s32 rel = (s32)rel64;
+	memcpy(site, &rel, 4);
+}
+
+static void apply_patch(jit_patch_site_t *p, u8 *taken_ep, u8 *fallthrough_ep)
+{
+	u8 *ep = p->epilogue_addr;
+
+	if(p->is_conditional)
+	{
+		ep[0] = 0x0F;
+		ep[1] = 0x80 | p->cc;
+		patch_write_rel32(ep + 2, taken_ep);
+
+		ep[6] = 0xE9;
+		patch_write_rel32(ep + 7, fallthrough_ep);
+
+		memset(ep + 11, 0x90, p->epilogue_size - 11);
+	}
+	else
+	{
+		ep[0] = 0xE9;
+		patch_write_rel32(ep + 1, taken_ep);
+
+		memset(ep + 5, 0x90, p->epilogue_size - 5);
+	}
+}
+
+static void resolve_pending_patches(u16 nes_addr)
+{
+	jit_patch_list_t *l = get_patch_list();
+
+	for(u32 i = 0; i < l->count; )
+	{
+		jit_patch_site_t *p = &l->entries[i];
+
+		if(p->taken_addr != nes_addr && p->fallthrough_addr != nes_addr)
+		{
+			++i;
+			continue;
+		}
+
+		u8 *taken_ep = get_block_entrypoint(p->taken_addr);
+		u8 *fallthrough_ep = p->is_conditional
+			? get_block_entrypoint(p->fallthrough_addr)
+			: NULL;
+
+		bool resolved = false;
+
+		if(!p->is_conditional && taken_ep)
+		{
+			pnes_logf("Backpatch JMP: -> $%04X\n", p->taken_addr);
+			apply_patch(p, taken_ep, NULL);
+			resolved = true;
+		}
+		else if(p->is_conditional && taken_ep && fallthrough_ep)
+		{
+			pnes_logf("Backpatch BCC: -> $%04X / $%04X\n",
+				p->taken_addr, p->fallthrough_addr);
+			apply_patch(p, taken_ep, fallthrough_ep);
+			resolved = true;
+		}
+
+		if(resolved)
+		{
+			// Swap-remove
+			l->entries[i] = l->entries[--l->count];
+		}
+		else
+		{
+			++i;
+		}
+	}
+}
 
 #define is_gpr(x) ((x) >= il_oper_a && (x) <= il_oper_y)
 #define is_gpr_or_sp(x) ((x) >= il_oper_a && (x) <= il_oper_sp)
@@ -1534,7 +1708,7 @@ extern void bcc_epilogue_bvs(void);
 
 extern const u32 bcc_epilogue_size;
 
-static bool write_cc_end(const instruction_t *p)
+static bool write_cc_end(const instruction_t *p, jit_chain_ctx_t *ctx)
 {
 	const u8 *code;
 	u8 buf[0x200];
@@ -1590,15 +1764,15 @@ static bool write_cc_end(const instruction_t *p)
 			default: return false;
 		}
 	}
-	
+
+	// Extract the x86 cc nibble from the cmov template (0x0F 0x4X -> X).
+	u8 cc = code[11] & 0x0F;
+
 	if(p->operand->addr == p->org_addr)
 	{
 		//
 		// Conditional branch to self — emit a conditional infinite loop exit.
-		// Extract condition code from the cmov template byte (0x0F 0x4X -> X).
 		//
-		u8 cc = code[11] & 0x0F;
-
 		create_rm_bd(rm_fb, pnes_reg, pnes_offsetof(pnes_state_t, jit_find_branch));
 		u8 skip = 5 + (u8)len_jmp_m64(&rm_fb);
 
@@ -1616,6 +1790,42 @@ static bool write_cc_end(const instruction_t *p)
 		return true;
 	}
 
+	u16 taken_addr = p->operand->addr;
+	u16 fallthrough_addr = p->org_addr + 2;
+
+	//
+	// Block chaining: if both targets are already compiled, emit direct
+	// jcc rel32 + jmp rel32 instead of going through the dispatcher.
+	//
+	{
+		u8 *taken_ep = get_block_entrypoint(taken_addr);
+		u8 *fallthrough_ep = get_block_entrypoint(fallthrough_addr);
+
+		if(taken_ep && fallthrough_ep)
+		{
+			pnes_logf("Chain BCC: $%04X -> $%04X / $%04X\n",
+				p->org_addr, taken_addr, fallthrough_addr);
+
+			u32 jcc_off = emit_current_offset();
+			emit_u8(0x0F);
+			emit_u8(0x80 | cc);
+			emit_u32(0);
+			chain_add_fixup(ctx, jcc_off + 2, taken_ep);
+
+			u32 jmp_off = emit_current_offset();
+			emit_u8(0xE9);
+			emit_u32(0);
+			chain_add_fixup(ctx, jmp_off + 1, fallthrough_ep);
+
+			return true;
+		}
+	}
+
+	//
+	// Unlinked epilogue — record as deferred backpatch.
+	//
+	u32 epilogue_off = emit_current_offset();
+
 	memcpy(buf, code, bcc_epilogue_size);
 
 	u32 *branch_taken = (u32 *)(buf + 1);
@@ -1624,10 +1834,18 @@ static bool write_cc_end(const instruction_t *p)
 	pnes_trap_assert(*branch_taken == 0xB00BFACE, "bcc template - first marker missing");
 	pnes_trap_assert(*branch_skipped == 0xB00BFACE, "bcc template - second marker missing");
 
-	*branch_taken = p->operand->addr;
-	*branch_skipped = p->org_addr + 2;
+	*branch_taken = taken_addr;
+	*branch_skipped = fallthrough_addr;
 
 	emit_bytes(buf, bcc_epilogue_size);
+
+	ctx->has_deferred = 1;
+	ctx->deferred_epilogue_offset = epilogue_off;
+	ctx->deferred_taken = taken_addr;
+	ctx->deferred_fallthrough = fallthrough_addr;
+	ctx->deferred_cc = cc;
+	ctx->deferred_epilogue_size = (u8)bcc_epilogue_size;
+	ctx->deferred_is_conditional = 1;
 
 	return true;
 }
@@ -1725,7 +1943,7 @@ static bool write_op_pop(const instruction_t *p)
 void jmp_epilogue(void);
 extern uint32_t jmp_epilogue_size;
 
-static bool write_op_jmp(const instruction_t *p)
+static bool write_op_jmp(const instruction_t *p, jit_chain_ctx_t *ctx)
 {
 	const il_operand_t * const dst = p->operand;
 
@@ -1759,9 +1977,34 @@ static bool write_op_jmp(const instruction_t *p)
 	}
 	else if(il_oper_jmp == dst->type)
 	{
-		// Ungodly...
-		emit_mov_r64_i64(transfer_reg, dst->addr);
-		emit_bytes((const void *)jmp_epilogue, jmp_epilogue_size);
+		u8 *target_ep = get_block_entrypoint(dst->addr);
+
+		if(target_ep)
+		{
+			pnes_logf("Chain JMP: $%04X -> $%04X\n",
+				p->org_addr, dst->addr);
+
+			u32 jmp_off = emit_current_offset();
+			emit_u8(0xE9);
+			emit_u32(0);
+			chain_add_fixup(ctx, jmp_off + 1, target_ep);
+		}
+		else
+		{
+			// Unlinked — register for backpatching.
+			u32 epilogue_off = emit_current_offset();
+
+			emit_mov_r64_i64(transfer_reg, dst->addr);
+			emit_bytes((const void *)jmp_epilogue, jmp_epilogue_size);
+
+			ctx->has_deferred = 1;
+			ctx->deferred_epilogue_offset = epilogue_off;
+			ctx->deferred_taken = dst->addr;
+			ctx->deferred_fallthrough = 0;
+			ctx->deferred_cc = 0;
+			ctx->deferred_epilogue_size = (u8)(emit_current_offset() - epilogue_off);
+			ctx->deferred_is_conditional = 0;
+		}
 	}
 	else
 	{
@@ -1992,6 +2235,8 @@ jit_page_t *jit_assemble_block(block_t *b)
 	u32 ep_offset;
 	u32 cycle_exit_len = len_cond_cycle_exit();
 
+	jit_chain_ctx_t chain_ctx = {0};
+
 	pnes_trap_assert(0 != b->num_instr, "Nah?? Or?? Wat???");
 
 	emit_new_block();
@@ -2097,10 +2342,10 @@ jit_page_t *jit_assemble_block(block_t *b)
 				rc = write_op_ret(p);
 				break;
 			case op_jmpend:
-				rc = write_op_jmp(p);
+				rc = write_op_jmp(p, &chain_ctx);
 				break;
 			case op_ccend:
-				rc = write_cc_end(p);
+				rc = write_cc_end(p, &chain_ctx);
 				break;
 			case op_inf:
 				rc = write_op_inf(p);
@@ -2121,7 +2366,32 @@ jit_page_t *jit_assemble_block(block_t *b)
 	}
 
 	u8 *allocation = emit_finish_block(NULL);
-	return insert_jit_block(b, allocation, allocation + ep_offset);
+
+	// Apply compile-time chain fixups now that the final address is known.
+	for(u32 f = 0; f < chain_ctx.num_fixups; ++f)
+	{
+		patch_write_rel32(allocation + chain_ctx.fixups[f].offset,
+			chain_ctx.fixups[f].target);
+	}
+
+	// Register deferred backpatch if we emitted an unlinked epilogue.
+	if(chain_ctx.has_deferred)
+	{
+		jit_patch_site_t site;
+		site.epilogue_addr = allocation + chain_ctx.deferred_epilogue_offset;
+		site.taken_addr = chain_ctx.deferred_taken;
+		site.fallthrough_addr = chain_ctx.deferred_fallthrough;
+		site.cc = chain_ctx.deferred_cc;
+		site.epilogue_size = chain_ctx.deferred_epilogue_size;
+		site.is_conditional = chain_ctx.deferred_is_conditional;
+		add_pending_patch(&site);
+	}
+
+	jit_page_t *page = insert_jit_block(b, allocation, allocation + ep_offset);
+
+	resolve_pending_patches(b->addr);
+
+	return page;
 }
 
 

@@ -122,5 +122,6 @@ PNES_STRUCT_START(pnes_state)
 	PNES_STRUCT_V_N(u8, rom, MAX_BANKS * ROM_SIZE)
 	PNES_STRUCT_V_N(u8, chr, CHR_MAX_BANKS * CHR_PAGE_SIZE)
 	PNES_STRUCT_V_N(jit_page_t, jit_pages, MAX_BANKS * ROM_SIZE)
+	PNES_STRUCT_P(void, jit_patch_table)
 PNES_STRUCT_END(pnes_state_t)
 
