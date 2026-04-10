@@ -84,7 +84,7 @@ static void for_each_cpu(thread_entrypoint ep, void *arg)
 
 #elif defined(PNES_WIN)
 
-typedef u32 (*start_addr)(void *);
+typedef void *(*start_addr)(void *);
 
 typedef struct _SYSTEM_INFO {
   union {
@@ -147,7 +147,7 @@ typedef struct thread_ctx
 }
 thread_ctx_t;
 
-static uint32_t thread_trampoline(void *param)
+static void *thread_trampoline(void *param)
 {
     GROUP_AFFINITY affinity = {0};
     thread_ctx_t *ctx = param;
@@ -163,7 +163,7 @@ static uint32_t thread_trampoline(void *param)
     
     free(ctx);
 
-    return ep(cpu_id, arg);
+    return (void *)(uintptr_t)ep(cpu_id, arg);
 }
 
 static void for_each_cpu(thread_entrypoint ep, void *arg)
@@ -605,7 +605,7 @@ static void *gogo_worker(void *arg)
         lock_inc64(gogo_frames);
     }
 
-    return NULL;
+    // return NULL;
 }
 
 static int get_num_cpus(void)
@@ -613,7 +613,13 @@ static int get_num_cpus(void)
 #ifdef PNES_LNX
     return (int)sysconf(_SC_NPROCESSORS_ONLN);
 #else
-    return 1;
+    uint32_t total = 0;
+    uint16_t group_count = GetActiveProcessorGroupCount();
+    for (uint16_t group = 0; group < group_count; group++)
+    {
+        total += GetActiveProcessorCount(group);
+    }
+    return (int)total;
 #endif
 }
 
@@ -740,13 +746,13 @@ int main(int argc, const char *argv[])
     if(bench_seconds > 0)
     {
         run_bench(rom);
-        return 0;
+        // return 0;
     }
 
     if(gogo)
     {
         run_gogo(rom);
-        return 0;
+        // return 0;
     }
 
     if(!pnes_initialize(NULL, NULL))
