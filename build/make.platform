@@ -46,7 +46,7 @@ else
 define make_path
 $(1)
 endef
-	DEFINES+=PNES_LNX PNES_X64
+	DEFINES+=_GNU_SOURCE PNES_LNX PNES_X64
 	# Target names
 	LIBPNES=libpnes.a
 	TESTBIN=test

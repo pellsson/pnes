@@ -768,7 +768,7 @@ static void reg_commit_flags(u8 reg, u8 flags)
 	{
 		if((PNES_FLAG_N | PNES_FLAG_Z) != (pnes->valid_flags & (PNES_FLAG_N | PNES_FLAG_Z)))
 		{
-			emit_or_r8_r8(reg, reg);
+			emit_test_r8_r8(reg, reg);
 			pnes->valid_flags = PNES_FLAG_N | PNES_FLAG_Z;
 		}
 
@@ -789,7 +789,7 @@ static void mem_commit_flags(const rm_operand_t *rm, u8 flags)
 	{
 		if((PNES_FLAG_N | PNES_FLAG_Z) != (pnes->valid_flags & (PNES_FLAG_N | PNES_FLAG_Z)))
 		{
-			emit_cmp_m8_i8(rm, 0);
+			emit_test_m8_i8(rm, 0xFF);
 			pnes->valid_flags = PNES_FLAG_N | PNES_FLAG_Z;
 		}
 
@@ -1262,6 +1262,11 @@ static void add_c_valid(void)
 	pnes->valid_flags |= PNES_FLAG_C;
 }
 
+static void set_nzv_valid(void)
+{
+	pnes->valid_flags = (PNES_FLAG_V | PNES_FLAG_N | PNES_FLAG_Z);
+}
+
 static void set_all_valid(void)
 {
 	pnes->valid_flags = PNES_FLAG_V | PNES_FLAG_C | PNES_FLAG_N | PNES_FLAG_Z;
@@ -1333,8 +1338,15 @@ static bool write_op_add(const instruction_t *p)
 
 static void after_cmp(void)
 {
-	emit_cmc();	// TODO XXX - only do this if we have to commit C?
-	set_cnz_valid();
+	if(pnes->hack_commit_flags & PNES_FLAG_C)
+	{
+		emit_cmc();
+		set_cnz_valid();
+	}
+	else
+	{
+		set_nz_valid();
+	}
 }
 
 static void cmp_io(const instruction_t *p, u8 arg)
@@ -1346,6 +1358,7 @@ static void cmp_io(const instruction_t *p, u8 arg)
 
 static bool write_op_cmp(const instruction_t *p)
 {
+	pnes->hack_commit_flags = p->commit_flags;
 	return encode_many(p, emit_cmp_r8_i8, emit_cmp_r8_r8, emit_cmp_r8_m8,
 		emit_cmp_m8_r8, emit_cmp_m8_i8, cmp_io, after_cmp);
 }
@@ -1372,7 +1385,7 @@ static bool write_op_adc(const instruction_t *p)
 		emit_adc_m8_r8, emit_adc_m8_i8, adc_io, set_all_valid);
 }
 
-#define _create_sbc(f, t0, t1) static void do_##f(t0 a, t1 b) { emit_cmc(); f(a, b); emit_cmc(); }
+#define _create_sbc(f, t0, t1) static void do_##f(t0 a, t1 b) { emit_cmc(); f(a, b); }
 #define create_sbc_a_a(f)  _create_sbc(f, u8, u8)
 #define create_sbc_a_rm(f)  _create_sbc(f, u8, const rm_operand_t *)
 #define create_sbc_rm_a(f)  _create_sbc(f, const rm_operand_t *, u8)
@@ -1383,6 +1396,19 @@ create_sbc_a_rm(emit_sbb_r8_m8);
 create_sbc_rm_a(emit_sbb_m8_r8);
 create_sbc_rm_a(emit_sbb_m8_i8);
 
+static void after_sbc(void)
+{
+	if(pnes->hack_commit_flags & PNES_FLAG_C)
+	{
+		emit_cmc();
+		set_all_valid();
+	}
+	else
+	{
+		set_nzv_valid();
+	}
+}
+
 static void sbc_io(const instruction_t *p, u8 arg)
 {
 	(void)arg;
@@ -1390,15 +1416,15 @@ static void sbc_io(const instruction_t *p, u8 arg)
 
 	emit_cmc();
 	emit_sbb_r8_r8(a_reg, rax);
-	emit_cmc();
-	set_all_valid();
+	after_sbc();
 	reg_commit_flags(a_reg, p->commit_flags);
 }
 
 static bool write_op_sbc(const instruction_t *p)
 {
-	return encode_many(p, do_emit_sbb_r8_i8, do_emit_sbb_r8_r8, do_emit_sbb_r8_m8, 
-		do_emit_sbb_m8_r8, do_emit_sbb_m8_i8, sbc_io, set_all_valid);
+	pnes->hack_commit_flags = p->commit_flags;
+	return encode_many(p, do_emit_sbb_r8_i8, do_emit_sbb_r8_r8, do_emit_sbb_r8_m8,
+		do_emit_sbb_m8_r8, do_emit_sbb_m8_i8, sbc_io, after_sbc);
 }
 
 static void and_io(const instruction_t *p, u8 arg)
@@ -1565,6 +1591,31 @@ static bool write_cc_end(const instruction_t *p)
 		}
 	}
 	
+	if(p->operand->addr == p->org_addr)
+	{
+		//
+		// Conditional branch to self — emit a conditional infinite loop exit.
+		// Extract condition code from the cmov template byte (0x0F 0x4X -> X).
+		//
+		u8 cc = code[11] & 0x0F;
+
+		create_rm_bd(rm_fb, pnes_reg, pnes_offsetof(pnes_state_t, jit_find_branch));
+		u8 skip = 5 + (u8)len_jmp_m64(&rm_fb);
+
+		emit_u8(0x70 + cc);
+		emit_u8(skip);
+
+		emit_mov_r32_i32(transfer_reg, p->org_addr + 2);
+		emit_jmp_m64(&rm_fb);
+
+		emit_mov_r32_i32(rax, JIT_EXIT_INFINITE_LOOP);
+		emit_mov_r32_i32(transfer_reg, p->org_addr);
+		create_rm_bd(rm_exit, pnes_reg, pnes_offsetof(pnes_state_t, jit_exit));
+		emit_jmp_m64(&rm_exit);
+
+		return true;
+	}
+
 	memcpy(buf, code, bcc_epilogue_size);
 
 	u32 *branch_taken = (u32 *)(buf + 1);
@@ -1573,7 +1624,7 @@ static bool write_cc_end(const instruction_t *p)
 	pnes_trap_assert(*branch_taken == 0xB00BFACE, "bcc template - first marker missing");
 	pnes_trap_assert(*branch_skipped == 0xB00BFACE, "bcc template - second marker missing");
 
-	*branch_taken = (p->operand->addr == p->org_addr) ? 0xFFFFFFFF : p->operand->addr;
+	*branch_taken = p->operand->addr;
 	*branch_skipped = p->org_addr + 2;
 
 	emit_bytes(buf, bcc_epilogue_size);
@@ -1784,9 +1835,7 @@ static void do_bit(u8 reg, const rm_operand_t *rm)
 	rm_operand_t rm_flag;
 
 	pnes_trap_assert(a_reg == reg, "must be a??");
-	//
-	// TODO XXX - Surely this garbage can be optimized significantly...?
-	//
+
 	if(pnes->hack_commit_flags & PNES_FLAG_Z)
 	{
 		set_rm_bd(rm_flag, pnes_reg, pnes_offsetof(pnes_state_t, Z));

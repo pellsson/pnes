@@ -123,6 +123,12 @@ void pnes_set_on_frame_callback(pnes_on_frame cb, void *context)
 	pnes->on_frame_context = context;
 }
 
+void pnes_set_pad(int pad, u8 buttons)
+{
+	if(0 == pad)
+		pnes->pad_input_0 = buttons;
+}
+
 void pnes_dump(void)
 {
 	u32 i = 0;
@@ -407,7 +413,7 @@ bool pnes_jit_run_frame(void)
 		}
 		else if(JIT_EXIT_INTERRUPT == rc)
 		{
-			printf("INT at 0x%04X (%lld)...\n", pnes->pc, pnes->cpuclk);
+			// printf("INT at 0x%04X (%lld)...\n", pnes->pc, pnes->cpuclk);
 			ppu_raise_nmi();
 			break;
 		}

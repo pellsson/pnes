@@ -654,13 +654,11 @@ static bool try_trivial_merge(instruction_t *a, instruction_t *b)
 	return false;
 }
 
-static block_t *optimize_block(block_t *b)
+static void optimize_block(block_t *b)
 {
-	block_t *opt = create_block(b->addr);
 	instruction_t *it;
 	instruction_t * const last_inst = b->instr + (b->num_instr - 1);
 
-	// u8 unsaved_regs = 0;
 	u8 unsaved_flags = PNES_FLAG_N | PNES_FLAG_V | PNES_FLAG_Z | PNES_FLAG_C;
 
 	pnes_trap_assert(0 != b->num_instr, "Empty block...?");
@@ -699,7 +697,6 @@ static block_t *optimize_block(block_t *b)
 
 		it = next;
 	}
-	return opt;
 }
 
 static instruction_t *get_instruction_from_addr(block_t *b, u16 addr)
@@ -765,7 +762,7 @@ static u32 add_next_cycles_op(block_t **block, u32 index)
 				cycles, il_oper_none, 0, org->org_addr, &cs);
 			return (n + 1);
 		}
-		
+
 		cycles += next->org_op->cycles;
 
 		if(op_jcc == next->operation)
@@ -826,7 +823,6 @@ static jit_page_t *translate_at(u16 addr)
 
 	jit_page_t *page = NULL;
 
-	block_t *optimized = NULL;
 	block_t *b = create_block(addr);
 
 	il_cpustate_t cs;
@@ -1049,12 +1045,7 @@ end_of_block:
 
 	insert_cycle_counts(&b);
 
-	// todo xxx this return value is not used. its done inplace.
-	if(NULL == (optimized = optimize_block(b)))
-	{
-		pnes_errorf("Optimizer failed...\n");
-		goto cleanup;
-	}
+	optimize_block(b);
 
 #ifdef PNES_DEBUG
 	pnes_logf("--- POST optimization ---\n");
@@ -1062,15 +1053,8 @@ end_of_block:
 	pnes_logf("-------------------------\n\n");
 #endif
 
-	// getchar();
-
-	// 
 	page = jit_assemble_block(b);
 cleanup:
-	if(optimized)
-	{
-		free(optimized);
-	}
 	if(b)
 	{
 		free(b);

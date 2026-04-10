@@ -3,12 +3,16 @@
 #include <ppu.h>
 
 #include <stdio.h>
+#include <stdlib.h>
 
 typedef int (*thread_entrypoint)(uint32_t cpu_id, void *param);
 
 #ifdef PNES_LNX
 #include <sys/time.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <pthread.h>
+#include <sched.h>
 
 extern __thread pnes_state_t *pnes;
 
@@ -26,6 +30,56 @@ typedef void *(*pt_ep)(void *);
 { \
     pthread_t bleed; \
     pthread_create(&bleed, 0, ((pt_ep)(void *)(addr)), (void *)arg); \
+}
+
+static void *alloc_numa(size_t n, int exec)
+{
+    int prot = PROT_READ | PROT_WRITE;
+    if (exec) prot |= PROT_EXEC;
+    return mmap(NULL, n, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+}
+
+static void numa_free(void *p, size_t n)
+{
+    munmap(p, n);
+}
+
+struct linux_thread_ctx {
+    uint32_t cpu_id;
+    thread_entrypoint ep;
+    void *arg;
+};
+
+static void *linux_thread_trampoline(void *p)
+{
+    struct linux_thread_ctx *ctx = (struct linux_thread_ctx *)p;
+    uint32_t cpu_id = ctx->cpu_id;
+    thread_entrypoint ep = ctx->ep;
+    void *arg = ctx->arg;
+    free(ctx);
+
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    CPU_SET(cpu_id, &cpuset);
+    pthread_setaffinity_np(pthread_self(), sizeof(cpuset), &cpuset);
+
+    ep(cpu_id, arg);
+    return NULL;
+}
+
+static void for_each_cpu(thread_entrypoint ep, void *arg)
+{
+    long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
+    for (uint32_t i = 0; i < (uint32_t)ncpus; i++)
+    {
+        struct linux_thread_ctx *ctx = malloc(sizeof(*ctx));
+        ctx->cpu_id = i;
+        ctx->ep = ep;
+        ctx->arg = arg;
+        pthread_t t;
+        pthread_create(&t, NULL, linux_thread_trampoline, ctx);
+        pthread_detach(t);
+    }
 }
 
 #elif defined(PNES_WIN)
@@ -162,11 +216,11 @@ static void numa_free(void *p, size_t n)
 
 #endif
 
-#define BACK_WIDTH      (PNES_NES_WIDTH * 2)
-#define BACK_HEIGHT     (PNES_NES_HEIGHT * 2)
+#define BACK_WIDTH      PNES_NES_WIDTH
+#define BACK_HEIGHT     PNES_NES_HEIGHT
 
-#define WINDOW_WIDTH    BACK_WIDTH
-#define WINDOW_HEIGHT   BACK_HEIGHT
+#define WINDOW_WIDTH    (PNES_NES_WIDTH * 2)
+#define WINDOW_HEIGHT   (PNES_NES_HEIGHT * 2)
 
 static u32 back[BACK_WIDTH * BACK_HEIGHT] = { 0 };
 
@@ -194,33 +248,10 @@ static const u32 nes_colors[] =
 
 static u64 nes_fps = 0;
 
-// ===== on_frame with sprites (8x8), honoring flips, priority, clipping =====
-
-// Mask bits (keep your existing ones; define left-8 bits if not present)
-#ifndef MASK_BACKGROUND
 #define MASK_BACKGROUND 0x08
-#endif
-#ifndef MASK_SPRITES
 #define MASK_SPRITES    0x10
-#endif
-#ifndef MASK_BG_LEFT8
 #define MASK_BG_LEFT8   0x02
-#endif
-#ifndef MASK_SPR_LEFT8
 #define MASK_SPR_LEFT8  0x04
-#endif
-
-typedef struct {
-    u8 nt_y;   // vertical nametable bit (0/1)
-    u8 cy;     // coarse Y (0..31)
-    u8 fy;     // fine  Y (0..7)
-} y_state_t;
-
-typedef struct {
-    u8 nt_x;   // horizontal nametable bit (0/1)
-    u8 cx;     // coarse X (0..31)
-    u8 fx;     // fine  X (0..7)
-} x_state_t;
 
 static pnes_inline u8 chr_read8(const pnes_state_t *inst, u16 addr)
 {
@@ -229,11 +260,10 @@ static pnes_inline u8 chr_read8(const pnes_state_t *inst, u16 addr)
 }
 
 static pnes_inline u16 ciram_index_for_nt_addr(const pnes_state_t *inst, u16 nt_addr)
-/* Map $2000-$2FFF to CIRAM[0..0x7FF] using cart mirroring. */
 {
     if (inst->mirroring == mirroring_vertical) {
         return (u16)(nt_addr & 0x07FF);
-    } else { // mirroring_horizontal
+    } else {
         return (u16)(((nt_addr >> 1) & 0x0400) + (nt_addr & 0x03FF));
     }
 }
@@ -243,10 +273,11 @@ static pnes_inline u8 nt_read8(const pnes_state_t *inst, u16 nt_addr)
     return inst->ppu.ciram[ ciram_index_for_nt_addr(inst, nt_addr) ];
 }
 
-// Your push-before-mutate model: pick earliest-future update for time 'clk'.
-// If we've passed all updates, use the live PPU.t / PPU.x (current).
-static pnes_inline void pick_scroll_prewrite(const pnes_state_t *inst, u64 clk,
-                                             u32 *io_next_u, ppu_addr_t *out_t, u32 *out_x)
+/* Resolve scroll state for a given master clock using the pre-write timeline.
+   Walks forward consuming updates that have already happened (clk >= update.clk),
+   then uses the next future update’s pre-write values, or falls back to live PPU.t/x. */
+static pnes_inline void resolve_scroll(const pnes_state_t *inst, u64 clk,
+                                       u32 *io_next_u, ppu_addr_t *out_t, u32 *out_x)
 {
     const u32 n = inst->ppu.num_t_updates;
     while (*io_next_u < n && clk >= inst->ppu.t_updates[*io_next_u].clk)
@@ -262,143 +293,160 @@ static pnes_inline void pick_scroll_prewrite(const pnes_state_t *inst, u64 clk,
     }
 }
 
-// Exact vertical stepping (PPU inc_y rules)
-static pnes_inline y_state_t ppu_advance_y(u8 nt_y0, u8 cy0, u8 fy0, u32 lines)
-{
-    y_state_t s = { (u8)(nt_y0 & 1), (u8)(cy0 & 31), (u8)(fy0 & 7) };
-    while (lines--) {
-        if (s.fy < 7) {
-            ++s.fy;
-        } else {
-            s.fy = 0;
-            if (s.cy == 29)      { s.cy = 0; s.nt_y ^= 1; }
-            else if (s.cy == 31) { s.cy = 0; } // no toggle at 31->0
-            else                 { ++s.cy; }
-        }
-    }
-    return s;
-}
-
-// Exact horizontal stepping (coarseX/fineX with NT bit toggle at 31->0)
-static pnes_inline x_state_t ppu_advance_x(u8 nt_x0, u8 cx0, u8 fx0, u32 add_pixels)
-{
-    x_state_t s;
-    const u32 xpix = (u32)fx0 + add_pixels;   // pixels advanced this scanline
-    s.fx = (u8)(xpix & 7);
-
-    u32 cx = (u32)cx0 + (xpix >> 3);
-    u8 nt_x = (u8)(nt_x0 & 1);
-
-    if (cx >= 32) {
-        cx   -= 32;
-        nt_x ^= 1;
-    }
-    s.cx = (u8)cx;
-    s.nt_x = nt_x;
-    return s;
-}
-
 static void on_frame(pnes_state_t *inst, void *context)
 {
     (void)context;
 
-    if (inst->ppu.ctrl & 0x40) {
-        pnes_fatal("Fix 16x16 sprites.\n"); // only 8x8 supported here
-    }
-
-    // Pattern table bases
     const u16 bg_base  = (inst->ppu.ctrl & 0x10) ? 0x1000 : 0x0000;
-    const u16 spr_base8   = (inst->ppu.ctrl & 0x08) ? 0x1000 : 0x0000; // 8x8 base
+    const u16 spr_base8 = (inst->ppu.ctrl & 0x08) ? 0x1000 : 0x0000;
+    const int sprite_8x16 = (inst->ppu.ctrl & 0x20) != 0;
 
-    // Visible area
-    const u32 VIS_W = 256;
-    const u32 VIS_H = 240;
+    const u8 show_bg     = (inst->ppu.mask & MASK_BACKGROUND) ? 1 : 0;
+    const u8 show_spr    = (inst->ppu.mask & MASK_SPRITES)    ? 1 : 0;
+    const u8 bg_left_on  = (inst->ppu.mask & MASK_BG_LEFT8)   ? 1 : 0;
+    const u8 spr_left_on = (inst->ppu.mask & MASK_SPR_LEFT8)  ? 1 : 0;
 
     const u64 frame_clk0 = inst->frame_start_clk;
+    const u32 bg_color = nes_colors[inst->ppu.palette[0]];
 
-    // $2001 mask flags
-    const u8 show_bg      = (inst->ppu.mask & MASK_BACKGROUND) ? 1 : 0;
-    const u8 show_spr     = (inst->ppu.mask & MASK_SPRITES)    ? 1 : 0;
-    const u8 bg_left_on   = (inst->ppu.mask & MASK_BG_LEFT8)   ? 1 : 0;
-    const u8 spr_left_on  = (inst->ppu.mask & MASK_SPR_LEFT8)  ? 1 : 0;
-
-    // Per-pixel "is background nonzero" (for sprite priority test)
     static u8 bg_opaque[256 * 240];
-    // We’ll fill this during BG pass.
 
-    // ===== Background pass (with scroll timeline) =====
-    u32 next_u = 0; // moving pointer into t_update timeline
+    /* ===== Precompute per-scanline scroll state =====
+       At most 16 scroll updates per frame. We resolve once per scanline
+       (at the start-of-scanline clock) instead of per pixel. */
+    typedef struct {
+        ppu_addr_t t;
+        u32 fine_x;
+    } scanline_scroll_t;
 
-    for (u32 sy = 0; sy < VIS_H; ++sy) {
-        for (u32 sx = 0; sx < VIS_W; ++sx) {
-            const u64 clk = frame_clk0 + (u64)PNES_PPU_TO_MASTER((u64)sx + (u64)sy * (u64)PPU_W);
-
-            ppu_addr_t t; u32 fine_x;
-            pick_scroll_prewrite(inst, clk, &next_u, &t, &fine_x);
-
-            // Compute exact scrolled X/Y at this pixel
-            const y_state_t y = ppu_advance_y((u8)((t.nt >> 1) & 1), (u8)t.cy, (u8)t.y, sy);
-            const x_state_t x = ppu_advance_x((u8)(t.nt & 1),        (u8)t.cx, (u8)fine_x, sx);
-
-            // Select nametable (XOR toggles)
-            const u8  nt_sel  = (u8)((y.nt_y << 1) | x.nt_x);
-            const u16 nt_base = (u16)(0x2000 + ((u16)nt_sel * 0x400));
-
-            // Tile coords within NT
-            const u32 nt_tx = x.cx;                  // 0..31
-            const u32 nt_ty = (u32)(y.cy % 30);      // 0..29
-
-            // Fetch tile index & attribute
-            const u16 nt_addr = (u16)(nt_base + nt_tx + nt_ty * 32);
-            const u8  tile_id = nt_read8(inst, nt_addr);
-
-            const u16 at_addr = (u16)(nt_base + 0x3C0 + (nt_tx >> 2) + (nt_ty >> 2) * 8);
-            const u8  at_byte = nt_read8(inst, at_addr);
-            const u32 at_shift = ( ((nt_tx & 2) >> 1) | (((nt_ty & 2) >> 1) << 1) ) << 1;
-            const u8  at_pal  = (u8)((at_byte >> at_shift) & 0x03);
-
-            // Pattern row (bg) & pixel bit
-            const u16 pat_row = (u16)(bg_base + (tile_id * 16) + y.fy);
-            const u8  lo = chr_read8(inst, pat_row);
-            const u8  hi = chr_read8(inst, (u16)(pat_row + 8));
-            const u8  bit = (u8)( ((lo >> (7 - x.fx)) & 1) | (((hi >> (7 - x.fx)) & 1) << 1) );
-
-            // Respect $2001 show BG + left-8 BG flags for opacity test
-            const u8 bg_visible_here = (show_bg && (bg_left_on || sx >= 8)) ? 1 : 0;
-
-            const u8 color_index = (bg_visible_here && bit)
-                ? inst->ppu.palette[(at_pal << 2) | bit]   // 1..3 from this BG palette
-                : inst->ppu.palette[0];                    // universal BG color when bit==0 or BG masked
-
-            bg_opaque[sx + sy * VIS_W] = (bg_visible_here && bit) ? 1 : 0;
-            back[sx + sy * BACK_WIDTH] = nes_colors[color_index];
+    scanline_scroll_t sl_scroll[240];
+    {
+        u32 next_u = 0;
+        for (u32 sy = 0; sy < 240; ++sy) {
+            const u64 clk = frame_clk0 + (u64)PNES_PPU_TO_MASTER((u64)sy * (u64)PPU_W);
+            resolve_scroll(inst, clk, &next_u, &sl_scroll[sy].t, &sl_scroll[sy].fine_x);
         }
     }
 
-    // ===== Sprite pass (OAM order, lowest index on top) =====
-    if (show_spr) {
-        const int sprite_8x16 = (inst->ppu.ctrl & 0x20) != 0;   // $2000: 8x16 mode
+    /* ===== Background pass: tile-based ===== */
+    for (u32 sy = 0; sy < 240; ++sy) {
+        u32 *row_back = back + sy * BACK_WIDTH;
+        u8 *row_opaque = bg_opaque + sy * 256;
 
-        // Draw 63..0 so lower index (0) ends up on top
+        if (!show_bg) {
+            /* No background — fill with universal BG color, mark all transparent */
+            for (u32 sx = 0; sx < 256; ++sx) {
+                row_back[sx] = bg_color;
+                row_opaque[sx] = 0;
+            }
+            continue;
+        }
+
+        const ppu_addr_t base_t = sl_scroll[sy].t;
+        const u32 fine_x = sl_scroll[sy].fine_x;
+
+        /* Compute Y scroll state for this scanline by advancing sy lines from base_t.
+           PPU inc_y rules: fine Y increments first, then coarse Y with NT toggle at 29. */
+        u8 fy = (u8)base_t.y;
+        u8 cy = (u8)base_t.cy;
+        u8 nt_y = (u8)((base_t.nt >> 1) & 1);
+
+        for (u32 lines = sy; lines > 0; ) {
+            /* Advance in bulk when possible: remaining fine Y steps to next coarse row */
+            u32 fy_left = 7 - fy;
+            if (lines <= fy_left) {
+                fy += (u8)lines;
+                break;
+            }
+            /* Cross into next coarse row */
+            lines -= (fy_left + 1);
+            fy = 0;
+            if (cy == 29)      { cy = 0; nt_y ^= 1; }
+            else if (cy == 31) { cy = 0; }
+            else               { ++cy; }
+        }
+
+        const u32 nt_ty = (u32)(cy % 30);
+        const u16 pat_fine_y = (u16)fy;
+
+        /* X scroll state: start from base_t, advance by fine_x offset per tile */
+        u8 cx = (u8)base_t.cx;
+        u8 nt_x = (u8)(base_t.nt & 1);
+        const u8 fx0 = (u8)fine_x;
+
+        /* If fine_x != 0, the first tile is partial (8-fx0 pixels visible),
+           then 31 full tiles, then potentially a partial last tile.
+           Total pixels: (8-fx0) + 31*8 + fx0 = 256. So 33 tile fetches cover 256 px. */
+
+        u32 sx = 0;
+
+        for (u32 tile_col = 0; sx < 256; ++tile_col) {
+            /* Current nametable address */
+            const u8  nt_sel  = (u8)((nt_y << 1) | nt_x);
+            const u16 nt_base = (u16)(0x2000 + (u16)nt_sel * 0x400);
+
+            /* Tile and attribute fetch */
+            const u16 nt_addr = (u16)(nt_base + cx + nt_ty * 32);
+            const u8  tile_id = nt_read8(inst, nt_addr);
+
+            const u16 at_addr = (u16)(nt_base + 0x3C0 + (cx >> 2) + (nt_ty >> 2) * 8);
+            const u8  at_byte = nt_read8(inst, at_addr);
+            const u32 at_shift = (((cx & 2) >> 1) | (((nt_ty & 2) >> 1) << 1)) << 1;
+            const u8  at_pal  = (u8)((at_byte >> at_shift) & 0x03);
+            const u32 pal_base = (u32)(at_pal << 2);
+
+            /* Pattern row fetch */
+            const u16 pat_row = (u16)(bg_base + tile_id * 16 + pat_fine_y);
+            const u8  lo = chr_read8(inst, pat_row);
+            const u8  hi = chr_read8(inst, (u16)(pat_row + 8));
+
+            /* Determine which pixel columns of this tile to emit */
+            u32 px_start = (tile_col == 0) ? fx0 : 0;
+            u32 px_end = 8;
+
+            for (u32 px = px_start; px < px_end && sx < 256; ++px, ++sx) {
+                const u8 bit = (u8)(((lo >> (7 - px)) & 1) | (((hi >> (7 - px)) & 1) << 1));
+                const u8 visible = (bg_left_on || sx >= 8) ? 1 : 0;
+
+                if (visible && bit) {
+                    row_back[sx] = nes_colors[inst->ppu.palette[pal_base | bit]];
+                    row_opaque[sx] = 1;
+                } else {
+                    row_back[sx] = bg_color;
+                    row_opaque[sx] = 0;
+                }
+            }
+
+            /* Advance coarse X, toggling horizontal nametable at wrap */
+            if (++cx >= 32) {
+                cx = 0;
+                nt_x ^= 1;
+            }
+        }
+    }
+
+    /* ===== Sprite pass (OAM order, lowest index on top) ===== */
+    if (show_spr) {
+        /* Draw 63..0 so lower index (0) ends up on top */
         for (int i = 63; i >= 0; --i) {
             const u8 y_oam = inst->ppu.oam[i].y;
-            if (y_oam >= 0xF0) continue;            // hardware hides sprites with Y >= 240
+            if (y_oam >= 0xF0) continue;
 
-            const int top = (int)y_oam + 1;         // NES quirk: OAM Y is top - 1
+            const int top = (int)y_oam + 1;
             const int x0  = (int)inst->ppu.oam[i].x;
             const u8 tile = inst->ppu.oam[i].tile;
             const u8 attr = inst->ppu.oam[i].attr;
 
             const int flip_x = (attr & 0x40) != 0;
             const int flip_y = (attr & 0x80) != 0;
-            const int behind = (attr & 0x20) != 0;  // 1 = behind BG
-            const int pal    =  attr & 0x03;        // sprite palette 0..3
+            const int behind = (attr & 0x20) != 0;
+            const int pal    =  attr & 0x03;
 
             const int height = sprite_8x16 ? 16 : 8;
 
             for (int py = 0; py < height; ++py) {
                 const int dy = top + py;
-                if ((unsigned)dy >= VIS_H) continue;
+                if ((unsigned)dy >= 240) continue;
 
                 const int row_in_sprite = flip_y ? (height - 1 - py) : py;
 
@@ -408,12 +456,11 @@ static void on_frame(pnes_state_t *inst, void *context)
                 if (!sprite_8x16) {
                     base        = spr_base8;
                     tile_index  = tile;
-                    row_in_tile = (u8)row_in_sprite;            // 0..7
+                    row_in_tile = (u8)row_in_sprite;
                 } else {
-                    // In 8x16: LSB of tile selects pattern table; index is even, then +0/+1
                     base        = (tile & 1) ? 0x1000 : 0x0000;
                     const u8 even = (u8)(tile & 0xFE);
-                    const u8 which = (row_in_sprite >= 8);       // 0=top, 1=bottom (after flip)
+                    const u8 which = (row_in_sprite >= 8);
                     tile_index  = (u16)(even + which);
                     row_in_tile = (u8)(row_in_sprite & 7);
                 }
@@ -422,39 +469,25 @@ static void on_frame(pnes_state_t *inst, void *context)
                 const u8 lo = chr_read8(inst, pat_row);
                 const u8 hi = chr_read8(inst, (u16)(pat_row + 8));
 
+                u32 *spr_row_back = back + dy * BACK_WIDTH;
+
                 for (int px = 0; px < 8; ++px) {
                     const int dx = x0 + px;
-                    if ((unsigned)dx >= VIS_W) continue;
-                    if (!spr_left_on && dx < 8)     continue;   // left-8 masking
+                    if ((unsigned)dx >= 256) continue;
+                    if (!spr_left_on && dx < 8) continue;
 
                     const int shift = flip_x ? px : (7 - px);
                     const u8 bit = (u8)(((lo >> shift) & 1) | (((hi >> shift) & 1) << 1));
-                    if (!bit) continue;                          // sprite color 0 = transparent
+                    if (!bit) continue;
 
-                    if (behind && bg_opaque[dx + dy * VIS_W]) continue;
+                    if (behind && bg_opaque[dx + dy * 256]) continue;
 
                     const u8 color_index = inst->ppu.palette[0x10 + (pal << 2) + bit];
-                    back[dx + dy * BACK_WIDTH] = nes_colors[color_index];
+                    spr_row_back[dx] = nes_colors[color_index];
                 }
             }
         }
     }
-}
-
-static void redraw(void)
-{
-    BeginDrawing();
-    UpdateTexture(texture, back);
-
-    DrawTexturePro(texture, 
-        (Rectangle){ 0.0f, 0.0f, (float)texture.width, (float)texture.height },
-        (Rectangle){ 0.0f, 0.0f, (float)WINDOW_WIDTH, (float)WINDOW_HEIGHT }, 
-        (Vector2){ 0.0f, 0.0f }, 
-        0.0f, 
-        WHITE);
-
-    DrawText("This is PNES.", 360, 370, 10, RED);
-    EndDrawing();
 }
 
 static void run_pnes(void)
@@ -471,6 +504,19 @@ static void run_pnes(void)
         {
             printf("Window was closed... exiting.\n");
             break;
+        }
+
+        {
+            u8 pad = 0;
+            if(IsKeyDown(KEY_X))      pad |= 0x01;
+            if(IsKeyDown(KEY_Z))      pad |= 0x02;
+            if(IsKeyDown(KEY_A))      pad |= 0x04;
+            if(IsKeyDown(KEY_S))      pad |= 0x08;
+            if(IsKeyDown(KEY_UP))     pad |= 0x10;
+            if(IsKeyDown(KEY_DOWN))   pad |= 0x20;
+            if(IsKeyDown(KEY_LEFT))   pad |= 0x40;
+            if(IsKeyDown(KEY_RIGHT))  pad |= 0x80;
+            pnes_set_pad(0, pad);
         }
 
         u64 now = get_ms();
@@ -503,7 +549,6 @@ static void run_pnes(void)
 
         BeginDrawing();
 
-        ClearBackground(BLACK);
         UpdateTexture(texture, back);
 
         DrawTexturePro(texture, 
@@ -518,7 +563,7 @@ static void run_pnes(void)
 
         if(now > next_fps)
         {
-            snprintf(fps_text, sizeof(fps_text), "FPS: %lld", nes_fps);
+            snprintf(fps_text, sizeof(fps_text), "FPS: %lld", (long long)nes_fps);
             nes_fps = 0;
             next_fps = now + 1000;
         }
@@ -526,43 +571,24 @@ static void run_pnes(void)
 }
 
 static u64 total_frames = 0;
-static u64 frames = 0;
+static volatile u64 gogo_frames = 0;
+static bool gogo = false;
+static int bench_seconds = 0;
 
-static void *system_alloc(size_t n, void *context)
+static void *gogo_worker(void *arg)
 {
-    (void)context;
-    return alloc_numa(n, 0);
-}
+    const char *rom = (const char *)arg;
 
-static void *system_alloc_exec(size_t n, void *context)
-{
-    (void)context;
-    return alloc_numa(n, 1);
-}
-
-static void system_free(void *p, size_t n, void *context)
-{
-    (void)context;
-    numa_free(p, n);
-}
-
-static int gogo_bajs(uint32_t cpu_id, void *p)
-{
-    printf("Initializing core: %d\n", cpu_id);
-
-    pheap_alloc_config_t exec_numa = { system_alloc_exec, system_free, NULL };
-    pheap_alloc_config_t alloc_numa = { system_alloc, system_free, NULL };
-
-    if(!pnes_initialize(&alloc_numa, &exec_numa))
+    if(!pnes_initialize(NULL, NULL))
     {
-        printf("Unable to initialize libpnes...\n");
-        goto cleanup;
+        printf("Worker: unable to initialize libpnes\n");
+        return NULL;
     }
 
-    if(!pnes_load_rom((const char *)p))
+    if(!pnes_load_rom(rom))
     {
-        printf("Unable to load rom: %s\n", (char *)p);
-        goto cleanup;
+        printf("Worker: unable to load rom: %s\n", rom);
+        return NULL;
     }
 
     for(;;)
@@ -576,11 +602,89 @@ static int gogo_bajs(uint32_t cpu_id, void *p)
             pnes_jit_run_frame();
         }
 
-       lock_inc64(frames);
-   }
+        lock_inc64(gogo_frames);
+    }
 
-cleanup:
-   return 1;
+    return NULL;
+}
+
+static int get_num_cpus(void)
+{
+#ifdef PNES_LNX
+    return (int)sysconf(_SC_NPROCESSORS_ONLN);
+#else
+    return 1;
+#endif
+}
+
+static void run_gogo(const char *rom)
+{
+    int ncpus = get_num_cpus();
+
+    printf("Spawning %d worker%s...\n", ncpus, ncpus > 1 ? "s" : "");
+
+    for(int i = 0; i < ncpus; ++i)
+    {
+        create_thread(gogo_worker, (void *)rom);
+    }
+
+    uint64_t next_fps = get_ms() + 1000;
+
+    for(;;)
+    {
+        if(get_ms() >= next_fps)
+        {
+            u64 f = gogo_frames;
+            gogo_frames = 0;
+            printf("FPS: %lld (%d cores)\n", (long long)f, ncpus);
+            next_fps = get_ms() + 1000;
+        }
+    }
+}
+
+static void run_bench(const char *rom)
+{
+    int ncpus = get_num_cpus();
+
+    printf("Bench: %d seconds, %d core%s, %s\n",
+           bench_seconds, ncpus, ncpus > 1 ? "s" : "",
+           emulate ? "interpreter" : "JIT");
+    fflush(stdout);
+
+    gogo_frames = 0;
+
+    for(int i = 0; i < ncpus; ++i)
+    {
+        create_thread(gogo_worker, (void *)rom);
+    }
+
+    /* Let workers warm up briefly */
+    uint64_t start = get_ms();
+    /* Small spin to let threads actually start */
+    while(get_ms() < start + 100) {}
+
+    /* Reset counter after warmup */
+    gogo_frames = 0;
+    start = get_ms();
+
+    uint64_t end = start + (uint64_t)bench_seconds * 1000;
+
+    while(get_ms() < end) {}
+
+    uint64_t elapsed = get_ms() - start;
+    u64 frames = gogo_frames;
+
+    double avg_fps = (double)frames / ((double)elapsed / 1000.0);
+
+    printf("-----------------------------\n");
+    printf("Total frames : %lld\n", (long long)frames);
+    printf("Elapsed      : %lld ms\n", (long long)elapsed);
+    printf("Avg FPS      : %.0f\n", avg_fps);
+    printf("Per core     : %.0f\n", avg_fps / ncpus);
+    printf("-----------------------------\n");
+    fflush(stdout);
+
+    _exit(0);
 }
 
 int main(int argc, const char *argv[])
@@ -590,8 +694,6 @@ int main(int argc, const char *argv[])
         printf("Usage: %s <rom> [options]\n", argv[0]);
         return 1;
     }
-
-    bool gogo = false;
 
     for(int i = 2; i < argc; ++i)
     {
@@ -615,6 +717,18 @@ int main(int argc, const char *argv[])
         {
             gogo = true;
         }
+        else if(0 == strcmp(argv[i], "--bench"))
+        {
+            if(i + 1 >= argc)
+            {
+                pnes_fatal("--bench requires a number of seconds\n");
+            }
+            bench_seconds = atoi(argv[++i]);
+            if(bench_seconds <= 0)
+            {
+                pnes_fatal("--bench requires a positive number of seconds\n");
+            }
+        }
         else
         {
             pnes_fatal("No idea what '%s' does...?\n", argv[i]);
@@ -622,6 +736,18 @@ int main(int argc, const char *argv[])
     }
 
     const char *rom = argv[1];
+
+    if(bench_seconds > 0)
+    {
+        run_bench(rom);
+        return 0;
+    }
+
+    if(gogo)
+    {
+        run_gogo(rom);
+        return 0;
+    }
 
     if(!pnes_initialize(NULL, NULL))
     {
@@ -637,25 +763,10 @@ int main(int argc, const char *argv[])
 
     if(!gui)
     {
-#if 0
-        printf("Press something to gogo %p...\n", pnes->ram + 0x86);
-        getchar();
-
-        if(gogo)
-        {
-            // rom is unsafe here, but whatever.
-            for_each_cpu(gogo_bajs, (void *)rom);
-        }
-#endif
+        u64 frames = 0;
         uint64_t next_fps = get_ms() + 1000;
         for(;;)
         {
-#if 0            
-            printf("[%lld] Main %02X:%02X:%02X, H:%02X, V:%02X\n",
-                total_frames, pnes->ram[0x770], pnes->ram[0x772], pnes->ram[0x0e], pnes->ram[0x73F], pnes->ram[0x740]);
-			printf(" Player_X_Position: 0x%02X (%p)\n", pnes->ram[0x86], pnes->ram + 0x86);
-#endif
-
             if(step)
             {
                 getchar();
@@ -670,11 +781,11 @@ int main(int argc, const char *argv[])
                 pnes_jit_run_frame();
             }
 
-            lock_inc64(frames);
+            ++frames;
 
             if(get_ms() >= next_fps)
             {
-                printf("FPS: %lld\n", frames);
+                printf("FPS: %lld\n", (long long)frames);
                 next_fps = get_ms() + 1000;
                 frames = 0;
             }

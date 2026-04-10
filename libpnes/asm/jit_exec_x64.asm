@@ -169,7 +169,9 @@ jit_exit_no_pcsp:
 		mov byte [pnes_reg + pnes_state_t.a], a_regb
 		mov byte [pnes_reg + pnes_state_t.x], x_regb
 		mov byte [pnes_reg + pnes_state_t.y], y_regb
+		mov dword [pnes_reg + pnes_state_t.intclk], ebp
 		pop rcx
+		pop rbp
 		pop pnes_reg
 		pop sp_reg
 		pop y_reg
@@ -183,10 +185,12 @@ jit_enter:
 		push y_reg
 		push sp_reg
 		push pnes_reg
+		push rbp
 		push rcx ; maintain stack alignment.
 		mov pnes_reg, arg0_reg
 		movzx a_reg, byte [pnes_reg + pnes_state_t.a]
 		movzx x_reg, byte [pnes_reg + pnes_state_t.x]
 		movzx y_reg, byte [pnes_reg + pnes_state_t.y]
 		movzx sp_reg, byte [pnes_reg + pnes_state_t.sp]
+		mov ebp, dword [pnes_reg + pnes_state_t.intclk]
 		jmp arg1_reg

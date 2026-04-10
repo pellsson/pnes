@@ -41,9 +41,11 @@
 	}
 
 #define pnes_fatal(...) \
-	pnes_errorf("[PNES FATAL]: " __VA_ARGS__); \
-	fflush(stdout); \
-	exit(0xb00b5)
+	do { \
+		pnes_errorf("[PNES FATAL]: " __VA_ARGS__); \
+		fflush(stdout); \
+		exit(0xb00b5); \
+	} while(0)
 
 #define PNES_NES_WIDTH 256
 #define PNES_NES_HEIGHT 240
@@ -150,6 +152,7 @@ typedef void (*pnes_on_frame)(struct pnes_state *inst, void *context);
 bool pnes_initialize(const pheap_alloc_config_t *mem_alloc, const pheap_alloc_config_t *exec_alloc);
 
 void pnes_set_on_frame_callback(pnes_on_frame cb, void *context);
+void pnes_set_pad(int pad, u8 buttons);
 
 u8 pnes_read_u8(u16 addr);
 u16 pnes_read_u16(u16 addr);

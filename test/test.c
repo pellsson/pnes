@@ -71,70 +71,232 @@ error_exit:
 
 static u8 *test_image;
 static size_t test_size;
-static u64 tested_instructions = 0;
 
-static int test_emulator()
+static void setup_test_state(void)
+{
+	memcpy(pnes->ram, test_image, 0x400);
+	pnes->pc = 0x8000;
+}
+
+// ========== Interpreter test ==========
+
+static int test_emulator(u64 *out_cycles)
 {
 	u16 pc_old = pnes->pc;
+	u64 instr_count = 0;
 	for(;;)
 	{
-#if 0
-		decode_t d;
-		emu_dump();
-		if(!decode_at(&d, pnes->pc))
-		{
-			pnes_errorf("Unable to decode at %04X\n", pnes->pc);
-			return 99;
-		}
-#endif
 		emu_step();
-		++tested_instructions;
+		++instr_count;
 
 		if(pnes->pc == pc_old)
 		{
-			if(0xAF6D == pnes->pc  || 0xAE30 == pnes->pc)
+			if(0xAF6D == pnes->pc || 0xAE30 == pnes->pc)
 			{
-				printf("Test successful. Stats: %lld instructions, %lld cycles, %lld frames!\n",
-					(long long)tested_instructions, (long long)(pnes->emuclk / 12), (long long)(pnes->emuclk/12)/29780);
-				break;
+				if(out_cycles)
+				{
+					*out_cycles = pnes->emuclk;
+				}
+				printf("  Interpreter OK: %lld instructions, %lld master clocks\n",
+					(long long)instr_count, (long long)pnes->emuclk);
+				return 0;
 			}
 
 			pnes_errorf("TEST FAILED: Trapped at 0x%04X\n", pnes->pc);
-			return 100;
+			return 1;
 		}
 		pc_old = pnes->pc;
 	}
-	return 0;
 }
 
-static int test_dt()
+// ========== JIT test ==========
+
+static int test_jit(u64 *out_cycles)
 {
 	for(;;)
 	{
 		u32 ret = jit_exec();
 		if(JIT_EXIT_INFINITE_LOOP == ret)
 		{
-			printf("Infinite loop at: 0x%04X\n", pnes->pc);
-			break;
+			if(0xAF6D == pnes->pc || 0xAE30 == pnes->pc)
+			{
+				if(out_cycles)
+				{
+					*out_cycles = pnes->cpuclk;
+				}
+				printf("  JIT OK: trapped at 0x%04X, cpuclk=%lld\n",
+					pnes->pc, (long long)pnes->cpuclk);
+				return 0;
+			}
+			pnes_errorf("JIT FAILED: infinite loop at unexpected 0x%04X\n", pnes->pc);
+			return 1;
 		}
 		else if(JIT_EXIT_INTERRUPT == ret)
 		{
-			pnes->intclk = 0x7FFFFFFF;			
+			pnes->intclk = 0x7FFFFFFF;
 		}
 		else
 		{
-			printf("Tests failed: %d\n", ret);
-			exit(123);
+			pnes_errorf("JIT FAILED: unexpected exit %d\n", ret);
+			return 1;
 		}
 	}
+}
+
+// ========== RAM comparison test ==========
+// Run both interpreter and JIT on the same test image, verify
+// they produce identical RAM contents.
+
+static int test_interpreter_jit_agreement(void)
+{
+	u8 emu_ram[0x800];
+	u8 jit_ram[0x800];
+	u8 emu_a, emu_x, emu_y, emu_sp, emu_status;
+	u8 jit_a, jit_x, jit_y, jit_sp;
+	u16 emu_pc, jit_pc;
+
+	printf("\n=== Interpreter/JIT agreement test ===\n");
+
+	// Run interpreter
+	setup_test_state();
+	if(0 != test_emulator(NULL))
+	{
+		return 1;
+	}
+	memcpy(emu_ram, pnes->ram, 0x800);
+	emu_a = pnes->a;
+	emu_x = pnes->x;
+	emu_y = pnes->y;
+	emu_sp = pnes->sp;
+	emu_status = pnes->status;
+	emu_pc = pnes->pc;
+
+	// Reset and run JIT
+	emu_power();
+	setup_test_state();
+	if(0 != test_jit(NULL))
+	{
+		return 1;
+	}
+	// Sync JIT flags to status byte for comparison
+	emu_sync_to_status();
+	memcpy(jit_ram, pnes->ram, 0x800);
+	jit_a = pnes->a;
+	jit_x = pnes->x;
+	jit_y = pnes->y;
+	jit_sp = pnes->sp;
+	jit_pc = pnes->pc;
+
+	// Compare PC
+	if(emu_pc != jit_pc)
+	{
+		pnes_errorf("PC mismatch: emu=0x%04X jit=0x%04X\n", emu_pc, jit_pc);
+		return 1;
+	}
+
+	// Compare registers
+	if(emu_a != jit_a || emu_x != jit_x || emu_y != jit_y)
+	{
+		pnes_errorf("Register mismatch: emu A=%02X X=%02X Y=%02X, jit A=%02X X=%02X Y=%02X\n",
+			emu_a, emu_x, emu_y, jit_a, jit_x, jit_y);
+		return 1;
+	}
+
+	if(emu_sp != jit_sp)
+	{
+		pnes_errorf("SP mismatch: emu=%02X jit=%02X\n", emu_sp, jit_sp);
+		return 1;
+	}
+
+	// Compare RAM (first 0x400 used by the test)
+	int mismatches = 0;
+	for(int i = 0; i < 0x400; ++i)
+	{
+		if(emu_ram[i] != jit_ram[i])
+		{
+			if(mismatches < 10)
+			{
+				pnes_errorf("RAM[%04X] mismatch: emu=%02X jit=%02X\n",
+					i, emu_ram[i], jit_ram[i]);
+			}
+			++mismatches;
+		}
+	}
+
+	if(mismatches > 0)
+	{
+		pnes_errorf("Total RAM mismatches: %d\n", mismatches);
+		return 1;
+	}
+
+	printf("  Agreement: PC, A, X, Y, SP, RAM all match.\n");
+	(void)emu_status;
 	return 0;
 }
 
-int run_tests()
+// ========== JIT benchmark ==========
+
+static int test_jit_benchmark(void)
 {
-	int rc;
+	u32 start, dt_ms;
+	int iterations = 16;
+
+	printf("\n=== JIT benchmark (%d iterations) ===\n", iterations);
+
+	// First pass: translate everything
+	setup_test_state();
+	if(0 != test_jit(NULL))
+	{
+		return 1;
+	}
+
+	// Benchmark runs (all blocks already translated)
+	start = GetTickCount();
+	for(int i = 0; i < iterations; ++i)
+	{
+		setup_test_state();
+		if(0 != test_jit(NULL))
+		{
+			printf("*** JIT BENCHMARK FAILED on iteration %d ***\n", i);
+			return 1;
+		}
+	}
+	dt_ms = GetTickCount() - start;
+
+	printf("  %d iterations in %u ms\n", iterations, dt_ms);
+	printf("  JIT emitted %lld x64 instructions from %lld IL instructions\n",
+		(long long)pnes->emitted_instructions, (long long)pnes->interpreted_instructions);
+
+	return 0;
+}
+
+// ========== Interpreter benchmark ==========
+
+static int test_emu_benchmark(void)
+{
+	u32 start, dt_ms;
+
+	printf("\n=== Interpreter benchmark (1 iteration) ===\n");
+
+	setup_test_state();
+	start = GetTickCount();
+	if(0 != test_emulator(NULL))
+	{
+		return 1;
+	}
+	dt_ms = GetTickCount() - start;
+
+	printf("  Took %u ms\n", dt_ms);
+	return 0;
+}
+
+// ========== Main ==========
+
+int main(void)
+{
+	int rc = 0;
+
 #ifdef PNES_WIN
-	// test_image = read_file("test_data\\test_no_selfmod.bin", &test_size);
 	test_image = read_file("test\\test_data\\test_no_selfmod.bin", &test_size);
 #else
 	test_image = read_file("test/test_data/test_no_selfmod.bin", &test_size);
@@ -142,85 +304,69 @@ int run_tests()
 
 	if(!test_image)
 	{
-		pnes_errorf("Test failed.\n");
-		return 123;
+		pnes_errorf("Unable to load test image.\n");
+		return 1;
 	}
 
 	if(!pnes_initialize(NULL, NULL))
 	{
-		pnes_errorf("No emu :(\n");
-		return 666;
+		pnes_errorf("Unable to initialize pnes.\n");
+		return 1;
 	}
-
-	//if(!pnes_load_rom("C:\\Users\\pelle\\Downloads\\Ice Climber (USA, Europe, Korea) (En)\\Ice Climber (USA, Europe, Korea) (En).nes"))
-	//{
-	//	return 777;
-	//}
-
-	//emu_power();
-	//jit_exec();
 
 	mapper_initialize(0, 0);
 	emu_power();
 	memcpy(pnes->rom, test_image + 0x8000, test_size - 0x8000);
 
-	// printf("Press for fisk...\n");
-	// getchar();
-
-	printf("Starting emulator tests...\n");
-
-	u32 start = GetTickCount();
-#if 0
-	for(int i = 0; i < 16; ++i)
+	// Test 1: Interpreter correctness
+	printf("=== Interpreter test ===\n");
+	setup_test_state();
+	if(0 != test_emulator(NULL))
 	{
-		memcpy(pnes->ram, test_image, 0x400);
-		pnes->pc = 0x8000;
-		if(0 != test_emulator())
-		{
-			printf("*** TEST FAILED ***\n");
-			break;
-		}
+		printf("*** INTERPRETER TEST FAILED ***\n");
+		rc = 1;
+		goto cleanup;
 	}
-	printf("Took: %d ms\n", GetTickCount() - start);
-#endif
 
-	start = GetTickCount();
-	printf("Running pass to translate everything...\n");
-	memcpy(pnes->ram, test_image, 0x400);
-	pnes->pc = 0x8000;
-	rc = test_dt();
-	if(0 != rc)
+	// Test 2: JIT correctness
+	printf("\n=== JIT test ===\n");
+	emu_power();
+	setup_test_state();
+	if(0 != test_jit(NULL))
 	{
-		printf("BORK\n");
-		return 123;
+		printf("*** JIT TEST FAILED ***\n");
+		rc = 1;
+		goto cleanup;
 	}
-	printf("Dynamic translation took: %d ms\n", GetTickCount() - start);
-	printf("Starting DT tests...\n");
-	start = GetTickCount();
-	for(int i = 0; i < 16; ++i)
+
+	// Test 3: Interpreter/JIT produce same results
+	emu_power();
+	if(0 != test_interpreter_jit_agreement())
 	{
-		memcpy(pnes->ram, test_image, 0x400);
-		pnes->pc = 0x8000;
-		if(0 != test_dt())
-		{
-			printf("*** TEST FAILED ***\n");
-			break;
-		}
+		printf("*** AGREEMENT TEST FAILED ***\n");
+		rc = 1;
+		goto cleanup;
 	}
-	u32 dt_ms = GetTickCount() - start;
-	printf("Took: %d ms\n", dt_ms);
-	printf("DT ran %lld instruction; %lld instructions per ms.\n",
-		(long long)tested_instructions, (long long)(tested_instructions / dt_ms));
-	printf("JIT emitted %lld instructions from %lld instructions.\n",
-		(long long)pnes->emitted_instructions, (long long)pnes->interpreted_instructions);
+
+	// Test 4: Benchmarks
+	emu_power();
+	if(0 != test_emu_benchmark())
+	{
+		rc = 1;
+		goto cleanup;
+	}
+
+	emu_power();
+	memcpy(pnes->rom, test_image + 0x8000, test_size - 0x8000);
+	if(0 != test_jit_benchmark())
+	{
+		rc = 1;
+		goto cleanup;
+	}
+
+	printf("\n=== ALL TESTS PASSED ===\n");
+
+cleanup:
 	free(test_image);
 	return rc;
 }
-
-int main()
-{
-	return run_tests();
-}
-
-
-
