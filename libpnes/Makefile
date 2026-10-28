@@ -66,7 +66,7 @@ $(OBJDIR)/%$(OBJEXT): %.c
 	@echo Compiling $<
 	$(V)$(CC) $(CDEFS) $(CWARNFLAGS) $(CFLAGS) $(GENDEPS) $< $(COUT)$(OBJDIR)/$(notdir $@) -c
 
-$(OBJDIR)/%$(OBJEXT): asm/%.asm
+$(OBJDIR)/%$(OBJEXT): asm/%.asm asm/types.inc asm/hybrid.inc pnes.hybrid
 	@echo Assembling $<
 	$(V)$(AS) $(ADEFS) $(AFLAGS) $< -o $@
 

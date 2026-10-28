@@ -157,9 +157,6 @@ static pnes_inline void get_t_at(const pnes_state_t *s, u64 clk, ppu_addr_t *add
 		if(clk < PPU.t_updates[i].clk)
 		{
 			tu = PPU.t_updates + i;
-		}
-		else
-		{
 			break;
 		}
 	}
@@ -243,13 +240,23 @@ static pnes_inline u64 bg_collision_map(const pnes_state_t *s, u16 nt_pos, u32 s
 	pnes_fatal("Fix fine y scroll collision stuff.\n");
 }
 
+//
+// Fast-forward the CPU past a poll loop: the NMI gets as much closer.
+//
+static pnes_inline void ffwd_cpuclk(pnes_state_t *s, u64 clk)
+{
+	s->intclk -= (s32)((s64)clk - (s64)s->cpuclk);
+	s->cpuclk = clk;
+}
+
 static pnes_inline void update_2002(pnes_state_t *s, s64 clks)
 {
 	if(0 == (PPU.flags & FLAG_PRE_SKIP))
 	{
-		if(PPU.flags & FLAG_IS_WAIT_PRE)
+		// A poll loop (same read twice) waiting for the pre-render line: skip the wait.
+		if((PPU.flags & FLAG_IS_WAIT_PRE) && (s->pc == PPU.wait_pre_pc))
 		{
-			s->cpuclk = s->frame_start_clk;
+			ffwd_cpuclk(s, s->frame_start_clk);
 			PPU.status &= ~(STATUS_SPROVF | STATUS_SPRHIT);
 			PPU.flags &= ~(FLAG_IS_WAIT_PRE | FLAG_RESET_AT_PRE);
 			PPU.flags |= FLAG_PRE_SKIP;
@@ -268,6 +275,7 @@ static pnes_inline void update_2002(pnes_state_t *s, s64 clks)
 				}
 
 				PPU.flags |= FLAG_IS_WAIT_PRE;
+				PPU.wait_pre_pc = s->pc;
 			}
 			
 			if(!entered_visible_scanlines(clks))
@@ -327,7 +335,7 @@ static pnes_inline void update_2002(pnes_state_t *s, s64 clks)
 				if(s->cpuclk < eval_spr0)
 				{
 					// printf("Do CPU (hit wait) ffwd...\n");
-					s->cpuclk = eval_spr0;
+					ffwd_cpuclk(s, eval_spr0);
 				}
 
 				// printf("now at %lld, spr0 at %lld\n", s->cpuclk, eval_spr0);
@@ -382,12 +390,21 @@ static pnes_inline void update_2002(pnes_state_t *s, s64 clks)
 }
 
 //
+// Any other register access means the $2002 reads are not a poll loop.
+//
+static pnes_inline void end_wait(pnes_state_t *s)
+{
+	PPU.flags &= ~(FLAG_IS_WAIT_PRE | FLAG_IS_WAIT_HIT);
+}
+
+//
 // Per register handlers. ppu_read_u8 / ppu_write_u8 dispatch to them, the JIT calls them
 // directly when the register is known at translation time (ppu_read_regs / ppu_write_regs).
 // Each one serves a single register and takes no address (fixed), except the open bus read.
 //
 static u8 ppu_read_open(pnes_state_t *s, u16 addr) // $2000/1/3/5/6: open bus
 {
+	end_wait(s);
 	(void)addr;
 	PNES_STAT(pnes_stats->io_read[addr]++);
 	return PPU.last;
@@ -405,6 +422,7 @@ static u8 ppu_read_2002(pnes_state_t *s)
 
 static u8 ppu_read_2004(pnes_state_t *s)
 {
+	end_wait(s);
 	PNES_STAT(pnes_stats->io_read[0x2004]++);
 	return *(((uint8_t *)PPU.oam) + PPU.oam_addr);
 }
@@ -412,6 +430,7 @@ static u8 ppu_read_2004(pnes_state_t *s)
 static u8 ppu_read_2007(pnes_state_t *s)
 {
 	u8 ret;
+	end_wait(s);
 	PNES_STAT(pnes_stats->io_read[0x2007]++);
 	if(PPU.v.addr >= 0x3F00)
 	{
@@ -469,6 +488,7 @@ static pnes_inline void push_t_update(pnes_state_t *s)
 static void ppu_write_2000(pnes_state_t *s, u8 val)
 {
 	PPU.last = val;
+	end_wait(s);
 	PNES_STAT(pnes_stats->io_write[0x2000]++);
 	PPU.ctrl = val;
 	PPU.t.nt = val & 3;
@@ -478,6 +498,7 @@ static void ppu_write_2000(pnes_state_t *s, u8 val)
 static void ppu_write_2001(pnes_state_t *s, u8 val)
 {
 	PPU.last = val;
+	end_wait(s);
 	PNES_STAT(pnes_stats->io_write[0x2001]++);
 	PPU.mask = val;
 }
@@ -485,12 +506,14 @@ static void ppu_write_2001(pnes_state_t *s, u8 val)
 static void ppu_write_2002(pnes_state_t *s, u8 val)
 {
 	PPU.last = val;
+	end_wait(s);
 	PNES_STAT(pnes_stats->io_write[0x2002]++);
 }
 
 static void ppu_write_2003(pnes_state_t *s, u8 val)
 {
 	PPU.last = val;
+	end_wait(s);
 	PNES_STAT(pnes_stats->io_write[0x2003]++);
 	PPU.oam_addr = val;
 }
@@ -498,6 +521,7 @@ static void ppu_write_2003(pnes_state_t *s, u8 val)
 static void ppu_write_2004(pnes_state_t *s, u8 val)
 {
 	PPU.last = val;
+	end_wait(s);
 	PNES_STAT(pnes_stats->io_write[0x2004]++);
 	*(((uint8_t *)PPU.oam) + PPU.oam_addr++) = val;
 }
@@ -505,6 +529,7 @@ static void ppu_write_2004(pnes_state_t *s, u8 val)
 static void ppu_write_2005(pnes_state_t *s, u8 val)
 {
 	PPU.last = val;
+	end_wait(s);
 	PNES_STAT(pnes_stats->io_write[0x2005]++);
 	push_t_update(s);
 	//
@@ -527,6 +552,7 @@ static void ppu_write_2005(pnes_state_t *s, u8 val)
 static void ppu_write_2006(pnes_state_t *s, u8 val)
 {
 	PPU.last = val;
+	end_wait(s);
 	PNES_STAT(pnes_stats->io_write[0x2006]++);
 	//
 	// TODO This commits V=T, but its a bit too frequent. Ignore for now.
@@ -549,6 +575,7 @@ static void ppu_write_2006(pnes_state_t *s, u8 val)
 static void ppu_write_2007(pnes_state_t *s, u8 val)
 {
 	PPU.last = val;
+	end_wait(s);
 	PNES_STAT(pnes_stats->io_write[0x2007]++);
 	write_u8(s, PPU.v.addr, val);
 	PPU.v.addr += (PPU.ctrl & CTRL_INCR) ? 32 : 1;
