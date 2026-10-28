@@ -8,6 +8,7 @@
 pnes_tls pnes_state_t *pnes = NULL;
 
 extern void jit_find_branch(void);
+extern void jit_not_translated(void);
 extern void jit_exit_requested(void);
 extern void jit_exit(void);
 extern void jit_exit_int_reason(void);
@@ -50,7 +51,7 @@ bool pnes_initialize(const pheap_alloc_config_t *mem_alloc, const pheap_alloc_co
 
 	// todo xxx store this vvv
 	pheap_t alloc = mem_alloc
-		? pheap_create_custom(mem_alloc)
+		? pheap_create_custom(0, mem_alloc)
 		: pheap_create(0);
 
 	if(!alloc)
@@ -64,13 +65,20 @@ bool pnes_initialize(const pheap_alloc_config_t *mem_alloc, const pheap_alloc_co
 	}
 
 	pnes->exec = exec_alloc
-		? pheap_create_custom(exec_alloc)
+		? pheap_create_custom(PHEAP_FLAG_EXEC, exec_alloc)
 		: pheap_create(PHEAP_FLAG_EXEC);
 
 	if(!pnes->exec)
 	{
 		goto cleanup;
 	}
+
+#ifdef PNES_STATS
+	if(!pnes_stats_init())
+	{
+		goto cleanup;
+	}
+#endif
 
 	pnes->mapper_id = 0;
 	pnes->num_prg_banks = 1;
@@ -79,23 +87,37 @@ bool pnes_initialize(const pheap_alloc_config_t *mem_alloc, const pheap_alloc_co
 	pnes->jit_exit = (void *)jit_exit;
 	pnes->jit_exit_int_reason = (void *)jit_exit_int_reason;
 
-	for(u32 i = 0; i < 4; ++i)
+	for(u32 i = 0; i < pnes_countof(pnes->jit_entry); ++i)
 	{
-		pnes->page_table[pnes_page_idx(0x800 * i)].flags = (u64)(PAGE_FLAG_FIXED | PAGE_FLAG_VOLATILE);
-		pnes->page_table[pnes_page_idx(0x800 * i)].io_read = 0;
-		pnes->page_table[pnes_page_idx(0x800 * i)].io_write = 0;
-		pnes->page_table[pnes_page_idx(0x800 * i)].data = pnes->ram;
+		pnes->jit_entry[i] = (void *)jit_not_translated;
 	}
 
-	pnes->page_table[pnes_page_idx(0x2000)].flags = (u64)(PAGE_FLAG_FIXED | PAGE_FLAG_VOLATILE | PAGE_FLAG_IO_WRITE | PAGE_FLAG_IO_READ);
-	pnes->page_table[pnes_page_idx(0x2000)].io_read = ppu_read_u8;
-	pnes->page_table[pnes_page_idx(0x2000)].io_write = ppu_write_u8;
-	pnes->page_table[pnes_page_idx(0x2000)].data = 0;
+	//
+	// $0000-$1FFF: 2K of RAM, mapped 4 times (pages are 2K).
+	//
+	for(u32 addr = 0x0000; addr < 0x2000; addr += PAGE_SIZE)
+	{
+		pnes->page_table[pnes_page_idx(addr)].flags = (u64)(PAGE_FLAG_FIXED | PAGE_FLAG_VOLATILE);
+		pnes->page_table[pnes_page_idx(addr)].io_read = 0;
+		pnes->page_table[pnes_page_idx(addr)].io_write = 0;
+		pnes->page_table[pnes_page_idx(addr)].data = pnes->ram;
+	}
 
-	pnes->page_table[pnes_page_idx(0x6000)].flags = (u64)(PAGE_FLAG_FIXED | PAGE_FLAG_VOLATILE);
-	pnes->page_table[pnes_page_idx(0x6000)].io_read = 0;
-	pnes->page_table[pnes_page_idx(0x6000)].io_write = 0;
-	pnes->page_table[pnes_page_idx(0x6000)].data = pnes->ex_ram;
+	for(u32 addr = 0x2000; addr < 0x4000; addr += PAGE_SIZE)
+	{
+		pnes->page_table[pnes_page_idx(addr)].flags = (u64)(PAGE_FLAG_FIXED | PAGE_FLAG_VOLATILE | PAGE_FLAG_IO_WRITE | PAGE_FLAG_IO_READ);
+		pnes->page_table[pnes_page_idx(addr)].io_read = ppu_read_u8;
+		pnes->page_table[pnes_page_idx(addr)].io_write = ppu_write_u8;
+		pnes->page_table[pnes_page_idx(addr)].data = 0;
+	}
+
+	for(u32 addr = 0x6000; addr < 0x8000; addr += PAGE_SIZE)
+	{
+		pnes->page_table[pnes_page_idx(addr)].flags = (u64)(PAGE_FLAG_FIXED | PAGE_FLAG_VOLATILE);
+		pnes->page_table[pnes_page_idx(addr)].io_read = 0;
+		pnes->page_table[pnes_page_idx(addr)].io_write = 0;
+		pnes->page_table[pnes_page_idx(addr)].data = pnes->ex_ram + (addr - 0x6000);
+	}
 
 	if(!io_initialize())
 	{
@@ -110,9 +132,9 @@ cleanup:
 	{
 		if(pnes->exec)
 		{
-			pheap_destory(pnes->exec);
+			pheap_destroy(pnes->exec);
 		}
-		pheap_destory(alloc);
+		pheap_destroy(alloc);
 	}
 	return false;
 }
@@ -266,7 +288,7 @@ bool pnes_load_rom_mem(const void *data, size_t size)
 
 	actual_banks = h->prg_banks + (h->prg_banks & 1);
 
-	if((actual_banks * INES_ROM_BLOCK_SIZE) > (PAGE_SIZE * MAX_BANKS))
+	if((actual_banks * INES_ROM_BLOCK_SIZE) > sizeof(pnes->rom))
 	{
 		pnes_errorf("Too many PRG banks. Failing...\n");
 		pnes_errorf("Rebuild with more PRG banks.\n");
@@ -390,6 +412,7 @@ bool pnes_emu_run_frame(void)
 		}
 	}
 
+	PNES_STAT(pnes_stats->frames++);
 	return true;
 }
 
@@ -422,5 +445,6 @@ bool pnes_jit_run_frame(void)
 			pnes_fatal("Fix exit: 0x%08X\n", rc);
 		}
 	}
+	PNES_STAT(pnes_stats->frames++);
 	return true;
 }

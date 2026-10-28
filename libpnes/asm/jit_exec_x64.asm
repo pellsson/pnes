@@ -35,6 +35,7 @@ bits 64
 %define transfer_reg16 dx
 
 global jit_find_branch
+global jit_not_translated
 global jit_exit
 global jit_enter
 global jit_exit_int_reason
@@ -141,25 +142,12 @@ jit_exit_int_reason:
 		jmp jit_exit
 
 jit_find_branch:
-		; todo do we need this??
-		; cmp dword [pnes_reg + pnes_state_t.intclk], 0
-		; jle jit_exit_int_reason
-		mov eax, transfer_reg32
-		sub eax, ROM_SIZE
-		; TODO XXX This explodes on ram access, why are we trying to translate ram?
-		; Just remove this vvv jl and run the tests and it explodes.
-		jl @@jit_exit_not_translated
-		mov ecx, transfer_reg32
-		shr ecx, PAGE_SHIFT
-		movzx ecx, byte [pnes_reg + rcx + pnes_state_t.addr_to_bank_id]
-		mul_by_power2 ecx, ROM_SIZE
-		add eax, ecx
-		mul_by_power2 eax, jit_page_t_size
-		mov rax, qword [pnes_reg + rax + (pnes_state_t.jit_pages + jit_page_t.entrypoint)]
-		test rax, rax
-		jz @@jit_exit_not_translated
-		jmp rax
-@@jit_exit_not_translated:
+		; Budget is checked at every block entry, so no check here.
+		; jit_entry holds a host entry per guest PC, untranslated PCs (and RAM) point at jit_not_translated.
+		movzx transfer_reg32, transfer_reg16
+		jmp [pnes_reg + transfer_reg*8 + pnes_state_t.jit_entry]
+
+jit_not_translated:
 		mov eax, JIT_EXIT_NOT_TRANSLATED
 jit_exit:
 		mov word [pnes_reg + pnes_state_t.pc], transfer_reg16

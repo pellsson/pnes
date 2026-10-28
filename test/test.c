@@ -72,10 +72,19 @@ error_exit:
 static u8 *test_image;
 static size_t test_size;
 
+// Entry point and the addresses a passing test deadlocks at.
+static u16 test_start_pc = 0x8000;
+static u16 test_success_pc[2] = { 0xAF6D, 0xAE30 };
+
+static int is_success_pc(u16 pc)
+{
+	return (test_success_pc[0] == pc) || (test_success_pc[1] == pc);
+}
+
 static void setup_test_state(void)
 {
 	memcpy(pnes->ram, test_image, 0x400);
-	pnes->pc = 0x8000;
+	pnes->pc = test_start_pc;
 }
 
 // ========== Interpreter test ==========
@@ -91,7 +100,7 @@ static int test_emulator(u64 *out_cycles)
 
 		if(pnes->pc == pc_old)
 		{
-			if(0xAF6D == pnes->pc || 0xAE30 == pnes->pc)
+			if(is_success_pc(pnes->pc))
 			{
 				if(out_cycles)
 				{
@@ -118,7 +127,7 @@ static int test_jit(u64 *out_cycles)
 		u32 ret = jit_exec();
 		if(JIT_EXIT_INFINITE_LOOP == ret)
 		{
-			if(0xAF6D == pnes->pc || 0xAE30 == pnes->pc)
+			if(is_success_pc(pnes->pc))
 			{
 				if(out_cycles)
 				{
@@ -360,6 +369,32 @@ int main(void)
 	memcpy(pnes->rom, test_image + 0x8000, test_size - 0x8000);
 	if(0 != test_jit_benchmark())
 	{
+		rc = 1;
+		goto cleanup;
+	}
+
+	// Test 5: supertest (JIT edge cases). Its code lives at $C000+, so it never
+	// shares JIT cache entries with the functional test run above.
+	printf("\n=== Supertest ===\n");
+	free(test_image);
+#ifdef PNES_WIN
+	test_image = read_file("test\\test_data\\supertest.bin", &test_size);
+#else
+	test_image = read_file("test/test_data/supertest.bin", &test_size);
+#endif
+	if(!test_image)
+	{
+		pnes_errorf("Unable to load supertest image.\n");
+		return 1;
+	}
+
+	test_start_pc = 0xC000;
+	test_success_pc[0] = test_success_pc[1] = 0xF000;
+	emu_power();
+	memcpy(pnes->rom, test_image + 0x8000, test_size - 0x8000);
+	if(0 != test_interpreter_jit_agreement())
+	{
+		printf("*** SUPERTEST FAILED ***\n");
 		rc = 1;
 		goto cleanup;
 	}

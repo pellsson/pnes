@@ -5,3 +5,6 @@ ui_*
 bin
 *.i64
 *.d
+obj/
+.claude/settings.local.json
+smb.nes

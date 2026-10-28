@@ -1,6 +1,7 @@
 #include <raylib.h>
 #include <pnes.h>
 #include <ppu.h>
+#include <graph.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,6 +25,8 @@ uint64_t get_ms(void)
 }
 
 #define lock_inc64(v) __sync_fetch_and_add(&v, 1)
+#define sleep_ms(ms) usleep((useconds_t)(ms) * 1000)
+#define PNESEMU_ALIGN64 __attribute__((aligned(64)))
 typedef void *(*pt_ep)(void *);
 
 #define create_thread(addr, arg) \
@@ -132,8 +135,11 @@ __declspec(dllimport) int SetThreadGroupAffinity(void *thread, const GROUP_AFFIN
 
 __declspec(dllimport) u64 GetTickCount64(void);
 __declspec(dllimport) void *CreateThread(void *, void *, start_addr, void *, void *, void *);
+__declspec(dllimport) void Sleep(uint32_t ms);
 
 #define lock_inc64(v) _InterlockedIncrement64(&v)
+#define sleep_ms(ms) Sleep((uint32_t)(ms))
+#define PNESEMU_ALIGN64 __declspec(align(64))
 #define create_thread(addr, arg) CreateThread(0, 0, addr, (void *)arg, 0, 0)
 #define get_ms GetTickCount64
 
@@ -571,13 +577,84 @@ static void run_pnes(void)
 }
 
 static u64 total_frames = 0;
-static volatile u64 gogo_frames = 0;
 static bool gogo = false;
+
+//
+// Per worker frame counters, one cache line each and written only by their worker, so
+// counting frames costs no atomics and no cache line bouncing between cores.
+//
+#define MAX_WORKERS 1024
+
+typedef struct worker_slot
+{
+    volatile u64 frames;
+    u8 pad[56];
+}
+worker_slot_t;
+
+static PNESEMU_ALIGN64 worker_slot_t worker_slots[MAX_WORKERS];
+static const char *worker_rom;
+
+static u64 sum_worker_frames(int nworkers)
+{
+    u64 total = 0;
+    for(int i = 0; i < nworkers; ++i)
+    {
+        total += worker_slots[i].frames;
+    }
+    return total;
+}
 static int bench_seconds = 0;
+static int stats_frames = 0;
+static const char *blockmap_path = NULL;
+static const char *graphs_dir = NULL;
+static int graphs_frames = 0;
+
+//
+// --stats <frames>: run single threaded and headless, then print the JIT/IO stats.
+// Needs a stats=yes build. The first 60 frames are warm-up and not counted.
+//
+static void run_stats(const char *rom)
+{
+#ifdef PNES_STATS
+    const int warmup = 60;
+
+    if(!pnes_initialize(NULL, NULL) || !pnes_load_rom(rom))
+    {
+        printf("Unable to initialize / load rom: %s\n", rom);
+        exit(1);
+    }
+
+    for(int i = 0; i < (warmup + stats_frames); ++i)
+    {
+        if(warmup == i)
+        {
+            pnes_stats_reset();
+        }
+
+        if(emulate)
+        {
+            pnes_emu_run_frame();
+        }
+        else
+        {
+            pnes_jit_run_frame();
+        }
+    }
+
+    printf("%s, %s\n", rom, emulate ? "interpreter" : "JIT");
+    pnes_stats_dump(stdout);
+#else
+    (void)rom;
+    printf("Built without stats, rebuild with: make-windows.bat stats=yes\n");
+#endif
+    exit(0);
+}
 
 static void *gogo_worker(void *arg)
 {
-    const char *rom = (const char *)arg;
+    const char *rom = worker_rom;
+    worker_slot_t *slot = worker_slots + (uintptr_t)arg;
 
     if(!pnes_initialize(NULL, NULL))
     {
@@ -602,7 +679,7 @@ static void *gogo_worker(void *arg)
             pnes_jit_run_frame();
         }
 
-        lock_inc64(gogo_frames);
+        slot->frames = slot->frames + 1; // single writer, plain store
     }
 
     // return NULL;
@@ -623,28 +700,46 @@ static int get_num_cpus(void)
 #endif
 }
 
-static void run_gogo(const char *rom)
+static int spawn_workers(const char *rom)
 {
     int ncpus = get_num_cpus();
-
-    printf("Spawning %d worker%s...\n", ncpus, ncpus > 1 ? "s" : "");
-
-    for(int i = 0; i < ncpus; ++i)
+    if(ncpus > MAX_WORKERS)
     {
-        create_thread(gogo_worker, (void *)rom);
+        ncpus = MAX_WORKERS;
     }
 
-    uint64_t next_fps = get_ms() + 1000;
+    worker_rom = rom;
+    for(int i = 0; i < ncpus; ++i)
+    {
+        create_thread(gogo_worker, (void *)(uintptr_t)i);
+    }
+    return ncpus;
+}
+
+static void run_gogo(const char *rom)
+{
+    printf("Spawning %d worker%s...\n", get_num_cpus(), get_num_cpus() > 1 ? "s" : "");
+    fflush(stdout);
+
+    int ncpus = spawn_workers(rom);
+
+    // The main thread sleeps, all hardware threads are left to the workers.
+    u64 last_frames = sum_worker_frames(ncpus);
+    u64 last_ms = get_ms();
 
     for(;;)
     {
-        if(get_ms() >= next_fps)
-        {
-            u64 f = gogo_frames;
-            gogo_frames = 0;
-            printf("FPS: %lld (%d cores)\n", (long long)f, ncpus);
-            next_fps = get_ms() + 1000;
-        }
+        sleep_ms(1000);
+
+        u64 frames = sum_worker_frames(ncpus);
+        u64 ms = get_ms();
+        u64 fps = (ms > last_ms) ? ((frames - last_frames) * 1000) / (ms - last_ms) : 0;
+
+        printf("FPS: %lld (%d cores)\n", (long long)fps, ncpus);
+        fflush(stdout);
+
+        last_frames = frames;
+        last_ms = ms;
     }
 }
 
@@ -657,28 +752,18 @@ static void run_bench(const char *rom)
            emulate ? "interpreter" : "JIT");
     fflush(stdout);
 
-    gogo_frames = 0;
+    ncpus = spawn_workers(rom);
 
-    for(int i = 0; i < ncpus; ++i)
-    {
-        create_thread(gogo_worker, (void *)rom);
-    }
+    // Let the workers start and warm up. The main thread sleeps, it does not spin.
+    sleep_ms(100);
 
-    /* Let workers warm up briefly */
+    u64 start_frames = sum_worker_frames(ncpus);
     uint64_t start = get_ms();
-    /* Small spin to let threads actually start */
-    while(get_ms() < start + 100) {}
 
-    /* Reset counter after warmup */
-    gogo_frames = 0;
-    start = get_ms();
-
-    uint64_t end = start + (uint64_t)bench_seconds * 1000;
-
-    while(get_ms() < end) {}
+    sleep_ms((u64)bench_seconds * 1000);
 
     uint64_t elapsed = get_ms() - start;
-    u64 frames = gogo_frames;
+    u64 frames = sum_worker_frames(ncpus) - start_frames;
 
     double avg_fps = (double)frames / ((double)elapsed / 1000.0);
 
@@ -735,6 +820,35 @@ int main(int argc, const char *argv[])
                 pnes_fatal("--bench requires a positive number of seconds\n");
             }
         }
+        else if(0 == strcmp(argv[i], "--stats"))
+        {
+            if(i + 1 >= argc)
+            {
+                pnes_fatal("--stats requires a number of frames\n");
+            }
+            stats_frames = atoi(argv[++i]);
+            if(stats_frames <= 0)
+            {
+                pnes_fatal("--stats requires a positive number of frames\n");
+            }
+        }
+        else if(0 == strcmp(argv[i], "--blockmap"))
+        {
+            if(i + 1 >= argc)
+            {
+                pnes_fatal("--blockmap requires a file name\n");
+            }
+            blockmap_path = argv[++i];
+        }
+        else if(0 == strcmp(argv[i], "--graphs"))
+        {
+            if(i + 2 >= argc)
+            {
+                pnes_fatal("--graphs requires a number of frames and an output directory\n");
+            }
+            graphs_frames = atoi(argv[++i]);
+            graphs_dir = argv[++i];
+        }
         else
         {
             pnes_fatal("No idea what '%s' does...?\n", argv[i]);
@@ -742,6 +856,11 @@ int main(int argc, const char *argv[])
     }
 
     const char *rom = argv[1];
+
+    if(stats_frames > 0)
+    {
+        run_stats(rom);
+    }
 
     if(bench_seconds > 0)
     {
@@ -761,10 +880,48 @@ int main(int argc, const char *argv[])
         return 1;
     }
 
+    //
+    // --blockmap <file>: write every compiled block (host range, guest address, code) for
+    // host profiling. stats=yes builds only. Applies to the single threaded runs below.
+    //
+    if(blockmap_path)
+    {
+#ifdef PNES_STATS
+        if(!pnes_stats_block_map(blockmap_path))
+        {
+            printf("Unable to open block map: %s\n", blockmap_path);
+            return 1;
+        }
+#else
+        printf("Built without stats, rebuild with: make-windows.bat stats=yes\n");
+        return 1;
+#endif
+    }
+
     if(!pnes_load_rom(rom))
     {
         printf("Unable to load rom: %s\n", argv[1]);
         return 1;
+    }
+
+    //
+    // --graphs <frames> <dir>: run <frames> JIT frames for hotness, then write region graphs
+    // (RESET / NMI / IRQ vectors + the hottest block entries) as JSON for tools/graphview.py,
+    // and exit. stats=yes builds only.
+    //
+    if(graphs_dir)
+    {
+#ifdef PNES_STATS
+        const graph_limits_t limits = { 4096, 8, 65536 };
+        for(int f = 0; f < graphs_frames; ++f)
+        {
+            pnes_jit_run_frame();
+        }
+        return pnes_graph_dump(graphs_dir, &limits, 40) ? 0 : 1;
+#else
+        printf("Built without stats, rebuild with: make-windows.bat stats=yes\n");
+        return 1;
+#endif
     }
 
     if(!gui)

@@ -32,6 +32,7 @@ typedef enum il_op
 	op_inf,
 	op_cycles,	// just add cycles.
 	op_ccycles,	// add cycles, conditionally check for exit.
+	op_drop,	// collapsed RTS: drop the return address (SP += 2), the block continues at the return site.
 }
 il_op_t;
 
@@ -100,6 +101,18 @@ il_operand_t;
 #define JIT_IFLAG_BRANCH_TARGET	0x01
 #define JIT_IFLAG_COMPOSITE 0x02
 #define JIT_IFLAG_DONT_ASSEMBLE 0x04
+#define JIT_IFLAG_FOLDED 0x08 // Branch with a known outcome, emitted as a nop.
+// ADC with C known 0 (emitted as add) / SBC #imm with C known 1 (emitted as sub): C is not read.
+#define JIT_IFLAG_KNOWN_C0 0x10
+#define JIT_IFLAG_KNOWN_C1 0x20
+#define JIT_IFLAG_LOOP_HEAD 0x40 // Branch target reached by a backward branch: checks the cycle budget.
+
+// Forward in-block branches whose target is not decoded / emitted yet, at most.
+#define JIT_MAX_FWD_BRANCHES 8
+
+// Inlined JSRs a block nests at most, and the IL size after which it stops inlining them.
+#define JIT_MAX_INLINE_DEPTH 8
+#define JIT_MAX_INLINE_INSTRS 1024
 
 typedef struct instruction
 {
@@ -109,8 +122,10 @@ typedef struct instruction
 	il_cpustate_t state;
 	u32 emit_offset;
 	u16 org_addr;
+	u16 ctx;			// inlined copy the instruction belongs to (0: the block's own code)
 	u8 flags;
-	u8 commit_flags;
+	u8 commit_flags;	// flags that must be stored to memory
+	u8 host_flags;		// flags the following in-block branch reads from host EFLAGS
 }
 instruction_t;
 
@@ -120,6 +135,7 @@ typedef struct block
 	u32 alloc_instr;
 	u8 bank_id;
 	u16 addr;
+	u16 cur_ctx;		// while decoding: copy new instructions go to
 	instruction_t instr[0];
 }
 block_t;

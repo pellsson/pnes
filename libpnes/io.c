@@ -3,6 +3,7 @@
 
 static u8 read_u8(u16 addr)
 {
+	PNES_STAT(pnes_stats->io_read[addr]++);
 	if(0x4016 == addr)
 	{
 		if(pnes->pad_strobe)
@@ -24,6 +25,7 @@ static u8 read_u8(u16 addr)
 
 static void write_u8(u16 addr, u8 v)
 {
+	PNES_STAT(pnes_stats->io_write[addr]++);
 	if(0x4014 == addr)
 	{
 		memcpy(pnes->ppu.oam, pnes->ram + (0x100 * v), 0x100);
@@ -41,10 +43,13 @@ static void write_u8(u16 addr, u8 v)
 
 bool io_initialize(void)
 {
-	pnes->page_table[pnes_page_idx(0x4000)].flags = PAGE_FLAG_FIXED | PAGE_FLAG_VOLATILE | PAGE_FLAG_IO_WRITE | PAGE_FLAG_IO_READ;
-	pnes->page_table[pnes_page_idx(0x4000)].io_read = read_u8;
-	pnes->page_table[pnes_page_idx(0x4000)].io_write = write_u8;
-	pnes->page_table[pnes_page_idx(0x4000)].data = 0;
+	for(u32 addr = 0x4000; addr < 0x6000; addr += PAGE_SIZE)
+	{
+		pnes->page_table[pnes_page_idx(addr)].flags = PAGE_FLAG_FIXED | PAGE_FLAG_VOLATILE | PAGE_FLAG_IO_WRITE | PAGE_FLAG_IO_READ;
+		pnes->page_table[pnes_page_idx(addr)].io_read = read_u8;
+		pnes->page_table[pnes_page_idx(addr)].io_write = write_u8;
+		pnes->page_table[pnes_page_idx(addr)].data = 0;
+	}
 
 	return true;
 }

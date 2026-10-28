@@ -17,6 +17,7 @@
 	#define pnes_likely(x)		(x)
 	#define pnes_unlikely(x)	(x)
 	#define pnes_trap()			__debugbreak()
+	#define pnes_bswap64(x)		_byteswap_uint64(x)
 #elif defined(PNES_LNX)
 	#define pnes_tls			__thread
 	#define pnes_inline 		__attribute__((always_inline)) inline 
@@ -24,6 +25,7 @@
 	#define pnes_likely(x)      __builtin_expect((x),1)
 	#define pnes_unlikely(x)    __builtin_expect((x),0)
 	#define pnes_trap()			__asm__("int3")
+	#define pnes_bswap64(x)		__builtin_bswap64(x)
 #else
 	#error Must define what platform to build for
 #endif
@@ -95,6 +97,27 @@ mirroring_t;
 typedef u8 (*read_cb)(u16 addr);
 typedef void (*write_cb)(u16 addr, u8 v);
 
+//
+// IO handler for a register known up front (the JIT calls it directly). A fixed handler
+// serves one register and takes no address: u8 fn(void) / void fn(u8 v). An open one is
+// shared by several and gets it: read_cb / write_cb.
+//
+typedef void (*io_fn_t)(void);
+
+typedef enum io_arg
+{
+	io_arg_fixed,
+	io_arg_open,
+}
+io_arg_t;
+
+typedef struct io_handler
+{
+	io_fn_t fn;
+	io_arg_t arg;
+}
+io_handler_t;
+
 typedef union ppu_addr
 {
 	struct
@@ -149,6 +172,11 @@ typedef void (*pnes_on_frame)(struct pnes_state *inst, void *context);
 #define pnes_page_is_simple_r(addr) \
 	(PAGE_FLAG_FIXED == (pnes_page((addr)).flags & (PAGE_FLAG_FIXED | PAGE_FLAG_IO_READ)))
 
+// Code at addr is JIT compiled: fixed ROM, not IO, not volatile (RAM code is interpreted).
+#define pnes_addr_is_jit_rom(addr) \
+	(((addr) >= ROM_BASE) \
+	&& (PAGE_FLAG_FIXED == (pnes_page((addr)).flags & (PAGE_FLAG_FIXED | PAGE_FLAG_IO_READ | PAGE_FLAG_VOLATILE))))
+
 bool pnes_initialize(const pheap_alloc_config_t *mem_alloc, const pheap_alloc_config_t *exec_alloc);
 
 void pnes_set_on_frame_callback(pnes_on_frame cb, void *context);
@@ -170,6 +198,8 @@ bool pnes_jit_run_frame(void);
 u32 jit_exec(void);
 
 extern pnes_tls pnes_state_t *pnes;
+
+#include "stats.h"
 
 #endif // __PNES_H_DEF__
 

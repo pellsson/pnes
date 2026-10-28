@@ -1,6 +1,7 @@
 #include "pnes.h"
 #include "jit_private.h"
 #include "emulator.h"
+#include "graph.h"
 
 #include <stdlib.h>
 #include <stdarg.h>
@@ -9,7 +10,7 @@ static const char *op_to_name[] =
 {
 	"CFL", "SFL", "LD ", "STR", "CMP", "ADD", "NOP", "ADC", "SBC",
 	"AND", "XOR", "OR ", "ASL", "LSR", "ROL", "ROR", "PSH",
-	"POP", "BIT", "RET", "JCC", "JND", "CCE", "INF", "CYC", "CCY"
+	"POP", "BIT", "RET", "JCC", "JND", "CCE", "INF", "CYC", "CCY", "DRP"
 };
 
 static const char *oper_to_name[] =
@@ -106,28 +107,31 @@ void dump_block(const block_t *b)
 	// static const char *state_to_name[] =
 }
 
-#define flag_const_and_eq(flag, v) \
+//
+// Outcome of a branch whose flag is known at translation time: 1 taken, 0 not taken, -1 unknown.
+//
+#define flag_outcome(flag, taken_value) \
 	{ \
 		const il_regcontent_t *f = (cs->reg + il_oper_flag_##flag); \
 		if(il_regstate_const != f->state) \
 		{ \
-			return false; \
+			return -1; \
 		} \
-		return (v == f->value); \
+		return (taken_value == f->value) ? 1 : 0; \
 	}
 
-static bool is_unconditional(const il_cpustate_t *cs, const decode_t *d)
+static int branch_outcome(const il_cpustate_t *cs, const decode_t *d)
 {
 	switch(d->op->mnem)
 	{
-		case mnem_bcc: flag_const_and_eq(c, 0);
-		case mnem_bcs: flag_const_and_eq(c, 1);
-		case mnem_bne: flag_const_and_eq(z, 0);
-		case mnem_beq: flag_const_and_eq(z, 1);
-		case mnem_bpl: flag_const_and_eq(n, 0);
-		case mnem_bmi: flag_const_and_eq(n, 1);
-		case mnem_bvc: flag_const_and_eq(v, 0);
-		case mnem_bvs: flag_const_and_eq(v, 1);
+		case mnem_bcc: flag_outcome(c, 0);
+		case mnem_bcs: flag_outcome(c, 1);
+		case mnem_bne: flag_outcome(z, 0);
+		case mnem_beq: flag_outcome(z, 1);
+		case mnem_bpl: flag_outcome(n, 0);
+		case mnem_bmi: flag_outcome(n, 1);
+		case mnem_bvc: flag_outcome(v, 0);
+		case mnem_bvs: flag_outcome(v, 1);
 		default:
 			break;
 	}
@@ -219,6 +223,8 @@ static void add_instruction_with_flags(block_t** block, il_op_t op,
 	p->operand[1].value = src;
 	p->org_op = (d ? d->op : NULL);
 	p->commit_flags = d->op->wflags;
+	p->host_flags = 0;
+	p->ctx = b->cur_ctx;
 	p->flags = flags;
 	p->emit_offset = 0;
 	memcpy(&p->state, cs, sizeof(p->state));
@@ -247,6 +253,9 @@ static void insert_instruction(block_t **block, u32 index, il_op_t op,
 		pnes_fatal("Insert got strange index...");
 	}
 
+	// Same copy as the instruction it goes in front of.
+	const u16 ctx = (index < b->num_instr) ? b->instr[index].ctx : b->cur_ctx;
+
 	for(int i = b->num_instr; i > (int)index; --i)
 	{
 		b->instr[i] = b->instr[i - 1];
@@ -262,6 +271,8 @@ static void insert_instruction(block_t **block, u32 index, il_op_t op,
 	p->operand[1].value = src;
 	p->org_op = NULL;
 	p->commit_flags = 0;
+	p->host_flags = 0;
+	p->ctx = ctx;
 	p->flags = 0;
 	p->emit_offset = 0;
 	memcpy(&p->state, cs, sizeof(p->state));
@@ -507,6 +518,10 @@ static void add_arith_instruction(block_t **b, il_cpustate_t *cs, const decode_t
 	{
 		a->state = il_regstate_dirty;
 		set_dirty_nz(cs);
+		if((op_adc == opcode) || (op_sbc == opcode))
+		{
+			set_dirty_cv(cs);
+		}
 	}
 
 	add_instruction(b, opcode, il_oper_a, 0, src.type, src.value, d, cs);
@@ -645,6 +660,7 @@ static bool try_trivial_merge(instruction_t *a, instruction_t *b)
 		}
 		asrc->immidiate += bsrc->immidiate;
 		a->commit_flags |= b->commit_flags;
+		a->host_flags |= b->host_flags;
 
 		b->flags |= JIT_IFLAG_DONT_ASSEMBLE;
 
@@ -654,28 +670,234 @@ static bool try_trivial_merge(instruction_t *a, instruction_t *b)
 	return false;
 }
 
-static void optimize_block(block_t *b)
+#define FLAGS_NVZC (PNES_FLAG_N | PNES_FLAG_V | PNES_FLAG_Z | PNES_FLAG_C)
+
+//
+// Can writer w hand flag to the in-block branch right after it in host EFLAGS?
+// Only N/Z, and only for writers whose emitters are known to leave N/Z valid when asked.
+//
+static bool can_feed_branch_in_host(const instruction_t *w, u8 flag)
+{
+	if(!w->org_op || !(w->org_op->wflags & flag) || !(flag & (PNES_FLAG_N | PNES_FLAG_Z)))
+	{
+		return false;
+	}
+
+	switch(w->operation)
+	{
+		case op_add:
+		case op_cmp:
+		case op_adc:
+		case op_sbc:
+		case op_and:
+		case op_xor:
+		case op_or:
+		case op_load:
+		case op_store: // TAX etc. Plain stores do not write flags.
+		case op_asl:
+		case op_lsr:
+		case op_rol:
+		case op_ror:
+		case op_bit:
+			break;
+		default:
+			return false;
+	}
+
+	// Read-modify-write on IO: the write-back call after the op clobbers host flags.
+	if((il_oper_mem == w->operand[0].type) && (w->operand[0].addr >= 0x2000))
+	{
+		return false;
+	}
+
+	// Through a pointer: the access has a memory and an IO path that leave different host flags.
+	if((oper_ind_x == w->org_op->oper) || (oper_ind_y == w->org_op->oper))
+	{
+		return false;
+	}
+
+	return true;
+}
+
+//
+// Flags live after the block's last instruction: what its successors read, from the region
+// graph of the block's entry.
+//
+static u8 block_live_out(const block_t *b, const graph_t *g)
+{
+	const instruction_t *last = b->instr + (b->num_instr - 1);
+
+	switch(last->operation)
+	{
+		case op_ccend:
+		{
+			u16 taken = last->operand[0].addr;
+			u16 fallthrough = last->operand[1].addr;
+			if(taken == last->org_addr)
+			{
+				return FLAGS_NVZC; // branch to itself: infinite loop exit to C
+			}
+			return graph_live_in_at(g, taken) | graph_live_in_at(g, fallthrough);
+		}
+		case op_jmpend:
+			if((il_oper_jmp == last->operand[0].type) && last->org_op && (mnem_brk != last->org_op->mnem))
+			{
+				return graph_live_in_at(g, (u16)last->operand[0].addr);
+			}
+			return FLAGS_NVZC;
+		default:
+			return FLAGS_NVZC; // RTS / RTI / JMP (ind) / JMP * / exits to C
+	}
+}
+
+static void optimize_block(block_t *b, const graph_t *g)
 {
 	instruction_t *it;
 	instruction_t * const last_inst = b->instr + (b->num_instr - 1);
-
-	u8 unsaved_flags = PNES_FLAG_N | PNES_FLAG_V | PNES_FLAG_Z | PNES_FLAG_C;
+	const u32 n = b->num_instr;
 
 	pnes_trap_assert(0 != b->num_instr, "Empty block...?");
 
 	//
-	// Figure out what flags we have to keep, and what flags can be omitted.
+	// Carry known at translation time (CLC; ADC / SEC; SBC #imm): the backend emits add/sub
+	// and does not read C. Exact on the single path from the block entry only, i.e. before
+	// the first in-block branch target. jit_assemble_block uses these flags as well.
 	//
-	for(it = last_inst; it >= b->instr; --it)
 	{
-		if(it->org_op)
+		bool seen_target = false;
+		for(u32 i = 0; i < n; ++i)
 		{
-			u8 f = it->commit_flags;
-			it->commit_flags &= unsaved_flags;
-			unsaved_flags &= ~(f);
-			unsaved_flags |= it->org_op->rflags;
+			it = b->instr + i;
+			if(it->flags & JIT_IFLAG_BRANCH_TARGET)
+			{
+				seen_target = true;
+			}
+			if(seen_target || (0 == i))
+			{
+				continue;
+			}
+
+			const il_regcontent_t *c = b->instr[i - 1].state.reg + il_oper_flag_c;
+			if(il_regstate_const != c->state)
+			{
+				continue;
+			}
+			if((op_adc == it->operation) && (0 == c->value))
+			{
+				it->flags |= JIT_IFLAG_KNOWN_C0;
+			}
+			else if((op_sbc == it->operation) && (il_oper_imm == it->operand[1].type) && (1 == c->value))
+			{
+				it->flags |= JIT_IFLAG_KNOWN_C1;
+			}
 		}
 	}
+
+	//
+	// Flag liveness, including loops formed by in-block (backward) branches. Two sets:
+	//   live - flag value is read later (from host or memory)
+	//   need - flag value must be in memory: read from memory, at a loop head (a
+	//          cycle-budget exit point) or at the block exit. An in-block Z/N branch fed
+	//          directly by its writer reads host EFLAGS and needs no store.
+	// Writers store (commit) only what is needed in memory.
+	//
+	u8 *live_in = calloc(n, 1);
+	u8 *need_in = calloc(n, 1);
+	s32 *target = malloc(n * sizeof(*target));
+	u8 *host_read = calloc(n, 1);
+
+	if(!live_in || !need_in || !target || !host_read)
+	{
+		pnes_fatal("Out of mem (flag liveness)\n");
+	}
+
+	for(u32 i = 0; i < n; ++i)
+	{
+		it = b->instr + i;
+		target[i] = -1;
+
+		if(op_jcc != it->operation)
+		{
+			continue;
+		}
+
+		for(u32 t = 0; t < n; ++t)
+		{
+			if((b->instr[t].org_addr == it->operand[0].addr) && (b->instr[t].ctx == it->ctx))
+			{
+				target[i] = (s32)t;
+				break;
+			}
+		}
+		pnes_trap_assert(target[i] >= 0, "In-block branch without target?\n");
+
+		u8 r = it->org_op->rflags & FLAGS_NVZC;
+		if((i > 0) && can_feed_branch_in_host(it - 1, r))
+		{
+			pnes_logf("Host fed branch at $%04X\n", it->org_addr);
+			host_read[i] = 1;
+			(it - 1)->host_flags = r;
+		}
+	}
+
+	const u8 live_out = block_live_out(b, g);
+
+	bool changed;
+	do
+	{
+		u8 live = live_out;
+		u8 need = live_out;
+		changed = false;
+
+		for(u32 i = n; i-- > 0;)
+		{
+			it = b->instr + i;
+
+			if(target[i] >= 0)
+			{
+				live |= live_in[target[i]];
+				need |= need_in[target[i]];
+			}
+
+			if(it->org_op)
+			{
+				u8 w = it->org_op->wflags & FLAGS_NVZC;
+				u8 r = it->org_op->rflags & FLAGS_NVZC;
+
+				if(it->flags & (JIT_IFLAG_KNOWN_C0 | JIT_IFLAG_KNOWN_C1))
+				{
+					r &= ~PNES_FLAG_C;
+				}
+
+				it->commit_flags = w & need;
+
+				live = (live & ~w) | r;
+				need &= ~w;
+				if(!host_read[i])
+				{
+					need |= r;
+				}
+			}
+
+			if(it->flags & JIT_IFLAG_LOOP_HEAD)
+			{
+				need |= live;
+			}
+
+			if((live_in[i] != live) || (need_in[i] != need))
+			{
+				live_in[i] = live;
+				need_in[i] = need;
+				changed = true;
+			}
+		}
+	}
+	while(changed);
+
+	free(live_in);
+	free(need_in);
+	free(target);
+	free(host_read);
 	//
 	// Merge trivial neighbours.
 	//
@@ -699,16 +921,29 @@ static void optimize_block(block_t *b)
 	}
 }
 
-static instruction_t *get_instruction_from_addr(block_t *b, u16 addr)
+// First instruction of the code at addr in inlined copy ctx (a callee can be in a block twice).
+static instruction_t *get_instruction_from_addr(block_t *b, u16 addr, u16 ctx)
 {
 	for(u32 i = 0; i < b->num_instr; ++i)
 	{
-		if(b->instr[i].org_addr == addr)
+		if((b->instr[i].org_addr == addr) && (b->instr[i].ctx == ctx))
 		{
 			return b->instr + i;
 		}
 	}
 	return NULL;
+}
+
+static bool has_folded_from(const block_t *b, const instruction_t *from)
+{
+	for(const instruction_t *p = from; p < (b->instr + b->num_instr); ++p)
+	{
+		if(p->flags & JIT_IFLAG_FOLDED)
+		{
+			return true;
+		}
+	}
+	return false;
 }
 
 static bool has_internal_branches(const block_t *b)
@@ -732,7 +967,9 @@ static u32 add_next_cycles_op(block_t **block, u32 index)
 	const instruction_t *org = (b->instr + index);
 	u32 cycles = org->org_op->cycles;
 
-	il_op_t op = (org->flags & JIT_IFLAG_BRANCH_TARGET)
+	// Block entry always checks the budget, so loops spanning several blocks can't run forever.
+	// So do loop heads; forward branch targets (merge points) only need a new segment.
+	il_op_t op = ((0 == index) || (org->flags & JIT_IFLAG_LOOP_HEAD))
 		? op_ccycles
 		: op_cycles;
 
@@ -798,10 +1035,15 @@ static void insert_cycle_counts(block_t **block)
 
 			for(u32 i = 0; i < b->num_instr; ++i)
 			{
+				if(b->instr[i].flags & JIT_IFLAG_COMPOSITE)
+				{
+					continue;
+				}
 				cycles += b->instr[i].org_op->cycles;
 			}
 
-			insert_instruction(block, 0, op_cycles, il_oper_clocks, cycles, il_oper_none, 0,
+			// ccycles: block entry always checks the budget (see add_next_cycles_op).
+			insert_instruction(block, 0, op_ccycles, il_oper_clocks, cycles, il_oper_none, 0,
 				b->instr[0].org_addr, &cs);
 			return;
 		}
@@ -817,6 +1059,38 @@ static void insert_cycle_counts(block_t **block)
 	}
 }
 
+#define JIT_NO_GRAPH_CTX 0xFFFF
+
+// A JSR the decoder inlined (decoding went on in the callee).
+typedef struct inline_call
+{
+	u16 ret;			// return site
+	u16 ctx;			// copy of the caller
+	u16 gctx;			// the caller's context in the region graph (JIT_NO_GRAPH_CTX: not in it)
+	bool collapse;		// the graph proved the RTS can be collapsed
+}
+inline_call_t;
+
+// Verdict of the JSR at jsr in graph context gctx, and the callee's context.
+static u8 call_verdict(const graph_t *g, u16 gctx, u16 jsr, u16 *callee_gctx)
+{
+	*callee_gctx = JIT_NO_GRAPH_CTX;
+	if(JIT_NO_GRAPH_CTX == gctx)
+	{
+		return gverdict_unknown;
+	}
+	for(u32 i = 0; i < g->num_calls; ++i)
+	{
+		const gcall_t *c = g->calls + i;
+		if((c->caller_ctx == gctx) && (c->jsr_addr == jsr))
+		{
+			*callee_gctx = c->callee_ctx;
+			return c->verdict;
+		}
+	}
+	return gverdict_unknown;
+}
+
 static jit_page_t *translate_at(u16 addr)
 {
 	u16 start = addr;
@@ -828,8 +1102,38 @@ static jit_page_t *translate_at(u16 addr)
 	il_cpustate_t cs;
 	memset(&cs, 0, sizeof(cs));
 
+	// Region graph of the entry: which inlined calls collapse, and the flags live at the exits.
+	graph_t *g = graph_build(start, NULL);
+
+	// Inlined JSRs the decoder is inside of, innermost last.
+	inline_call_t calls[JIT_MAX_INLINE_DEPTH];
+	u32 num_calls = 0;
+	u16 num_ctx = 0;
+	u16 gctx = GRAPH_ROOT_CTX;
+
+	// Targets of forward in-block branches, not decoded yet (see the Bcc case).
+	struct { u16 addr; u16 ctx; } fwd_pending[JIT_MAX_FWD_BRANCHES];
+	u32 num_fwd = 0;
+
 	for(;;)
 	{
+		//
+		// Merge point: the state arriving from the branch is not tracked, forget all constants.
+		//
+		for(u32 f = 0; f < num_fwd;)
+		{
+			if((fwd_pending[f].addr != addr) || (fwd_pending[f].ctx != b->cur_ctx))
+			{
+				++f;
+				continue;
+			}
+			fwd_pending[f] = fwd_pending[--num_fwd];
+			for(u32 r = 0; r < pnes_countof(cs.reg); ++r)
+			{
+				cs.reg[r].state = il_regstate_dirty;
+			}
+		}
+
 		//
 		// TODO XXX - Bcc can jump back into RAM; 0xFFFF can wrap to RAM.
 		//
@@ -909,7 +1213,12 @@ static jit_page_t *translate_at(u16 addr)
 			{
 				if(oper_jmp == d.op->oper)
 				{
-					if(!add_jmp_instruction(&b, &addr, &cs, &d))
+					// Already decoded in this block: inlining would decode the same code again, forever.
+					if(get_instruction_from_addr(b, d.operand.as_u16, b->cur_ctx))
+					{
+						add_instruction(&b, op_jmpend, il_oper_jmp, d.operand.as_u16, il_oper_none, 0, &d, &cs);
+					}
+					else if(!add_jmp_instruction(&b, &addr, &cs, &d))
 					{
 						pnes_logf("Inlining unconditional jump => 0x%08X\n", addr);
 						continue;
@@ -940,15 +1249,44 @@ static jit_page_t *translate_at(u16 addr)
 			case mnem_jsr:
 				add_instruction(&b, op_push, il_oper_none, 0, il_oper_imm, (addr + 2) >> 8, &d, &cs);
 				add_instruction_with_flags(&b, op_push, il_oper_none, 0, il_oper_imm, (addr + 2) & 0xFF, &d, &cs, JIT_IFLAG_COMPOSITE);
-				if(!add_jmp_instruction(&b, &addr, &cs, &d))
+				//
+				// Inline the callee: decoding goes on there, in a new copy. The return address is
+				// pushed for real, so every exit from inside the callee leaves a correct stack.
+				//
+				if((num_calls >= JIT_MAX_INLINE_DEPTH) || (b->num_instr >= JIT_MAX_INLINE_INSTRS))
 				{
+					add_instruction(&b, op_jmpend, il_oper_jmp, d.operand.as_u16, il_oper_none, 0, &d, &cs);
+				}
+				else if(!add_jmp_instruction(&b, &addr, &cs, &d))
+				{
+					inline_call_t *c = calls + num_calls++;
+					c->ret = (u16)(d.addr.addr + d.size);
+					c->ctx = b->cur_ctx;
+					c->gctx = gctx;
+					c->collapse = (gverdict_collapsible == call_verdict(g, gctx, d.addr.addr, &gctx));
+					b->cur_ctx = ++num_ctx;
 					pnes_logf("Inlined JSR...\n");
 					continue;
 				}
 				set_flags_on_last(b, JIT_IFLAG_COMPOSITE);
 				goto end_of_block;
-			
+
 			case mnem_rts:
+				//
+				// Return from an inlined callee that provably leaves its return address alone:
+				// drop it and go on at the return site. Anything else returns through the stack.
+				//
+				if(num_calls && calls[num_calls - 1].collapse)
+				{
+					const inline_call_t *c = calls + --num_calls;
+					add_instruction(&b, op_drop, il_oper_sp, 0, il_oper_imm, 2, &d, &cs);
+					cs.reg[il_oper_sp].state = il_regstate_dirty;
+					addr = c->ret;
+					b->cur_ctx = c->ctx;
+					gctx = c->gctx;
+					pnes_logf("Collapsed RTS at $%04X\n", d.addr.addr);
+					continue;
+				}
 				add_instruction(&b, op_ret, il_oper_imm, 1, il_oper_none, 0, &d, &cs);
 				goto end_of_block;
 			case mnem_brk:
@@ -984,42 +1322,63 @@ static jit_page_t *translate_at(u16 addr)
 			case mnem_bvs:
 			{
 				u16 target = d.operand.as_u16;
-				instruction_t *to = get_instruction_from_addr(b, target);
+				instruction_t *to = get_instruction_from_addr(b, target, b->cur_ctx);
 				//
 				// If this branches to an already seen instruction in this block, inline
 				// the bcc and have the target check for interrupts.
 				//
 				if(to)
 				{
-					pnes_logf("BRANCHING IN BLOCK MAKE SURE THIS WORKS\n");
-					to->flags |= JIT_IFLAG_BRANCH_TARGET;
-					add_instruction(&b, op_jcc, il_oper_jmp, d.operand.as_u16,
-						il_oper_none, 0, &d, &cs);
-					break;
-				}
-				/*
-				else if(is_unconditional(&cs, &d))
-				{
-					if(target < start)
+					//
+					// A loop over a folded branch would be wrong: the fold used the flag state
+					// of the first pass only. Leave the block instead, the target gets its own.
+					//
+					if(!has_folded_from(b, to))
 					{
-						pnes_logf("Inlining const (back) Jcc (At 0x%08X in 0x%08X)\n", addr, start);
-						start = addr = target;
-						continue;
+						pnes_logf("BRANCHING IN BLOCK MAKE SURE THIS WORKS\n");
+						to->flags |= JIT_IFLAG_BRANCH_TARGET | JIT_IFLAG_LOOP_HEAD;
+						add_instruction(&b, op_jcc, il_oper_jmp, d.operand.as_u16,
+							il_oper_none, 0, &d, &cs);
+						break;
 					}
-					else if(target > addr)
+				}
+				//
+				// Branch on a flag known at translation time (CLC; BCC / LDA #0; BEQ): fold it.
+				// The constant state is only trustworthy before the first in-block branch
+				// target, a loop back to there could arrive with other flags.
+				//
+				else if(!has_internal_branches(b) && (target != d.addr.addr))
+				{
+					int outcome = branch_outcome(&cs, &d);
+
+					if(0 == outcome)
 					{
-						pnes_logf("Inlining const (fwd) Jcc (At 0x%08X in 0x%08X)\n", addr, start);
+						pnes_logf("Folding never taken Bcc at $%04X\n", d.addr.addr);
+						add_instruction_with_flags(&b, op_nop, il_oper_none, 0, il_oper_none, 0, &d, &cs, JIT_IFLAG_FOLDED);
+						break;
+					}
+					if((1 == outcome)
+					&& (PAGE_FLAG_FIXED == (pnes_page(target).flags & (PAGE_FLAG_FIXED | PAGE_FLAG_IO_READ | PAGE_FLAG_VOLATILE))))
+					{
+						pnes_logf("Folding always taken Bcc at $%04X -> $%04X\n", d.addr.addr, target);
+						add_instruction_with_flags(&b, op_nop, il_oper_none, 0, il_oper_none, 0, &d, &cs, JIT_IFLAG_FOLDED);
 						addr = target;
 						continue;
 					}
-					else if(target == addr)
-					{
-						dump_block(b);
-						pnes_fatal("Fix this!\n");
-					}
 				}
-				*/
-				(void)start;
+				//
+				// Forward branch: keep decoding the fall-through, the target becomes a merge point
+				// when the decoder gets there. If it never does, the block is cut back to end at
+				// this branch (end_of_block).
+				//
+				if(!to && (target > d.addr.addr) && (num_fwd < JIT_MAX_FWD_BRANCHES) && pnes_addr_is_jit_rom(target))
+				{
+					fwd_pending[num_fwd].addr = target;
+					fwd_pending[num_fwd].ctx = b->cur_ctx;
+					++num_fwd;
+					add_instruction(&b, op_jcc, il_oper_jmp, target, il_oper_none, 0, &d, &cs);
+					break;
+				}
 				add_instruction(&b, op_ccend, il_oper_jmp, d.operand.as_u16, il_oper_jmp, d.addr.addr + d.size, &d, &cs);
 			}
 			goto end_of_block;
@@ -1036,6 +1395,47 @@ static jit_page_t *translate_at(u16 addr)
 end_of_block:
 
 	//
+	// Forward branches whose target was never reached: the block ends at the first one instead
+	// (a normal conditional exit), which can orphan others behind it. Then mark the targets of
+	// what is left.
+	//
+	for(;;)
+	{
+		u32 cut = b->num_instr;
+		for(u32 i = 0; i < b->num_instr; ++i)
+		{
+			const instruction_t *p = b->instr + i;
+			if((op_jcc == p->operation) && !get_instruction_from_addr(b, (u16)p->operand[0].value, p->ctx))
+			{
+				cut = i;
+				break;
+			}
+		}
+		if(cut == b->num_instr)
+		{
+			break;
+		}
+		instruction_t *p = b->instr + cut;
+		pnes_logf("Forward branch at $%04X ends the block\n", p->org_addr);
+		p->operation = op_ccend;
+		p->operand[1].type = il_oper_jmp;
+		p->operand[1].value = (u16)(p->org_addr + 2);
+		b->num_instr = cut + 1;
+	}
+	for(u32 i = 0; i < b->num_instr; ++i)
+	{
+		b->instr[i].flags &= ~(JIT_IFLAG_BRANCH_TARGET | JIT_IFLAG_LOOP_HEAD);
+	}
+	for(u32 i = 0; i < b->num_instr; ++i)
+	{
+		if(op_jcc == b->instr[i].operation)
+		{
+			instruction_t *to = get_instruction_from_addr(b, (u16)b->instr[i].operand[0].value, b->instr[i].ctx);
+			to->flags |= JIT_IFLAG_BRANCH_TARGET | ((to <= (b->instr + i)) ? JIT_IFLAG_LOOP_HEAD : 0);
+		}
+	}
+
+	//
 	// Successfully found the entire block, JIT it!
 	//
 #ifdef PNES_DEBUG
@@ -1045,7 +1445,7 @@ end_of_block:
 
 	insert_cycle_counts(&b);
 
-	optimize_block(b);
+	optimize_block(b, g);
 
 #ifdef PNES_DEBUG
 	pnes_logf("--- POST optimization ---\n");
@@ -1054,7 +1454,9 @@ end_of_block:
 #endif
 
 	page = jit_assemble_block(b);
+	PNES_STAT(pnes_stats->translations++);
 cleanup:
+	graph_free(g);
 	if(b)
 	{
 		free(b);
@@ -1082,6 +1484,7 @@ jit_page_t *get_next_jit_page(void)
 		do
 		{
 			emu_step();
+			PNES_STAT(pnes_stats->interp_steps++);
 			pg = pnes->page_table + pnes_page_idx(pnes->pc);
 		}
 		while(pg->flags & (PAGE_FLAG_IO_READ | PAGE_FLAG_VOLATILE));
@@ -1110,6 +1513,7 @@ u32 jit_exec(void)
 	{
 		// pnes_logf("Entering: 0x%04X\n", pnes->pc);
 		reason = jit_enter(pnes, (jit_code_proto)jit_page->entrypoint);
+		PNES_STAT(pnes_stats->exits[reason & 7]++);
 		// pnes_logf("Exit reason: %d (0x%04X)\n", reason, pnes->pc);
 		if(JIT_EXIT_NOT_TRANSLATED == reason)
 		{

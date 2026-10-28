@@ -1,0 +1,1688 @@
+AS65 Assembler for R6502 [1.42].                                     Page    1
+------------------------------- supertest.asm --------------------------------
+
+1252 lines read, no errors in pass 1.
+                        ;
+                        ; supertest.asm - targeted tests for pnes JIT edge cas
+                        ;
+                        ; Every check deadlocks on failure (Bcc * / jmp *), so
+                        ; which check failed (see supertest.lst). On success i
+                        ;
+                        ; Assemble (from test/test_data):
+                        ;   as65_142\as65.exe -l -lsupertest.lst -m -n -z -osu
+                        ;
+                        ; All code must stay at $C000 or above: test.c runs th
+                        ; functional test in the same process, and the JIT cac
+                        ;
+                        
+                        trap    macro
+                                jmp *           ;failed anyway
+                                endm
+                        trap_eq macro
+                                beq *           ;failed equal (zero)
+                                endm
+                        trap_ne macro
+                                bne *           ;failed not equal (non zero)
+                                endm
+                        trap_cs macro
+                                bcs *           ;failed carry set
+                                endm
+                        trap_cc macro
+                                bcc *           ;failed carry clear
+                                endm
+                        trap_mi macro
+                                bmi *           ;failed minus (bit 7 set)
+                                endm
+                        trap_pl macro
+                                bpl *           ;failed plus (bit 7 clear)
+                                endm
+                        trap_vs macro
+                                bvs *           ;failed overflow set
+                                endm
+                        trap_vc macro
+                                bvc *           ;failed overflow clear
+                                endm
+                        
+                        ; Make the binary start at $0000 so it is a full 64K i
+0000 =                          org $0000
+0000 : 00                       db  0
+                        
+c000 =                          org $C000
+c000 :                  start
+c000 : d8                       cld
+c001 : a2ff                     ldx #$ff
+c003 : 9a                       txs
+                        
+                        ; ---- 1. abs,X / abs,Y crossing the $0800 RAM mirror 
+                        ; $07F0+$20 = $0810, which mirrors $0010.
+                        
+c004 : a95a                     lda #$5a
+c006 : 8510                     sta $10
+c008 : a220                     ldx #$20
+c00a : a900                     lda #0
+c00c : bdf007                   lda $07f0,x
+c00f : c95a                     cmp #$5a
+                                trap_ne
+AS65 Assembler for R6502 [1.42].                                     Page    2
+------------------------------- supertest.asm --------------------------------
+
+c011 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c013 : a020                     ldy #$20
+c015 : a900                     lda #0
+c017 : b9f007                   lda $07f0,y
+c01a : c95a                     cmp #$5a
+                                trap_ne
+c01c : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+c01e : a9a5                     lda #$a5
+c020 : 9df007                   sta $07f0,x
+c023 : a510                     lda $10
+c025 : c9a5                     cmp #$a5
+                                trap_ne
+c027 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c029 : a93c                     lda #$3c
+c02b : 99f007                   sta $07f0,y
+c02e : a510                     lda $10
+c030 : c93c                     cmp #$3c
+                                trap_ne
+c032 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; read-modify-write through the wrapped address
+c034 : fef007                   inc $07f0,x
+c037 : a510                     lda $10
+c039 : c93d                     cmp #$3d
+                                trap_ne
+c03b : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c03d : 1ef007                   asl $07f0,x
+c040 : a510                     lda $10
+c042 : c97a                     cmp #$7a
+                                trap_ne
+c044 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; base near the boundary, index that does not cross: $
+c046 : a977                     lda #$77
+c048 : 8df507                   sta $07f5
+c04b : a205                     ldx #$05
+c04d : a900                     lda #0
+c04f : bdf007                   lda $07f0,x
+c052 : c977                     cmp #$77
+                                trap_ne
+c054 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; mirrored base that crosses: $0FF0+$20 = $1010, mirro
+c056 : a220                     ldx #$20
+c058 : a9c3                     lda #$c3
+c05a : 9df00f                   sta $0ff0,x
+c05d : a510                     lda $10
+c05f : c9c3                     cmp #$c3
+                                trap_ne
+c061 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; mirrored base that does not cross: $0A00+$05 = $0A05
+c063 : a205                     ldx #$05
+AS65 Assembler for R6502 [1.42].                                     Page    3
+------------------------------- supertest.asm --------------------------------
+
+c065 : a999                     lda #$99
+c067 : 9d000a                   sta $0a00,x
+c06a : ad0502                   lda $0205
+c06d : c999                     cmp #$99
+                                trap_ne
+c06f : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c071 : a005                     ldy #$05
+c073 : a998                     lda #$98
+c075 : 99001a                   sta $1a00,y
+c078 : ad0502                   lda $0205
+c07b : c998                     cmp #$98
+                                trap_ne
+c07d : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; ---- 2. flags around the wrapped address calculation
+                        ; The wrap uses an x64 AND, which clobbers host flags.
+                        
+c07f : a220                     ldx #$20
+c081 : a905                     lda #$05
+c083 : 8510                     sta $10
+c085 : 38                       sec
+c086 : a910                     lda #$10
+c088 : 7df007                   adc $07f0,x     ; $10 + $05 + C(1)
+c08b : c916                     cmp #$16
+                                trap_ne
+c08d : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c08f : 18                       clc
+c090 : a910                     lda #$10
+c092 : 7df007                   adc $07f0,x     ; $10 + $05 + C(0)
+c095 : c915                     cmp #$15
+                                trap_ne
+c097 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; flags set before a wrapped store must still be corre
+c099 : a900                     lda #0          ; Z=1
+c09b : 9df007                   sta $07f0,x
+                                trap_ne
+c09e : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c0a0 : a980                     lda #$80        ; N=1 Z=0
+c0a2 : 9df007                   sta $07f0,x
+                                trap_pl
+c0a5 : 10fe            >        bpl *           ;failed plus (bit 7 clear)
+                        
+                                trap_eq
+c0a7 : f0fe            >        beq *           ;failed equal (zero)
+                        
+c0a9 : 38                       sec
+c0aa : 9df007                   sta $07f0,x
+                                trap_cc
+c0ad : 90fe            >        bcc *           ;failed carry clear
+                        
+c0af : 18                       clc
+c0b0 : 9df007                   sta $07f0,x
+                                trap_cs
+c0b3 : b0fe            >        bcs *           ;failed carry set
+                        
+                        
+AS65 Assembler for R6502 [1.42].                                     Page    4
+------------------------------- supertest.asm --------------------------------
+
+                        ; ---- 3. flags across push / pop ----
+                        ; The x64 inc/dec of the stack pointer keeps CF but ch
+                        
+c0b5 : a905                     lda #$05
+c0b7 : c905                     cmp #$05        ; Z=1 C=1 N=0
+c0b9 : 48                       pha
+                                trap_ne
+c0ba : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                                trap_cc
+c0bc : 90fe            >        bcc *           ;failed carry clear
+                        
+                                trap_mi
+c0be : 30fe            >        bmi *           ;failed minus (bit 7 set)
+                        
+c0c0 : 68                       pla
+c0c1 : a905                     lda #$05
+c0c3 : c906                     cmp #$06        ; Z=0 C=0 N=1
+c0c5 : 48                       pha
+                                trap_eq
+c0c6 : f0fe            >        beq *           ;failed equal (zero)
+                        
+                                trap_cs
+c0c8 : b0fe            >        bcs *           ;failed carry set
+                        
+                                trap_pl
+c0ca : 10fe            >        bpl *           ;failed plus (bit 7 clear)
+                        
+c0cc : 68                       pla
+                        
+                        ; JSR pushes the return address twice
+c0cd : a905                     lda #$05
+c0cf : c905                     cmp #$05
+c0d1 : 203dc7                   jsr check_z_set
+c0d4 : a905                     lda #$05
+c0d6 : c906                     cmp #$06
+c0d8 : 2040c7                   jsr check_z_clear
+                        
+                        ; ---- 4. IO through the PPU OAM registers ($2003 addr
+                        
+c0db : a905                     lda #$05
+c0dd : 8d0320                   sta $2003
+c0e0 : a9ab                     lda #$ab
+c0e2 : 8d0420                   sta $2004       ; OAM[5] = $AB
+c0e5 : a905                     lda #$05
+c0e7 : 8d0320                   sta $2003
+c0ea : a900                     lda #0
+c0ec : ad0420                   lda $2004       ; reads do not increment the O
+c0ef : c9ab                     cmp #$ab
+                                trap_ne
+c0f1 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; indexed IO
+c0f3 : a203                     ldx #$03
+c0f5 : a907                     lda #$07
+c0f7 : 9d0020                   sta $2000,x     ; $2003 = 7
+c0fa : a204                     ldx #$04
+c0fc : a9cd                     lda #$cd
+c0fe : 9d0020                   sta $2000,x     ; OAM[7] = $CD
+c101 : a907                     lda #$07
+c103 : 8d0320                   sta $2003
+AS65 Assembler for R6502 [1.42].                                     Page    5
+------------------------------- supertest.asm --------------------------------
+
+c106 : a900                     lda #0
+c108 : bd0020                   lda $2000,x     ; $2004
+c10b : c9cd                     cmp #$cd
+                                trap_ne
+c10d : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; flags from an IO read
+c10f : a907                     lda #$07
+c111 : 8d0320                   sta $2003
+c114 : a900                     lda #0          ; Z=1 N=0
+c116 : ad0420                   lda $2004       ; $CD: Z=0 N=1
+                                trap_eq
+c119 : f0fe            >        beq *           ;failed equal (zero)
+                        
+                                trap_pl
+c11b : 10fe            >        bpl *           ;failed plus (bit 7 clear)
+                        
+                        
+                        ; ---- 5. indirect addressing into RAM mirrors ----
+                        
+c11d : a9f0                     lda #$f0
+c11f : 8520                     sta $20
+c121 : a907                     lda #$07
+c123 : 8521                     sta $21         ; ($20) = $07F0
+c125 : a020                     ldy #$20
+c127 : a9e1                     lda #$e1
+c129 : 9120                     sta ($20),y     ; $07F0+$20 = $0810, mirrors $
+c12b : a510                     lda $10
+c12d : c9e1                     cmp #$e1
+                                trap_ne
+c12f : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c131 : a95f                     lda #$5f
+c133 : 8510                     sta $10
+c135 : a900                     lda #0
+c137 : b120                     lda ($20),y
+c139 : c95f                     cmp #$5f
+                                trap_ne
+c13b : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+c13d : a905                     lda #$05
+c13f : 8522                     sta $22
+c141 : a90a                     lda #$0a
+c143 : 8523                     sta $23         ; ($22) = $0A05, mirrors $0205
+c145 : a202                     ldx #$02
+c147 : a94b                     lda #$4b
+c149 : 8120                     sta ($20,x)     ; pointer at $22
+c14b : ad0502                   lda $0205
+c14e : c94b                     cmp #$4b
+                                trap_ne
+c150 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c152 : a94c                     lda #$4c
+c154 : 8d0502                   sta $0205
+c157 : a900                     lda #0
+c159 : a120                     lda ($20,x)
+c15b : c94c                     cmp #$4c
+                                trap_ne
+c15d : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+AS65 Assembler for R6502 [1.42].                                     Page    6
+------------------------------- supertest.asm --------------------------------
+
+                        
+                        ; ---- 6. abs,X / abs,Y crossing 2K page boundaries ou
+                        
+                        ; ROM table straddling $D800 (contiguous)
+c15f : a20c                     ldx #$0c
+c161 : a900                     lda #0
+c163 : bdf8d7                   lda rom_table,x ; $D7F8+$0C = $D804
+c166 : c9c4                     cmp #$c4
+                                trap_ne
+c168 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c16a : a002                     ldy #$02
+c16c : a900                     lda #0
+c16e : b9f8d7                   lda rom_table,y ; $D7FA, no cross
+c171 : c9b2                     cmp #$b2
+                                trap_ne
+c173 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; ex_ram straddling $6800 (contiguous)
+c175 : a20c                     ldx #$0c
+c177 : a9e7                     lda #$e7
+c179 : 9df867                   sta $67f8,x     ; $6804
+c17c : a900                     lda #0
+c17e : ad0468                   lda $6804
+c181 : c9e7                     cmp #$e7
+                                trap_ne
+c183 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c185 : a900                     lda #0
+c187 : bdf867                   lda $67f8,x
+c18a : c9e7                     cmp #$e7
+                                trap_ne
+c18c : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; ex_ram into ROM: $7FF8+$0C = $8004 (not contiguous)
+c18e : a20c                     ldx #$0c
+c190 : a900                     lda #0
+c192 : bdf87f                   lda $7ff8,x
+c195 : c994                     cmp #$94
+                                trap_ne
+c197 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c199 : a202                     ldx #$02
+c19b : a96a                     lda #$6a
+c19d : 8dfa7f                   sta $7ffa       ; same base, no cross
+c1a0 : a900                     lda #0
+c1a2 : bdf87f                   lda $7ff8,x
+c1a5 : c96a                     cmp #$6a
+                                trap_ne
+c1a7 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; wrap past $FFFF: $FFF8+$10 = $0008
+c1a9 : a93e                     lda #$3e
+c1ab : 8508                     sta $08
+c1ad : a210                     ldx #$10
+c1af : a900                     lda #0
+c1b1 : bdf8ff                   lda $fff8,x
+c1b4 : c93e                     cmp #$3e
+                                trap_ne
+AS65 Assembler for R6502 [1.42].                                     Page    7
+------------------------------- supertest.asm --------------------------------
+
+c1b6 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; ---- 7. host flags kept across instructions that do 
+                        
+                        ; carry across INX/DEX/INY/DEY and INC/DEC memory (x64
+c1b8 : 38                       sec
+c1b9 : a205                     ldx #$05
+c1bb : ca                       dex
+                                trap_cc
+c1bc : 90fe            >        bcc *           ;failed carry clear
+                        
+c1be : e8                       inx
+                                trap_cc
+c1bf : 90fe            >        bcc *           ;failed carry clear
+                        
+c1c1 : a005                     ldy #$05
+c1c3 : 88                       dey
+                                trap_cc
+c1c4 : 90fe            >        bcc *           ;failed carry clear
+                        
+c1c6 : c8                       iny
+                                trap_cc
+c1c7 : 90fe            >        bcc *           ;failed carry clear
+                        
+c1c9 : 18                       clc
+c1ca : ca                       dex
+                                trap_cs
+c1cb : b0fe            >        bcs *           ;failed carry set
+                        
+c1cd : e610                     inc $10
+                                trap_cs
+c1cf : b0fe            >        bcs *           ;failed carry set
+                        
+c1d1 : 38                       sec
+c1d2 : c610                     dec $10
+                                trap_cc
+c1d4 : 90fe            >        bcc *           ;failed carry clear
+                        
+                        
+                        ; Z/N from INX/DEX themselves
+c1d6 : a201                     ldx #$01
+c1d8 : ca                       dex
+                                trap_ne
+c1d9 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c1db : ca                       dex
+                                trap_pl
+c1dc : 10fe            >        bpl *           ;failed plus (bit 7 clear)
+                        
+                                trap_eq
+c1de : f0fe            >        beq *           ;failed equal (zero)
+                        
+                        
+                        ; V must survive INX (x64 inc clobbers OF)
+c1e0 : 18                       clc
+c1e1 : a97f                     lda #$7f
+c1e3 : 6901                     adc #$01        ; V=1
+c1e5 : e8                       inx
+                                trap_vc
+c1e6 : 50fe            >        bvc *           ;failed overflow clear
+                        
+AS65 Assembler for R6502 [1.42].                                     Page    8
+------------------------------- supertest.asm --------------------------------
+
+c1e8 : b8                       clv
+c1e9 : e8                       inx
+                                trap_vs
+c1ea : 70fe            >        bvs *           ;failed overflow set
+                        
+                        
+                        ; memory stores keep N/Z, register transfers recompute
+c1ec : a900                     lda #0
+c1ee : 8510                     sta $10
+                                trap_ne
+c1f0 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c1f2 : a980                     lda #$80
+c1f4 : 8510                     sta $10
+                                trap_pl
+c1f6 : 10fe            >        bpl *           ;failed plus (bit 7 clear)
+                        
+c1f8 : a900                     lda #0          ; Z=1
+c1fa : a205                     ldx #$05
+c1fc : 8a                       txa             ; Z=0 N=0
+                                trap_eq
+c1fd : f0fe            >        beq *           ;failed equal (zero)
+                        
+                                trap_mi
+c1ff : 30fe            >        bmi *           ;failed minus (bit 7 set)
+                        
+c201 : a990                     lda #$90
+c203 : aa                       tax             ; N=1
+                                trap_pl
+c204 : 10fe            >        bpl *           ;failed plus (bit 7 clear)
+                        
+c206 : a000                     ldy #0
+c208 : 98                       tya             ; Z=1
+                                trap_ne
+c209 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; CLC/SEC whose result is overwritten
+c20b : 18                       clc
+c20c : 38                       sec
+c20d : a901                     lda #$01
+c20f : 6901                     adc #$01        ; 1+1+C(1)
+c211 : c903                     cmp #$03
+                                trap_ne
+c213 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c215 : 38                       sec
+c216 : 18                       clc
+                                trap_cs
+c217 : b0fe            >        bcs *           ;failed carry set
+                        
+c219 : a901                     lda #$01
+c21b : 6901                     adc #$01        ; 1+1+C(0)
+c21d : c902                     cmp #$02
+                                trap_ne
+c21f : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; flags after an in-block loop (cycle op after the loo
+c221 : 38                       sec
+c222 : a204                     ldx #$04
+c224 :                  st_loop
+AS65 Assembler for R6502 [1.42].                                     Page    9
+------------------------------- supertest.asm --------------------------------
+
+c224 : ca                       dex
+c225 : d0fd                     bne st_loop
+                                trap_ne
+c227 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                                trap_cc
+c229 : 90fe            >        bcc *           ;failed carry clear
+                        
+                                trap_mi
+c22b : 30fe            >        bmi *           ;failed minus (bit 7 set)
+                        
+                        
+                        ; ---- 8. JSR/RTS ----
+                        
+                        ; leaf subroutine: the RTS ends up in the same block a
+c22d : a200                     ldx #0
+c22f : 2030c7                   jsr leaf_inx
+c232 : 2030c7                   jsr leaf_inx
+c235 : 2030c7                   jsr leaf_inx
+c238 : e003                     cpx #3
+                                trap_ne
+c23a : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; same call site run repeatedly: later iterations use 
+c23c : a200                     ldx #0
+c23e : a005                     ldy #5
+c240 :                  call_loop
+c240 : 2030c7                   jsr leaf_inx
+c243 : 88                       dey
+c244 : d0fa                     bne call_loop
+c246 : e005                     cpx #5
+                                trap_ne
+c248 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; callee that changes its return address: the expected
+c24a : a200                     ldx #0
+c24c : 2032c7                   jsr leaf_redirect
+                                trap            ; must not return here
+c24f : 4c4fc2          >        jmp *           ;failed anyway
+                        
+c252 :                  redirect_target
+c252 : e042                     cpx #$42
+                                trap_ne
+c254 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c256 : ba                       tsx
+c257 : e0ff                     cpx #$ff        ; stack balanced again
+                                trap_ne
+c259 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; ---- 9. flags inside loops within one block ----
+                        
+                        ; BIT feeding a backward branch: N=1, V=1, Z=1 (A & $C
+c25b : a9c0                     lda #$c0
+c25d : 8511                     sta $11
+c25f : a900                     lda #$00
+c261 :                  bit_wait_n
+c261 : 2411                     bit $11
+c263 : 10fc                     bpl bit_wait_n
+AS65 Assembler for R6502 [1.42].                                     Page   10
+------------------------------- supertest.asm --------------------------------
+
+                                trap_vc         ; V read after the loop, so BI
+c265 : 50fe            >        bvc *           ;failed overflow clear
+                        
+c267 :                  bit_wait_z
+c267 : 2411                     bit $11
+c269 : d0fc                     bne bit_wait_z
+                                trap_vc
+c26b : 50fe            >        bvc *           ;failed overflow clear
+                        
+                        
+                        ; C written before a backward branch, overwritten afte
+c26d : a900                     lda #0
+c26f : 8512                     sta $12
+c271 : a203                     ldx #3
+c273 : 38                       sec
+c274 :                  carry_loop
+c274 : a512                     lda $12
+c276 : 6900                     adc #0          ; $12 += C: 1 on the first pas
+c278 : 8512                     sta $12
+c27a : 18                       clc
+c27b : ca                       dex
+c27c : d0f6                     bne carry_loop
+c27e : 38                       sec             ; kills C after the loop (line
+c27f : a512                     lda $12
+c281 : c901                     cmp #1
+                                trap_ne
+c283 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; ---- 10. store loops (JIT op_memset fast path) ----
+                        ; Every loop is checked at its boundaries, plus the fi
+                        
+                        ; stride 4 from Y=0 (SMB sprite clear): every 4th byte
+c285 : a911                     lda #$11
+c287 : 8d0103                   sta $0301       ; between strided bytes, must 
+c28a : 8dfd03                   sta $03fd
+c28d : a9f8                     lda #$f8
+c28f : a000                     ldy #$00
+c291 : 38                       sec             ; C and V are not touched by t
+c292 : b8                       clv
+c293 :                  sl_s4
+c293 : 990003                   sta $0300,y
+c296 : c8                       iny
+c297 : c8                       iny
+c298 : c8                       iny
+c299 : c8                       iny
+c29a : d0f7                     bne sl_s4
+                                trap_ne         ; Z=1
+c29c : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                                trap_mi         ; N=0
+c29e : 30fe            >        bmi *           ;failed minus (bit 7 set)
+                        
+                                trap_cc
+c2a0 : 90fe            >        bcc *           ;failed carry clear
+                        
+                                trap_vs
+c2a2 : 70fe            >        bvs *           ;failed overflow set
+                        
+c2a4 : c000                     cpy #0
+                                trap_ne
+c2a6 : d0fe            >        bne *           ;failed not equal (non zero)
+AS65 Assembler for R6502 [1.42].                                     Page   11
+------------------------------- supertest.asm --------------------------------
+
+                        
+c2a8 : ad0003                   lda $0300
+c2ab : c9f8                     cmp #$f8
+                                trap_ne
+c2ad : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c2af : adfc03                   lda $03fc
+c2b2 : c9f8                     cmp #$f8
+                                trap_ne
+c2b4 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c2b6 : ad0103                   lda $0301
+c2b9 : c911                     cmp #$11
+                                trap_ne
+c2bb : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c2bd : adfd03                   lda $03fd
+c2c0 : c911                     cmp #$11
+                                trap_ne
+c2c2 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; stride 4 from Y=4 (SMB's other entry): $0300 untouch
+c2c4 : a922                     lda #$22
+c2c6 : 8d0003                   sta $0300
+c2c9 : a9e8                     lda #$e8
+c2cb : a004                     ldy #$04
+c2cd :                  sl_s4b
+c2cd : 990003                   sta $0300,y
+c2d0 : c8                       iny
+c2d1 : c8                       iny
+c2d2 : c8                       iny
+c2d3 : c8                       iny
+c2d4 : d0f7                     bne sl_s4b
+c2d6 : ad0003                   lda $0300
+c2d9 : c922                     cmp #$22
+                                trap_ne
+c2db : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c2dd : ad0403                   lda $0304
+c2e0 : c9e8                     cmp #$e8
+                                trap_ne
+c2e2 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c2e4 : adfc03                   lda $03fc
+c2e7 : c9e8                     cmp #$e8
+                                trap_ne
+c2e9 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; stride -1, DEX/BNE from $10: writes base+$10 .. base
+c2eb : a933                     lda #$33
+c2ed : 8d0004                   sta $0400
+c2f0 : 8d1104                   sta $0411
+c2f3 : a9aa                     lda #$aa
+c2f5 : a210                     ldx #$10
+c2f7 :                  sl_dex
+c2f7 : 9d0004                   sta $0400,x
+c2fa : ca                       dex
+c2fb : d0fa                     bne sl_dex
+c2fd : e000                     cpx #0
+                                trap_ne
+AS65 Assembler for R6502 [1.42].                                     Page   12
+------------------------------- supertest.asm --------------------------------
+
+c2ff : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c301 : ad0004                   lda $0400
+c304 : c933                     cmp #$33
+                                trap_ne
+c306 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c308 : ad0104                   lda $0401
+c30b : c9aa                     cmp #$aa
+                                trap_ne
+c30d : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c30f : ad1004                   lda $0410
+c312 : c9aa                     cmp #$aa
+                                trap_ne
+c314 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c316 : ad1104                   lda $0411
+c319 : c933                     cmp #$33
+                                trap_ne
+c31b : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; DEX/BNE from X=0: 256 iterations, the whole page
+c31d : a9bb                     lda #$bb
+c31f : a200                     ldx #$00
+c321 :                  sl_full
+c321 : 9d0005                   sta $0500,x
+c324 : ca                       dex
+c325 : d0fa                     bne sl_full
+c327 : ad0005                   lda $0500
+c32a : c9bb                     cmp #$bb
+                                trap_ne
+c32c : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c32e : ad0105                   lda $0501
+c331 : c9bb                     cmp #$bb
+                                trap_ne
+c333 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c335 : adff05                   lda $05ff
+c338 : c9bb                     cmp #$bb
+                                trap_ne
+c33a : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; INY, CPY #imm, BNE: exits with Y=$20, Z=1, C=1
+c33c : a944                     lda #$44
+c33e : 8d2006                   sta $0620
+c341 : a9cc                     lda #$cc
+c343 : a000                     ldy #$00
+c345 :                  sl_cpy
+c345 : 990006                   sta $0600,y
+c348 : c8                       iny
+c349 : c020                     cpy #$20
+c34b : d0f8                     bne sl_cpy
+                                trap_ne
+c34d : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                                trap_cc
+c34f : 90fe            >        bcc *           ;failed carry clear
+                        
+AS65 Assembler for R6502 [1.42].                                     Page   13
+------------------------------- supertest.asm --------------------------------
+
+c351 : c020                     cpy #$20
+                                trap_ne
+c353 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c355 : ad1f06                   lda $061f
+c358 : c9cc                     cmp #$cc
+                                trap_ne
+c35a : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c35c : ad2006                   lda $0620
+c35f : c944                     cmp #$44
+                                trap_ne
+c361 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; INY, CPY #imm, BCC: from $08 up to $0F
+c363 : a955                     lda #$55
+c365 : 8d4706                   sta $0647
+c368 : 8d5006                   sta $0650
+c36b : a9c1                     lda #$c1
+c36d : a008                     ldy #$08
+c36f :                  sl_bcc
+c36f : 994006                   sta $0640,y
+c372 : c8                       iny
+c373 : c010                     cpy #$10
+c375 : 90f8                     bcc sl_bcc
+                                trap_cc         ; C=1 at exit
+c377 : 90fe            >        bcc *           ;failed carry clear
+                        
+c379 : c010                     cpy #$10
+                                trap_ne
+c37b : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c37d : ad4706                   lda $0647
+c380 : c955                     cmp #$55
+                                trap_ne
+c382 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c384 : ad4806                   lda $0648
+c387 : c9c1                     cmp #$c1
+                                trap_ne
+c389 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c38b : ad4f06                   lda $064f
+c38e : c9c1                     cmp #$c1
+                                trap_ne
+c390 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c392 : ad5006                   lda $0650
+c395 : c955                     cmp #$55
+                                trap_ne
+c397 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; DEX, CPX #imm, BCS: from $1F down to $10, exits with
+c399 : a966                     lda #$66
+c39b : 8d6f06                   sta $066f
+c39e : a9c2                     lda #$c2
+c3a0 : a21f                     ldx #$1f
+c3a2 :                  sl_bcs
+c3a2 : 9d6006                   sta $0660,x
+c3a5 : ca                       dex
+AS65 Assembler for R6502 [1.42].                                     Page   14
+------------------------------- supertest.asm --------------------------------
+
+c3a6 : e010                     cpx #$10
+c3a8 : b0f8                     bcs sl_bcs
+                                trap_cs
+c3aa : b0fe            >        bcs *           ;failed carry set
+                        
+c3ac : e00f                     cpx #$0f
+                                trap_ne
+c3ae : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c3b0 : ad6f06                   lda $066f
+c3b3 : c966                     cmp #$66
+                                trap_ne
+c3b5 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c3b7 : ad7006                   lda $0670
+c3ba : c9c2                     cmp #$c2
+                                trap_ne
+c3bc : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c3be : ad7f06                   lda $067f
+c3c1 : c9c2                     cmp #$c2
+                                trap_ne
+c3c3 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; DEX/BPL from 7: writes 7..0, exits with X=$FF, N=1
+c3c5 : a9c3                     lda #$c3
+c3c7 : a207                     ldx #$07
+c3c9 :                  sl_bpl
+c3c9 : 9d8006                   sta $0680,x
+c3cc : ca                       dex
+c3cd : 10fa                     bpl sl_bpl
+                                trap_pl
+c3cf : 10fe            >        bpl *           ;failed plus (bit 7 clear)
+                        
+c3d1 : e0ff                     cpx #$ff
+                                trap_ne
+c3d3 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c3d5 : ad8006                   lda $0680
+c3d8 : c9c3                     cmp #$c3
+                                trap_ne
+c3da : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c3dc : ad8706                   lda $0687
+c3df : c9c3                     cmp #$c3
+                                trap_ne
+c3e1 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; DEX/BPL starting at $90 (already negative): exactly 
+c3e3 : a977                     lda #$77
+c3e5 : 8d0f07                   sta $070f
+c3e8 : a9c4                     lda #$c4
+c3ea : a290                     ldx #$90
+c3ec :                  sl_bpl1
+c3ec : 9d8006                   sta $0680,x
+c3ef : ca                       dex
+c3f0 : 10fa                     bpl sl_bpl1
+c3f2 : e08f                     cpx #$8f
+                                trap_ne
+c3f4 : d0fe            >        bne *           ;failed not equal (non zero)
+AS65 Assembler for R6502 [1.42].                                     Page   15
+------------------------------- supertest.asm --------------------------------
+
+                        
+c3f6 : ad1007                   lda $0710
+c3f9 : c9c4                     cmp #$c4
+                                trap_ne
+c3fb : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c3fd : ad0f07                   lda $070f
+c400 : c977                     cmp #$77
+                                trap_ne
+c402 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; zp,X
+c404 : a988                     lda #$88
+c406 : 85e0                     sta $e0
+c408 : a95a                     lda #$5a
+c40a : a208                     ldx #$08
+c40c :                  sl_zpx
+c40c : 95e0                     sta $e0,x
+c40e : ca                       dex
+c40f : d0fb                     bne sl_zpx
+c411 : a5e0                     lda $e0
+c413 : c988                     cmp #$88
+                                trap_ne
+c415 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c417 : a5e1                     lda $e1
+c419 : c95a                     cmp #$5a
+                                trap_ne
+c41b : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c41d : a5e8                     lda $e8
+c41f : c95a                     cmp #$5a
+                                trap_ne
+c421 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; zp,X wrapping from $FF to $00: X=$22..$01 writes $E1
+c423 : a95b                     lda #$5b
+c425 : a222                     ldx #$22
+c427 :                  sl_zpw
+c427 : 95e0                     sta $e0,x
+c429 : ca                       dex
+c42a : d0fb                     bne sl_zpw
+c42c : a5ff                     lda $ff
+c42e : c95b                     cmp #$5b
+                                trap_ne
+c430 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c432 : a500                     lda $00
+c434 : c95b                     cmp #$5b
+                                trap_ne
+c436 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c438 : a502                     lda $02
+c43a : c95b                     cmp #$5b
+                                trap_ne
+c43c : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; STX zp,Y (value in X, index Y)
+c43e : a279                     ldx #$79
+AS65 Assembler for R6502 [1.42].                                     Page   16
+------------------------------- supertest.asm --------------------------------
+
+c440 : a003                     ldy #$03
+c442 :                  sl_zpy
+c442 : 9640                     stx $40,y
+c444 : 88                       dey
+c445 : d0fb                     bne sl_zpy
+c447 : a541                     lda $41
+c449 : c979                     cmp #$79
+                                trap_ne
+c44b : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c44d : a543                     lda $43
+c44f : c979                     cmp #$79
+                                trap_ne
+c451 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; two stores in one loop
+c453 : a9c5                     lda #$c5
+c455 : a004                     ldy #$04
+c457 :                  sl_two
+c457 : 992003                   sta $0320,y
+c45a : 993003                   sta $0330,y
+c45d : 88                       dey
+c45e : d0f7                     bne sl_two
+c460 : ad2403                   lda $0324
+c463 : c9c5                     cmp #$c5
+                                trap_ne
+c465 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c467 : ad3103                   lda $0331
+c46a : c9c5                     cmp #$c5
+                                trap_ne
+c46c : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; (zp),Y into RAM: fast path, full page from Y=0
+c46e : a999                     lda #$99
+c470 : 8d7f04                   sta $047f
+c473 : a980                     lda #$80
+c475 : 8524                     sta $24
+c477 : a904                     lda #$04
+c479 : 8525                     sta $25         ; ($24) = $0480
+c47b : a9dd                     lda #$dd
+c47d : a000                     ldy #$00
+c47f :                  sl_ind
+c47f : 9124                     sta ($24),y
+c481 : c8                       iny
+c482 : d0fb                     bne sl_ind
+c484 : ad8004                   lda $0480
+c487 : c9dd                     cmp #$dd
+                                trap_ne
+c489 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c48b : ad7f05                   lda $057f
+c48e : c9dd                     cmp #$dd
+                                trap_ne
+c490 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c492 : ad7f04                   lda $047f
+c495 : c999                     cmp #$99
+                                trap_ne
+c497 : d0fe            >        bne *           ;failed not equal (non zero)
+AS65 Assembler for R6502 [1.42].                                     Page   17
+------------------------------- supertest.asm --------------------------------
+
+                        
+                        
+                        ; (zp),Y pointing into zero page: guard fails, normal 
+c499 : a9c0                     lda #$c0
+c49b : 8524                     sta $24
+c49d : a900                     lda #$00
+c49f : 8525                     sta $25         ; ($24) = $00C0
+c4a1 : a9aa                     lda #$aa
+c4a3 : 85c0                     sta $c0
+c4a5 : a9de                     lda #$de
+c4a7 : a010                     ldy #$10
+c4a9 :                  sl_indz
+c4a9 : 9124                     sta ($24),y
+c4ab : 88                       dey
+c4ac : d0fb                     bne sl_indz
+c4ae : a5c0                     lda $c0
+c4b0 : c9aa                     cmp #$aa
+                                trap_ne
+c4b2 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c4b4 : a5c1                     lda $c1
+c4b6 : c9de                     cmp #$de
+                                trap_ne
+c4b8 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c4ba : a5d0                     lda $d0
+c4bc : c9de                     cmp #$de
+                                trap_ne
+c4be : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; (zp),Y whose window runs past $07FF: guard fails, no
+c4c0 : a950                     lda #$50
+c4c2 : 8524                     sta $24
+c4c4 : a907                     lda #$07
+c4c6 : 8525                     sta $25         ; ($24) = $0750
+c4c8 : a9df                     lda #$df
+c4ca : a008                     ldy #$08
+c4cc :                  sl_indh
+c4cc : 9124                     sta ($24),y
+c4ce : 88                       dey
+c4cf : d0fb                     bne sl_indh
+c4d1 : ad5107                   lda $0751
+c4d4 : c9df                     cmp #$df
+                                trap_ne
+c4d6 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c4d8 : ad5807                   lda $0758
+c4db : c9df                     cmp #$df
+                                trap_ne
+c4dd : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; window crossing the $0800 mirror: not a fast path, m
+c4df : a9e1                     lda #$e1
+c4e1 : a220                     ldx #$20
+c4e3 :                  sl_mir
+c4e3 : 9df007                   sta $07f0,x
+c4e6 : ca                       dex
+c4e7 : d0fa                     bne sl_mir
+c4e9 : adf107                   lda $07f1
+c4ec : c9e1                     cmp #$e1
+AS65 Assembler for R6502 [1.42].                                     Page   18
+------------------------------- supertest.asm --------------------------------
+
+                                trap_ne
+c4ee : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c4f0 : a505                     lda $0005       ; $0805 mirrors $0005
+c4f2 : c9e1                     cmp #$e1
+                                trap_ne
+c4f4 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c4f6 : a510                     lda $0010       ; $0810
+c4f8 : c9e1                     cmp #$e1
+                                trap_ne
+c4fa : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; loop head at the start of a block (reached through J
+c4fc : a90b                     lda #(sl_head&$ff)
+c4fe : 8530                     sta $30
+c500 : a9c5                     lda #(sl_head>>8)
+c502 : 8531                     sta $31
+c504 : a9e2                     lda #$e2
+c506 : a006                     ldy #$06
+c508 : 6c3000                   jmp ($0030)
+c50b :                  sl_head
+c50b : 999003                   sta $0390,y
+c50e : 88                       dey
+c50f : d0fa                     bne sl_head
+c511 : 4c14c5                   jmp sl_head_done
+c514 :                  sl_head_done
+c514 : ad9603                   lda $0396
+c517 : c9e2                     cmp #$e2
+                                trap_ne
+c519 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c51b : ad9103                   lda $0391
+c51e : c9e2                     cmp #$e2
+                                trap_ne
+c520 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c522 : c000                     cpy #0
+                                trap_ne
+c524 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; ---- 11. flags crossing block boundaries (successor 
+                        ; php / plp first forces the old (wrong) value into th
+                        ; set in one block and read by the next. The other suc
+                        ; a correct analysis of the reading successor keeps th
+                        ; RAM ($50 = 1, $51 = 0) so the JIT cannot fold them a
+                        
+c526 : a901                     lda #$01
+c528 : 8550                     sta $50
+c52a : a900                     lda #$00
+c52c : 8551                     sta $51
+                        
+                        ; C, taken branch: the target reads C first
+c52e : 18                       clc
+c52f : 08                       php
+c530 : 28                       plp
+c531 : 38                       sec
+c532 : a550                     lda $50
+c534 : d004                     bne fb_c_taken  ; taken, ends the block
+c536 : 18                       clc             ; fall-through overwrites C
+AS65 Assembler for R6502 [1.42].                                     Page   19
+------------------------------- supertest.asm --------------------------------
+
+                                trap
+c537 : 4c37c5          >        jmp *           ;failed anyway
+                        
+c53a :                  fb_c_taken
+                                trap_cc
+c53a : 90fe            >        bcc *           ;failed carry clear
+                        
+                        
+                        ; C, fall-through: the next instruction reads C, the t
+c53c : 18                       clc
+c53d : 08                       php
+c53e : 28                       plp
+c53f : 38                       sec
+c540 : a551                     lda $51
+c542 : d005                     bne fb_c_other  ; not taken
+                                trap_cc
+c544 : 90fe            >        bcc *           ;failed carry clear
+                        
+c546 : 4c4dc5                   jmp fb_c_ft_done
+c549 :                  fb_c_other
+c549 : 18                       clc
+                                trap
+c54a : 4c4ac5          >        jmp *           ;failed anyway
+                        
+c54d :                  fb_c_ft_done
+                        
+                        ; C read only after the successor's own branch (unreso
+c54d : 18                       clc
+c54e : 08                       php
+c54f : 28                       plp
+c550 : 38                       sec
+c551 : a550                     lda $50
+c553 : d004                     bne fb_c_late
+c555 : 18                       clc
+                                trap
+c556 : 4c56c5          >        jmp *           ;failed anyway
+                        
+c559 :                  fb_c_late
+c559 : a451                     ldy $51         ; writes N/Z, not C
+c55b : f003                     beq fb_c_late2  ; taken, ends this block too
+                                trap
+c55d : 4c5dc5          >        jmp *           ;failed anyway
+                        
+c560 :                  fb_c_late2
+                                trap_cc
+c560 : 90fe            >        bcc *           ;failed carry clear
+                        
+                        
+                        ; Z set by a load before a branch on N, read by the ta
+c562 : a201                     ldx #$01        ; Z=0
+c564 : 08                       php
+c565 : 28                       plp
+c566 : a551                     lda $51         ; Z=1 N=0
+c568 : 1005                     bpl fb_z_taken  ; taken
+c56a : a201                     ldx #$01        ; fall-through overwrites Z
+                                trap
+c56c : 4c6cc5          >        jmp *           ;failed anyway
+                        
+c56f :                  fb_z_taken
+                                trap_ne
+c56f : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+AS65 Assembler for R6502 [1.42].                                     Page   20
+------------------------------- supertest.asm --------------------------------
+
+                        
+                        ; V across a block boundary
+c571 : b8                       clv
+c572 : 08                       php
+c573 : 28                       plp
+c574 : 18                       clc
+c575 : a97f                     lda #$7f
+c577 : 6901                     adc #$01        ; V=1
+c579 : a650                     ldx $50
+c57b : d004                     bne fb_v_taken
+c57d : b8                       clv
+                                trap
+c57e : 4c7ec5          >        jmp *           ;failed anyway
+                        
+c581 :                  fb_v_taken
+                                trap_vc
+c581 : 50fe            >        bvc *           ;failed overflow clear
+                        
+                        
+                        ; successor overwrites C before reading it (the store 
+c583 : 38                       sec
+c584 : a550                     lda $50
+c586 : d003                     bne fb_dead
+                                trap
+c588 : 4c88c5          >        jmp *           ;failed anyway
+                        
+c58b :                  fb_dead
+c58b : 18                       clc
+                                trap_cs
+c58c : b0fe            >        bcs *           ;failed carry set
+                        
+                        
+                        ; C across an RTS (unknown successor: everything stays
+c58e : 18                       clc
+c58f : 08                       php
+c590 : 28                       plp
+c591 : 202ec7                   jsr fb_set_c
+                                trap_cc
+c594 : 90fe            >        bcc *           ;failed carry clear
+                        
+                        
+                        ; ---- 12. forward branches inside a block (merge poin
+                        ; A forward branch whose target the decoder reaches st
+                        ; forward to a trap placed after them, so the trap end
+                        ; $50 = 1, $51 = 0 (section 11).
+                        
+                        ; taken path arrives with other flags than the fall-th
+c596 : a550                     lda $50
+c598 : d002                     bne fw_z1       ; taken, Z=0
+c59a : a900                     lda #0
+c59c : f004             fw_z1   beq fw_z1_bad
+c59e : a551                     lda $51
+c5a0 : f003                     beq fw_z1_ok
+c5a2 :                  fw_z1_bad
+                                trap
+c5a2 : 4ca2c5          >        jmp *           ;failed anyway
+                        
+c5a5 :                  fw_z1_ok
+                        
+                        ; fall-through path arrives at the merge
+c5a5 : a551                     lda $51
+c5a7 : d002                     bne fw_z2       ; not taken
+AS65 Assembler for R6502 [1.42].                                     Page   21
+------------------------------- supertest.asm --------------------------------
+
+c5a9 : a901                     lda #1          ; Z=0
+c5ab : f004             fw_z2   beq fw_z2_bad
+c5ad : a551                     lda $51
+c5af : f003                     beq fw_z2_ok
+c5b1 :                  fw_z2_bad
+                                trap
+c5b1 : 4cb1c5          >        jmp *           ;failed anyway
+                        
+c5b4 :                  fw_z2_ok
+                        
+                        ; constants are not known at a merge (folding CPX #0; 
+c5b4 : a200                     ldx #0
+c5b6 : a450                     ldy $50
+c5b8 : d002                     bne fw_k        ; taken, X stays 0
+c5ba : a201                     ldx #1
+c5bc : e000             fw_k    cpx #0
+c5be : d004                     bne fw_k_bad
+c5c0 : a551                     lda $51
+c5c2 : f003                     beq fw_k_ok
+c5c4 :                  fw_k_bad
+                                trap
+c5c4 : 4cc4c5          >        jmp *           ;failed anyway
+                        
+c5c7 :                  fw_k_ok
+                        
+                        ; C set before the branch, read after the merge (flags
+c5c7 : 18                       clc
+c5c8 : 08                       php
+c5c9 : 28                       plp
+c5ca : 38                       sec
+c5cb : a550                     lda $50
+c5cd : d001                     bne fw_c        ; taken
+c5cf : 18                       clc
+c5d0 : 9004             fw_c    bcc fw_c_bad
+c5d2 : a551                     lda $51
+c5d4 : f003                     beq fw_c_ok
+c5d6 :                  fw_c_bad
+                                trap
+c5d6 : 4cd6c5          >        jmp *           ;failed anyway
+                        
+c5d9 :                  fw_c_ok
+                        
+                        ; same through the fall-through
+c5d9 : 18                       clc
+c5da : 08                       php
+c5db : 28                       plp
+c5dc : 38                       sec
+c5dd : a551                     lda $51
+c5df : d002                     bne fw_c2       ; not taken
+c5e1 : a200                     ldx #0
+c5e3 : 9004             fw_c2   bcc fw_c2_bad
+c5e5 : a551                     lda $51
+c5e7 : f003                     beq fw_c2_ok
+c5e9 :                  fw_c2_bad
+                                trap
+c5e9 : 4ce9c5          >        jmp *           ;failed anyway
+                        
+c5ec :                  fw_c2_ok
+                        
+                        ; forward branch into a loop body
+c5ec : a000                     ldy #0
+c5ee : a204                     ldx #4
+AS65 Assembler for R6502 [1.42].                                     Page   22
+------------------------------- supertest.asm --------------------------------
+
+c5f0 : a550                     lda $50
+c5f2 : d001                     bne fw_in       ; taken
+c5f4 : c8               fw_loop iny
+c5f5 : ca               fw_in   dex
+c5f6 : d0fc                     bne fw_loop
+c5f8 : c003                     cpy #3
+c5fa : d004                     bne fw_in_bad
+c5fc : a551                     lda $51
+c5fe : f003                     beq fw_in_ok
+c600 :                  fw_in_bad
+                                trap
+c600 : 4c00c6          >        jmp *           ;failed anyway
+                        
+c603 :                  fw_in_ok
+                        
+                        ; merge inside a loop body (odd X skips the INY)
+c603 : a204                     ldx #4
+c605 : a000                     ldy #0
+c607 : 8a               fw_m    txa
+c608 : 2901                     and #1
+c60a : d001                     bne fw_m_odd
+c60c : c8                       iny
+c60d :                  fw_m_odd
+c60d : ca                       dex
+c60e : d0f7                     bne fw_m
+c610 : c002                     cpy #2
+c612 : d004                     bne fw_m_bad
+c614 : a551                     lda $51
+c616 : f003                     beq fw_m_ok
+c618 :                  fw_m_bad
+                                trap
+c618 : 4c18c6          >        jmp *           ;failed anyway
+                        
+c61b :                  fw_m_ok
+                        
+                        ; ---- 13. accesses through a pointer: RAM / ROM fast 
+                        
+                        ; RAM
+c61b : a9a5                     lda #$a5
+c61d : 8d0503                   sta $0305
+c620 : a900                     lda #$00
+c622 : 8534                     sta $34
+c624 : a903                     lda #$03
+c626 : 8535                     sta $35
+c628 : a005                     ldy #$05
+c62a : b134                     lda ($34),y
+c62c : c9a5                     cmp #$a5
+                                trap_ne
+c62e : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; RAM mirror ($0B05 = $0305, slow path), read and writ
+c630 : a90b                     lda #$0b
+c632 : 8535                     sta $35
+c634 : b134                     lda ($34),y
+c636 : c9a5                     cmp #$a5
+                                trap_ne
+c638 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c63a : a95c                     lda #$5c
+c63c : 9134                     sta ($34),y
+c63e : ad0503                   lda $0305
+AS65 Assembler for R6502 [1.42].                                     Page   23
+------------------------------- supertest.asm --------------------------------
+
+c641 : c95c                     cmp #$5c
+                                trap_ne
+c643 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; ROM, crossing the $D800 page
+c645 : a9f8                     lda #(rom_table&$ff)
+c647 : 8534                     sta $34
+c649 : a9d7                     lda #(rom_table>>8)
+c64b : 8535                     sta $35
+c64d : a00a                     ldy #$0a
+c64f : b134                     lda ($34),y     ; $D802
+c651 : c9c2                     cmp #$c2
+                                trap_ne
+c653 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; from below ROM into it: $7FFC + 4 = $8000
+c655 : a9fc                     lda #$fc
+c657 : 8534                     sta $34
+c659 : a97f                     lda #$7f
+c65b : 8535                     sta $35
+c65d : a004                     ldy #$04
+c65f : b134                     lda ($34),y
+c661 : c990                     cmp #$90
+                                trap_ne
+c663 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; wraps at $FFFF: $FFF0 + $20 = $0010
+c665 : a93c                     lda #$3c
+c667 : 8510                     sta $10
+c669 : a9f0                     lda #$f0
+c66b : 8534                     sta $34
+c66d : a9ff                     lda #$ff
+c66f : 8535                     sta $35
+c671 : a020                     ldy #$20
+c673 : b134                     lda ($34),y
+c675 : c93c                     cmp #$3c
+                                trap_ne
+c677 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; pointer at $FF: the high byte comes from $00
+c679 : a905                     lda #$05
+c67b : 85ff                     sta $ff
+c67d : a903                     lda #$03
+c67f : 8500                     sta $00
+c681 : a000                     ldy #$00
+c683 : b1ff                     lda ($ff),y     ; $0305
+c685 : c95c                     cmp #$5c
+                                trap_ne
+c687 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; (zp,X) into RAM
+c689 : a977                     lda #$77
+c68b : 8d0003                   sta $0300
+c68e : a900                     lda #$00
+c690 : 8534                     sta $34
+c692 : a903                     lda #$03
+c694 : 8535                     sta $35
+AS65 Assembler for R6502 [1.42].                                     Page   24
+------------------------------- supertest.asm --------------------------------
+
+c696 : a202                     ldx #$02
+c698 : a132                     lda ($32,x)
+c69a : c977                     cmp #$77
+                                trap_ne
+c69c : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; IO: controller strobe and reads through a pointer to
+c69e : a916                     lda #$16
+c6a0 : 8534                     sta $34
+c6a2 : a940                     lda #$40
+c6a4 : 8535                     sta $35
+c6a6 : a000                     ldy #$00
+c6a8 : a901                     lda #$01
+c6aa : 9134                     sta ($34),y
+c6ac : a900                     lda #$00
+c6ae : 9134                     sta ($34),y
+c6b0 : b134                     lda ($34),y
+c6b2 : 8d6003                   sta $0360
+c6b5 : b134                     lda ($34),y
+c6b7 : 8d6103                   sta $0361
+                        
+                        ; ---- 14. collapsed JSR/RTS (inlined callee returns i
+                        
+                        ; same callee twice in one block, with a loop inside: 
+c6ba : a000                     ldy #0
+c6bc : a203                     ldx #3
+c6be : 2003c7                   jsr cl_count
+c6c1 : a202                     ldx #2
+c6c3 : 2003c7                   jsr cl_count
+c6c6 : c005                     cpy #5
+                                trap_ne
+c6c8 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; nested collapsed calls
+c6ca : a200                     ldx #0
+c6cc : 2008c7                   jsr cl_outer
+c6cf : e002                     cpx #2
+                                trap_ne
+c6d1 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; collapsed call inside a loop
+c6d3 : a204                     ldx #4
+c6d5 : a000                     ldy #0
+c6d7 : 2011c7           cl_l    jsr cl_iny
+c6da : ca                       dex
+c6db : d0fa                     bne cl_l
+c6dd : c004                     cpy #4
+                                trap_ne
+c6df : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; flags set in the callee, read after the return
+c6e1 : 18                       clc
+c6e2 : 2013c7                   jsr cl_setc
+                                trap_cc
+c6e5 : 90fe            >        bcc *           ;failed carry clear
+                        
+c6e7 : a201                     ldx #1
+c6e9 : 2015c7                   jsr cl_setz
+AS65 Assembler for R6502 [1.42].                                     Page   25
+------------------------------- supertest.asm --------------------------------
+
+                                trap_ne
+c6ec : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; the callee leaves the block from inside (branch to c
+                        ; its real RTS then returns through the stack
+c6ee : 2018c7                   jsr cl_exit
+c6f1 : c907                     cmp #7
+                                trap_ne
+c6f3 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+                        ; callee rewrites its return address (page 1 store): m
+c6f5 : 2022c7                   jsr cl_patch
+                                trap
+c6f8 : 4cf8c6          >        jmp *           ;failed anyway
+                        
+c6fb :                  cl_patched
+c6fb : ba                       tsx
+c6fc : e0ff                     cpx #$ff
+                                trap_ne
+c6fe : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+c700 : 4c00f0                   jmp success
+                        
+c703 :                  cl_count
+c703 : c8                       iny
+c704 : ca                       dex
+c705 : d0fc                     bne cl_count
+c707 : 60                       rts
+                        
+c708 :                  cl_outer
+c708 : 200fc7                   jsr cl_inx
+c70b : 200fc7                   jsr cl_inx
+c70e : 60                       rts
+                        
+c70f :                  cl_inx
+c70f : e8                       inx
+c710 : 60                       rts
+                        
+c711 :                  cl_iny
+c711 : c8                       iny
+c712 : 60                       rts
+                        
+c713 :                  cl_setc
+c713 : 38                       sec
+c714 : 60                       rts
+                        
+c715 :                  cl_setz
+c715 : a551                     lda $51         ; Z=1
+c717 : 60                       rts
+                        
+c718 :                  cl_exit
+c718 : a550                     lda $50
+c71a : d003                     bne cl_exit_far ; taken
+c71c : a900                     lda #0
+c71e : 60                       rts
+c71f :                  cl_exit_far
+c71f : a907                     lda #7
+c721 : 60                       rts
+                        
+AS65 Assembler for R6502 [1.42].                                     Page   26
+------------------------------- supertest.asm --------------------------------
+
+c722 :                  cl_patch
+c722 : ba                       tsx
+c723 : a9fa                     lda #((cl_patched-1)&$ff)
+c725 : 9d0101                   sta $0101,x
+c728 : a9c6                     lda #((cl_patched-1)>>8)
+c72a : 9d0201                   sta $0102,x
+c72d : 60                       rts
+                        
+c72e :                  fb_set_c
+c72e : 38                       sec
+c72f : 60                       rts
+                        
+c730 :                  leaf_inx
+c730 : e8                       inx
+c731 : 60                       rts
+                        
+c732 :                  leaf_redirect
+c732 : 68                       pla
+c733 : 68                       pla
+c734 : a9c2                     lda #((redirect_target-1)>>8)
+c736 : 48                       pha
+c737 : a951                     lda #((redirect_target-1)&$ff)
+c739 : 48                       pha
+c73a : a242                     ldx #$42
+c73c : 60                       rts
+                        
+c73d :                  check_z_set
+                                trap_ne
+c73d : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c73f : 60                       rts
+                        
+c740 :                  check_z_clear
+                                trap_eq
+c740 : f0fe            >        beq *           ;failed equal (zero)
+                        
+c742 : 60                       rts
+                        
+                        ; data only, never executed: no JIT cache entries
+8000 =                          org $8000
+8000 : 9091929394959697         db  $90,$91,$92,$93,$94,$95,$96,$97
+                        
+d7f8 =                          org $D7F8
+d7f8 :                  rom_table
+d7f8 : b0b1b2b3b4b5b6b7         db  $b0,$b1,$b2,$b3,$b4,$b5,$b6,$b7     ; $D7F
+d800 : c0c1c2c3c4c5c6c7         db  $c0,$c1,$c2,$c3,$c4,$c5,$c6,$c7     ; $D80
+                        
+f000 =                          org $F000
+f000 :                  success
+f000 : 4c00f0                   jmp *           ;test passed, no errors
+                        
+fffa =                          org $FFFA
+fffa : 00f0                     dw  success     ;NMI
+fffc : 00c0                     dw  start       ;RESET
+fffe : 00f0                     dw  success     ;IRQ
+                        
+No errors in pass 2.
+Wrote binary from address $0000 through $ffff.
+Total size 65536 bytes.
+

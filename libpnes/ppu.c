@@ -176,14 +176,25 @@ static pnes_inline void get_t_at(u64 clk, ppu_addr_t *addr, u32 *x)
 	}
 }
 
+//
+// Collision bits of one 8x8 tile: both bit planes or'ed, row r in bits 8*(7-r).
+// That is the big endian value of each 8 byte plane. A tile (16 bytes, 16 aligned)
+// never crosses a CHR page, so one page lookup and two loads.
+//
 static u64 get_coll(u16 chr_addr)
 {
-	u64 coll = 0;
-	for(u16 i = 0; i < 16; ++i)
+	u32 index = chr_page_idx(chr_addr);
+	if(pnes->chr_table[index].flags & PAGE_FLAG_IO_READ)
 	{
-		coll |= ((u64)read_u8(chr_addr + i)) << (8 * (7-(i&7)));
+		pnes_fatal("Fix me io chr?");
 	}
-	return coll;
+
+	const u8 *tile = pnes->chr_table[index].data + chr_page_off(chr_addr);
+	u64 plane0;
+	u64 plane1;
+	memcpy(&plane0, tile, 8);
+	memcpy(&plane1, tile + 8, 8);
+	return pnes_bswap64(plane0) | pnes_bswap64(plane1);
 }
 
 static u64 get_spr_coll(u8 pattern)
@@ -371,44 +382,71 @@ static pnes_inline void update_2002(s64 clks)
 	}
 }
 
+//
+// Per register handlers. ppu_read_u8 / ppu_write_u8 dispatch to them (interpreter and
+// indexed accesses). The JIT calls them directly when the register is known at
+// translation time (ppu_read_regs / ppu_write_regs), which skips the switch. Each one
+// serves a single register and takes no address (fixed), except the shared open bus read.
+//
+static u8 ppu_read_open(u16 addr) // $2000/1/3/5/6: open bus
+{
+	(void)addr;
+	PNES_STAT(pnes_stats->io_read[addr]++);
+	return PPU.last;
+}
+
+static u8 ppu_read_2002(void)
+{
+	PNES_STAT(pnes_stats->io_read[0x2002]++);
+	update_2002(clks_in_frame());
+	u8 ret = (PPU.last & 0x1F) | (PPU.status & 0xE0);
+	PPU.status &= 0x7F;
+	PPU.latch = 0;
+	return ret;
+}
+
+static u8 ppu_read_2004(void)
+{
+	PNES_STAT(pnes_stats->io_read[0x2004]++);
+	return *(((uint8_t *)PPU.oam) + PPU.oam_addr);
+}
+
+static u8 ppu_read_2007(void)
+{
+	u8 ret;
+	PNES_STAT(pnes_stats->io_read[0x2007]++);
+	if(PPU.v.addr >= 0x3F00)
+	{
+		ret = read_u8(PPU.v.addr);
+		PPU.readbuf = ret;
+	}
+	else
+	{
+		ret = PPU.readbuf;
+		PPU.readbuf = read_u8(PPU.v.addr);
+	}
+	PPU.v.addr += (PPU.ctrl & CTRL_INCR) ? 32 : 1;
+	return ret;
+}
+
+#define FIXED(fn)	{ (io_fn_t)(fn), io_arg_fixed }
+#define OPEN(fn)	{ (io_fn_t)(fn), io_arg_open }
+
+const io_handler_t ppu_read_regs[8] =
+{
+	OPEN(ppu_read_open),	OPEN(ppu_read_open),	FIXED(ppu_read_2002),	OPEN(ppu_read_open),
+	FIXED(ppu_read_2004),	OPEN(ppu_read_open),	OPEN(ppu_read_open),	FIXED(ppu_read_2007)
+};
+
 u8 ppu_read_u8(u16 addr)
 {
-	u8 ret = PPU.last;
-
 	switch(addr & 0x07)
 	{
-		case 0:
-		case 1: // todo log?
-			break;
-		case 2:
-			update_2002(clks_in_frame());
-			ret = (ret & 0x1F) | (PPU.status & 0xE0);
-			PPU.status &= 0x7F;
-			PPU.latch = 0;
-			break;
-		case 3: // todo log?
-			break;
-		case 4:
-			ret = *(((uint8_t *)PPU.oam) + PPU.oam_addr);
-			break;
-		case 5:
-		case 6: // todo log?
-			break;
-		case 7:
-			if(PPU.v.addr >= 0x3F00)
-			{
-				ret = read_u8(PPU.v.addr);
-				PPU.readbuf = ret;
-			}
-			else
-			{
-				ret = PPU.readbuf;
-				PPU.readbuf = read_u8(PPU.v.addr);
-			}
-			PPU.v.addr += (PPU.ctrl & CTRL_INCR) ? 32 : 1;
-			break;
-    }
-   return ret;
+		case 2:		return ppu_read_2002();
+		case 4:		return ppu_read_2004();
+		case 7:		return ppu_read_2007();
+		default:	return ppu_read_open(addr);
+	}
 }
 
 static pnes_inline void push_t_update(void)
@@ -430,68 +468,108 @@ static pnes_inline void push_t_update(void)
 	tu->x = PPU.x;
 }
 
-void ppu_write_u8(u16 addr, u8 val)
+static void ppu_write_2000(u8 val)
 {
 	PPU.last = val;
+	PNES_STAT(pnes_stats->io_write[0x2000]++);
+	PPU.ctrl = val;
+	PPU.t.nt = val & 3;
+	// TODO : Immediately raise NMI if (PPU.ctrl & PPU.status & NMI_BIT)
+}
 
+static void ppu_write_2001(u8 val)
+{
+	PPU.last = val;
+	PNES_STAT(pnes_stats->io_write[0x2001]++);
+	PPU.mask = val;
+}
+
+static void ppu_write_2002(u8 val)
+{
+	PPU.last = val;
+	PNES_STAT(pnes_stats->io_write[0x2002]++);
+}
+
+static void ppu_write_2003(u8 val)
+{
+	PPU.last = val;
+	PNES_STAT(pnes_stats->io_write[0x2003]++);
+	PPU.oam_addr = val;
+}
+
+static void ppu_write_2004(u8 val)
+{
+	PPU.last = val;
+	PNES_STAT(pnes_stats->io_write[0x2004]++);
+	*(((uint8_t *)PPU.oam) + PPU.oam_addr++) = val;
+}
+
+static void ppu_write_2005(u8 val)
+{
+	PPU.last = val;
+	PNES_STAT(pnes_stats->io_write[0x2005]++);
+	push_t_update();
+	if(!PPU.latch)
+	{
+		PPU.x = val & 7;
+		PPU.t.cx = val >> 3;
+	}
+	else
+	{
+		PPU.t.y = val & 7;
+		PPU.t.cy = (val >> 3);
+	}
+	PPU.latch ^= 1;
+}
+
+static void ppu_write_2006(u8 val)
+{
+	PPU.last = val;
+	PNES_STAT(pnes_stats->io_write[0x2006]++);
+	//
+	// TODO This commits V=T, but its a bit too frequent. Ignore for now.
+	//
+	if(!PPU.latch)
+	{
+		PPU.t.hi = val & 0x3F;
+	}
+	else
+	{
+		PPU.t.lo = val;
+		PPU.v.reg = PPU.t.reg;
+	}
+	PPU.latch ^= 1;
+}
+
+static void ppu_write_2007(u8 val)
+{
+	PPU.last = val;
+	PNES_STAT(pnes_stats->io_write[0x2007]++);
+	write_u8(PPU.v.addr, val);
+	PPU.v.addr += (PPU.ctrl & CTRL_INCR) ? 32 : 1;
+}
+
+const io_handler_t ppu_write_regs[8] =
+{
+	FIXED(ppu_write_2000),	FIXED(ppu_write_2001),	FIXED(ppu_write_2002),	FIXED(ppu_write_2003),
+	FIXED(ppu_write_2004),	FIXED(ppu_write_2005),	FIXED(ppu_write_2006),	FIXED(ppu_write_2007)
+};
+
+#undef FIXED
+#undef OPEN
+
+void ppu_write_u8(u16 addr, u8 val)
+{
 	switch(addr & 0x07)
 	{
-		case 0x00:
-			PPU.ctrl = val;
-			PPU.t.nt = val & 3;
-			if(PPU.ctrl & PPU.status & NMI_BIT)
-			{
-				// TODO : Immediately raise NMI
-			}
-			break;
-		case 0x01:
-			PPU.mask = val;
-			break;
-		case 0x02:
-			break; //?
-		case 0x03:
-			PPU.oam_addr = val;
-			break;
-		case 0x04:
-			*(((uint8_t *)PPU.oam) + PPU.oam_addr++) = val;
-			break;
-		case 0x05:
-			//pnes_logf("[%04X]: Scroll (%d, %lld) = %02X\n",
-			//	pnes->pc, in_visible_scanline(), pnes->cpuclk, val);
-			push_t_update();
-			if(!PPU.latch)
-			{
-				PPU.x = val & 7;
-				PPU.t.cx = val >> 3;
-			}
-			else
-			{
-				PPU.t.y = val & 7;
-				PPU.t.cy = (val >> 3);
-			}
-			PPU.latch ^= 1;
-			break;
-		case 0x06:
-			//pnes_logf("[%04X]: Address (%d, %lld) = %02X\n",
-			//	pnes->pc, in_visible_scanline(), pnes->cpuclk, val);
-			//
-			// TODO This commits V=T, but its a bit too frequent. Ignore for now.
-			//
-			if(!PPU.latch)
-			{
-				PPU.t.hi = val & 0x3F;
-			}
-			else
-			{
-				PPU.t.lo = val;
-				PPU.v.reg = PPU.t.reg;
-			}
-			PPU.latch ^= 1;
-			break;
-		case 0x07:
-			write_u8(PPU.v.addr, val);
-			PPU.v.addr += (PPU.ctrl & CTRL_INCR) ? 32 : 1;
-			break;
+		case 0x00: ppu_write_2000(val); break;
+		case 0x01: ppu_write_2001(val); break;
+		case 0x02: ppu_write_2002(val); break;
+		case 0x03: ppu_write_2003(val); break;
+		case 0x04: ppu_write_2004(val); break;
+		case 0x05: ppu_write_2005(val); break;
+		case 0x06: ppu_write_2006(val); break;
+		case 0x07: ppu_write_2007(val); break;
 	}
 }
 

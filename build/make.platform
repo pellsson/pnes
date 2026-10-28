@@ -82,6 +82,11 @@ endef
 	LDFLAGS=-L../bin -lpnes -lc -pthread
 endif
 
+# stats=yes: JIT/IO statistics (pnes --stats <frames>). Compiled out entirely otherwise.
+ifeq ($(stats),yes)
+	DEFINES+=PNES_STATS
+endif
+
 ifneq ($(verbose),yes)
 	V=@
 else

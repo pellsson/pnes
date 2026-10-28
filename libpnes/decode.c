@@ -96,7 +96,7 @@ bool decode_at(decode_t *dis, u16 addr)
 	return true;
 }
 
-static char disasm_buf[128];
+static pnes_tls char disasm_buf[128];
 
 const char *decode_get_disasm(const decode_t *dis)
 {
