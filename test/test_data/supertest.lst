@@ -1,7 +1,7 @@
 AS65 Assembler for R6502 [1.42].                                     Page    1
 ------------------------------- supertest.asm --------------------------------
 
-1252 lines read, no errors in pass 1.
+1336 lines read, no errors in pass 1.
                         ;
                         ; supertest.asm - targeted tests for pnes JIT edge cas
                         ;
@@ -229,10 +229,10 @@ c0cc : 68                       pla
                         ; JSR pushes the return address twice
 c0cd : a905                     lda #$05
 c0cf : c905                     cmp #$05
-c0d1 : 203dc7                   jsr check_z_set
+c0d1 : 20b2c7                   jsr check_z_set
 c0d4 : a905                     lda #$05
 c0d6 : c906                     cmp #$06
-c0d8 : 2040c7                   jsr check_z_clear
+c0d8 : 20b5c7                   jsr check_z_clear
                         
                         ; ---- 4. IO through the PPU OAM registers ($2003 addr
                         
@@ -537,9 +537,9 @@ c22b : 30fe            >        bmi *           ;failed minus (bit 7 set)
                         
                         ; leaf subroutine: the RTS ends up in the same block a
 c22d : a200                     ldx #0
-c22f : 2030c7                   jsr leaf_inx
-c232 : 2030c7                   jsr leaf_inx
-c235 : 2030c7                   jsr leaf_inx
+c22f : 20a5c7                   jsr leaf_inx
+c232 : 20a5c7                   jsr leaf_inx
+c235 : 20a5c7                   jsr leaf_inx
 c238 : e003                     cpx #3
                                 trap_ne
 c23a : d0fe            >        bne *           ;failed not equal (non zero)
@@ -549,7 +549,7 @@ c23a : d0fe            >        bne *           ;failed not equal (non zero)
 c23c : a200                     ldx #0
 c23e : a005                     ldy #5
 c240 :                  call_loop
-c240 : 2030c7                   jsr leaf_inx
+c240 : 20a5c7                   jsr leaf_inx
 c243 : 88                       dey
 c244 : d0fa                     bne call_loop
 c246 : e005                     cpx #5
@@ -559,7 +559,7 @@ c248 : d0fe            >        bne *           ;failed not equal (non zero)
                         
                         ; callee that changes its return address: the expected
 c24a : a200                     ldx #0
-c24c : 2032c7                   jsr leaf_redirect
+c24c : 20a7c7                   jsr leaf_redirect
                                 trap            ; must not return here
 c24f : 4c4fc2          >        jmp *           ;failed anyway
                         
@@ -1272,7 +1272,7 @@ c58c : b0fe            >        bcs *           ;failed carry set
 c58e : 18                       clc
 c58f : 08                       php
 c590 : 28                       plp
-c591 : 202ec7                   jsr fb_set_c
+c591 : 20a3c7                   jsr fb_set_c
                                 trap_cc
 c594 : 90fe            >        bcc *           ;failed carry clear
                         
@@ -1523,9 +1523,9 @@ c6b7 : 8d6103                   sta $0361
                         ; same callee twice in one block, with a loop inside: 
 c6ba : a000                     ldy #0
 c6bc : a203                     ldx #3
-c6be : 2003c7                   jsr cl_count
+c6be : 2078c7                   jsr cl_count
 c6c1 : a202                     ldx #2
-c6c3 : 2003c7                   jsr cl_count
+c6c3 : 2078c7                   jsr cl_count
 c6c6 : c005                     cpy #5
                                 trap_ne
 c6c8 : d0fe            >        bne *           ;failed not equal (non zero)
@@ -1533,7 +1533,7 @@ c6c8 : d0fe            >        bne *           ;failed not equal (non zero)
                         
                         ; nested collapsed calls
 c6ca : a200                     ldx #0
-c6cc : 2008c7                   jsr cl_outer
+c6cc : 207dc7                   jsr cl_outer
 c6cf : e002                     cpx #2
                                 trap_ne
 c6d1 : d0fe            >        bne *           ;failed not equal (non zero)
@@ -1542,7 +1542,7 @@ c6d1 : d0fe            >        bne *           ;failed not equal (non zero)
                         ; collapsed call inside a loop
 c6d3 : a204                     ldx #4
 c6d5 : a000                     ldy #0
-c6d7 : 2011c7           cl_l    jsr cl_iny
+c6d7 : 2086c7           cl_l    jsr cl_iny
 c6da : ca                       dex
 c6db : d0fa                     bne cl_l
 c6dd : c004                     cpy #4
@@ -1552,12 +1552,12 @@ c6df : d0fe            >        bne *           ;failed not equal (non zero)
                         
                         ; flags set in the callee, read after the return
 c6e1 : 18                       clc
-c6e2 : 2013c7                   jsr cl_setc
+c6e2 : 2088c7                   jsr cl_setc
                                 trap_cc
 c6e5 : 90fe            >        bcc *           ;failed carry clear
                         
 c6e7 : a201                     ldx #1
-c6e9 : 2015c7                   jsr cl_setz
+c6e9 : 208ac7                   jsr cl_setz
 AS65 Assembler for R6502 [1.42].                                     Page   25
 ------------------------------- supertest.asm --------------------------------
 
@@ -1567,14 +1567,14 @@ c6ec : d0fe            >        bne *           ;failed not equal (non zero)
                         
                         ; the callee leaves the block from inside (branch to c
                         ; its real RTS then returns through the stack
-c6ee : 2018c7                   jsr cl_exit
+c6ee : 208dc7                   jsr cl_exit
 c6f1 : c907                     cmp #7
                                 trap_ne
 c6f3 : d0fe            >        bne *           ;failed not equal (non zero)
                         
                         
                         ; callee rewrites its return address (page 1 store): m
-c6f5 : 2022c7                   jsr cl_patch
+c6f5 : 2097c7                   jsr cl_patch
                                 trap
 c6f8 : 4cf8c6          >        jmp *           ;failed anyway
                         
@@ -1585,84 +1585,200 @@ c6fc : e0ff                     cpx #$ff
 c6fe : d0fe            >        bne *           ;failed not equal (non zero)
                         
                         
-c700 : 4c00f0                   jmp success
+                        ; ---- 15. JSR / RTS where the return address wraps ar
+                        ; JSR stores the return address with one 16-bit store 
+                        ; load, except when the two bytes wrap ($0100 / $01FF)
+                        ; $FF and $0200 hold a marker, a wrong 16-bit access w
+c700 : a95a                     lda #$5a
+c702 : 85ff                     sta $ff
+c704 : 8d0002                   sta $0200
                         
-c703 :                  cl_count
-c703 : c8                       iny
-c704 : ca                       dex
-c705 : d0fc                     bne cl_count
-c707 : 60                       rts
+                        ; JSR at SP=$00: hi to $0100, lo to $01FF
+c707 : a200                     ldx #$00
+c709 : 9a                       txs
+c70a : 2054c7                   jsr sw_check0
+c70d :                  sw_ret0
+c70d : ba                       tsx
+c70e : e000                     cpx #$00
+                                trap_ne
+c710 : d0fe            >        bne *           ;failed not equal (non zero)
                         
-c708 :                  cl_outer
-c708 : 200fc7                   jsr cl_inx
-c70b : 200fc7                   jsr cl_inx
-c70e : 60                       rts
                         
-c70f :                  cl_inx
-c70f : e8                       inx
-c710 : 60                       rts
+                        ; JSR at SP=$01: hi to $0101, lo to $0100 (no wrap), t
+c712 : a201                     ldx #$01
+c714 : 9a                       txs
+c715 : 2069c7                   jsr sw_check1
+c718 :                  sw_ret1
+c718 : ba                       tsx
+c719 : e001                     cpx #$01
+                                trap_ne
+c71b : d0fe            >        bne *           ;failed not equal (non zero)
                         
-c711 :                  cl_iny
-c711 : c8                       iny
-c712 : 60                       rts
                         
-c713 :                  cl_setc
-c713 : 38                       sec
-c714 : 60                       rts
-                        
-c715 :                  cl_setz
-c715 : a551                     lda $51         ; Z=1
-c717 : 60                       rts
-                        
-c718 :                  cl_exit
-c718 : a550                     lda $50
-c71a : d003                     bne cl_exit_far ; taken
-c71c : a900                     lda #0
-c71e : 60                       rts
-c71f :                  cl_exit_far
-c71f : a907                     lda #7
-c721 : 60                       rts
-                        
+                        ; real RTS (address pushed by hand) at SP=$FE: reads $
+c71d : a200                     ldx #$00
+c71f : 9a                       txs
+c720 : a9c7                     lda #((sw_rts0-1)>>8)
+c722 : 48                       pha
+c723 : a929                     lda #((sw_rts0-1)&$ff)
+c725 : 48                       pha
+c726 : 60                       rts
 AS65 Assembler for R6502 [1.42].                                     Page   26
 ------------------------------- supertest.asm --------------------------------
 
-c722 :                  cl_patch
-c722 : ba                       tsx
-c723 : a9fa                     lda #((cl_patched-1)&$ff)
-c725 : 9d0101                   sta $0101,x
-c728 : a9c6                     lda #((cl_patched-1)>>8)
-c72a : 9d0201                   sta $0102,x
-c72d : 60                       rts
+                                trap
+c727 : 4c27c7          >        jmp *           ;failed anyway
                         
-c72e :                  fb_set_c
-c72e : 38                       sec
-c72f : 60                       rts
-                        
-c730 :                  leaf_inx
-c730 : e8                       inx
-c731 : 60                       rts
-                        
-c732 :                  leaf_redirect
-c732 : 68                       pla
-c733 : 68                       pla
-c734 : a9c2                     lda #((redirect_target-1)>>8)
-c736 : 48                       pha
-c737 : a951                     lda #((redirect_target-1)&$ff)
-c739 : 48                       pha
-c73a : a242                     ldx #$42
-c73c : 60                       rts
-                        
-c73d :                  check_z_set
+c72a :                  sw_rts0
+c72a : ba                       tsx
+c72b : e000                     cpx #$00
                                 trap_ne
-c73d : d0fe            >        bne *           ;failed not equal (non zero)
+c72d : d0fe            >        bne *           ;failed not equal (non zero)
                         
-c73f : 60                       rts
                         
-c740 :                  check_z_clear
+                        ; real RTS at SP=$FF: reads $0100, $0101
+c72f : a201                     ldx #$01
+c731 : 9a                       txs
+c732 : a9c7                     lda #((sw_rts1-1)>>8)
+c734 : 48                       pha
+c735 : a93b                     lda #((sw_rts1-1)&$ff)
+c737 : 48                       pha
+c738 : 60                       rts
+                                trap
+c739 : 4c39c7          >        jmp *           ;failed anyway
+                        
+c73c :                  sw_rts1
+c73c : ba                       tsx
+c73d : e001                     cpx #$01
+                                trap_ne
+c73f : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+                        
+c741 : a5ff                     lda $ff
+c743 : c95a                     cmp #$5a
+                                trap_ne
+c745 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c747 : ad0002                   lda $0200
+c74a : c95a                     cmp #$5a
+                                trap_ne
+c74c : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c74e : a2ff                     ldx #$ff
+c750 : 9a                       txs
+                        
+c751 : 4c00f0                   jmp success
+                        
+c754 :                  sw_check0
+c754 : ad0001                   lda $0100
+c757 : c9c7                     cmp #((sw_ret0-1)>>8)
+                                trap_ne
+c759 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c75b : adff01                   lda $01ff
+c75e : c90c                     cmp #((sw_ret0-1)&$ff)
+                                trap_ne
+c760 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c762 : a5ff                     lda $ff
+c764 : c95a                     cmp #$5a
+                                trap_ne
+c766 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c768 : 60                       rts
+                        
+c769 :                  sw_check1
+AS65 Assembler for R6502 [1.42].                                     Page   27
+------------------------------- supertest.asm --------------------------------
+
+c769 : ad0101                   lda $0101
+c76c : c9c7                     cmp #((sw_ret1-1)>>8)
+                                trap_ne
+c76e : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c770 : ad0001                   lda $0100
+c773 : c917                     cmp #((sw_ret1-1)&$ff)
+                                trap_ne
+c775 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c777 : 60                       rts
+                        
+c778 :                  cl_count
+c778 : c8                       iny
+c779 : ca                       dex
+c77a : d0fc                     bne cl_count
+c77c : 60                       rts
+                        
+c77d :                  cl_outer
+c77d : 2084c7                   jsr cl_inx
+c780 : 2084c7                   jsr cl_inx
+c783 : 60                       rts
+                        
+c784 :                  cl_inx
+c784 : e8                       inx
+c785 : 60                       rts
+                        
+c786 :                  cl_iny
+c786 : c8                       iny
+c787 : 60                       rts
+                        
+c788 :                  cl_setc
+c788 : 38                       sec
+c789 : 60                       rts
+                        
+c78a :                  cl_setz
+c78a : a551                     lda $51         ; Z=1
+c78c : 60                       rts
+                        
+c78d :                  cl_exit
+c78d : a550                     lda $50
+c78f : d003                     bne cl_exit_far ; taken
+c791 : a900                     lda #0
+c793 : 60                       rts
+c794 :                  cl_exit_far
+c794 : a907                     lda #7
+c796 : 60                       rts
+                        
+c797 :                  cl_patch
+c797 : ba                       tsx
+c798 : a9fa                     lda #((cl_patched-1)&$ff)
+c79a : 9d0101                   sta $0101,x
+c79d : a9c6                     lda #((cl_patched-1)>>8)
+c79f : 9d0201                   sta $0102,x
+c7a2 : 60                       rts
+                        
+c7a3 :                  fb_set_c
+c7a3 : 38                       sec
+c7a4 : 60                       rts
+                        
+c7a5 :                  leaf_inx
+c7a5 : e8                       inx
+AS65 Assembler for R6502 [1.42].                                     Page   28
+------------------------------- supertest.asm --------------------------------
+
+c7a6 : 60                       rts
+                        
+c7a7 :                  leaf_redirect
+c7a7 : 68                       pla
+c7a8 : 68                       pla
+c7a9 : a9c2                     lda #((redirect_target-1)>>8)
+c7ab : 48                       pha
+c7ac : a951                     lda #((redirect_target-1)&$ff)
+c7ae : 48                       pha
+c7af : a242                     ldx #$42
+c7b1 : 60                       rts
+                        
+c7b2 :                  check_z_set
+                                trap_ne
+c7b2 : d0fe            >        bne *           ;failed not equal (non zero)
+                        
+c7b4 : 60                       rts
+                        
+c7b5 :                  check_z_clear
                                 trap_eq
-c740 : f0fe            >        beq *           ;failed equal (zero)
+c7b5 : f0fe            >        beq *           ;failed equal (zero)
                         
-c742 : 60                       rts
+c7b7 : 60                       rts
                         
                         ; data only, never executed: no JIT cache entries
 8000 =                          org $8000

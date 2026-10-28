@@ -12,7 +12,7 @@
 // NMI
 // PRE (highest scanline)
 
-#define PPU						pnes->ppu
+#define PPU						s->ppu
 #define PPU_SCANLINE_CLKS		PNES_PPU_TO_MASTER(PPU_W)
 #define PPU_FRAME_CLKS			(PPU_SCANLINE_CLKS * 262)
 #define PPU_START_TO_VIS_CLKS	PPU_SCANLINE_CLKS
@@ -43,14 +43,14 @@
 #define MASK_BACKGROUND	0x08
 #define MASK_SPRITES	0x10
 
-static pnes_inline bool is_rendering(void)
+static pnes_inline bool is_rendering(const pnes_state_t *s)
 {
 	return 0 != (PPU.mask & (MASK_BACKGROUND | MASK_SPRITES));
 }
 
-static pnes_inline s64 clks_in_frame(void)
+static pnes_inline s64 clks_in_frame(const pnes_state_t *s)
 {
-	return (s64)(pnes->cpuclk - pnes->frame_start_clk);
+	return (s64)(s->cpuclk - s->frame_start_clk);
 }
 
 static pnes_inline bool is_visible_scanline(s64 clock)
@@ -58,9 +58,9 @@ static pnes_inline bool is_visible_scanline(s64 clock)
 	return (clock >= 0) && (clock < PPU_START_TO_POST_CLKS);
 }
 
-static pnes_inline bool in_visible_scanline(void)
+static pnes_inline bool in_visible_scanline(const pnes_state_t *s)
 {
-	s64 frame_clks = clks_in_frame();
+	s64 frame_clks = clks_in_frame(s);
 	return (frame_clks >= 0) && frame_clks < PPU_START_TO_POST_CLKS;
 }
 
@@ -69,13 +69,13 @@ static pnes_inline bool entered_visible_scanlines(s64 clks)
 	return clks >= 0;
 }
 
-static u16 mirror_addr(u16 addr)
+static u16 mirror_addr(const pnes_state_t *s, u16 addr)
 {
-	if(mirroring_vertical == pnes->mirroring)
+	if(mirroring_vertical == s->mirroring)
 	{
 		return addr & 0x7FF;
 	}
-	else if(mirroring_horizontal == pnes->mirroring)
+	else if(mirroring_horizontal == s->mirroring)
 	{
 		return ((addr >> 1) & 0x400) + (addr & 0x3FF);
 	}
@@ -83,9 +83,9 @@ static u16 mirror_addr(u16 addr)
 	pnes_fatal("Dont understand mirroring\n");
 }
 
-static u16 mirrored_addr(u16 addr)
+static u16 mirrored_addr(const pnes_state_t *s, u16 addr)
 {
-	switch(pnes->mirroring)
+	switch(s->mirroring)
 	{
 		case mirroring_horizontal: 	return ((addr >> 1) & 0x400) + (addr & 0x3FF);
 		case mirroring_vertical:	return (addr & 0x7FF);
@@ -97,20 +97,20 @@ static u16 mirrored_addr(u16 addr)
 	return addr - 0x2000;
 }
 
-static u8 read_u8(u16 addr)
+static u8 read_u8(const pnes_state_t *s, u16 addr)
 {
 	if(addr < 0x2000)
 	{
 		u32 index = chr_page_idx(addr);
-		if(pnes->chr_table[index].flags & PAGE_FLAG_IO_READ)
+		if(s->chr_table[index].flags & PAGE_FLAG_IO_READ)
 		{
 			pnes_fatal("Fix me io chr?");
 		}
-		return pnes->chr_table[index].data[chr_page_off(addr)];
+		return s->chr_table[index].data[chr_page_off(addr)];
 	}
 	else if(addr < 0x3F00)
 	{
-		return PPU.ciram[mirror_addr(addr)];
+		return PPU.ciram[mirror_addr(s, addr)];
 	}
 	else if(addr < 0x4000)
 	{
@@ -124,7 +124,7 @@ static u8 read_u8(u16 addr)
 	pnes_fatal("Reading PPU at 0x%04X\n?", addr);
 }
 
-static void write_u8(u16 addr, u8 val)
+static void write_u8(pnes_state_t *s, u16 addr, u8 val)
 {
 	if(addr < 0x2000)
 	{
@@ -132,7 +132,7 @@ static void write_u8(u16 addr, u8 val)
 	}
 	else if(addr < 0x3F00)
 	{
-		PPU.ciram[mirror_addr(addr)] = val;
+		PPU.ciram[mirror_addr(s, addr)] = val;
 	}
 	else if(addr < 0x4000)
 	{
@@ -148,7 +148,7 @@ static void write_u8(u16 addr, u8 val)
 	}
 }
 
-static pnes_inline void get_t_at(u64 clk, ppu_addr_t *addr, u32 *x)
+static pnes_inline void get_t_at(const pnes_state_t *s, u64 clk, ppu_addr_t *addr, u32 *x)
 {
 	const t_update_t *tu = 0;
 
@@ -177,19 +177,18 @@ static pnes_inline void get_t_at(u64 clk, ppu_addr_t *addr, u32 *x)
 }
 
 //
-// Collision bits of one 8x8 tile: both bit planes or'ed, row r in bits 8*(7-r).
-// That is the big endian value of each 8 byte plane. A tile (16 bytes, 16 aligned)
-// never crosses a CHR page, so one page lookup and two loads.
+// Collision bits of one 8x8 tile: both bit planes or'ed, row r in bits 8*(7-r), i.e. the
+// big endian value of each 8 byte plane. A tile never crosses a CHR page.
 //
-static u64 get_coll(u16 chr_addr)
+static u64 get_coll(const pnes_state_t *s, u16 chr_addr)
 {
 	u32 index = chr_page_idx(chr_addr);
-	if(pnes->chr_table[index].flags & PAGE_FLAG_IO_READ)
+	if(s->chr_table[index].flags & PAGE_FLAG_IO_READ)
 	{
 		pnes_fatal("Fix me io chr?");
 	}
 
-	const u8 *tile = pnes->chr_table[index].data + chr_page_off(chr_addr);
+	const u8 *tile = s->chr_table[index].data + chr_page_off(chr_addr);
 	u64 plane0;
 	u64 plane1;
 	memcpy(&plane0, tile, 8);
@@ -197,14 +196,14 @@ static u64 get_coll(u16 chr_addr)
 	return pnes_bswap64(plane0) | pnes_bswap64(plane1);
 }
 
-static u64 get_spr_coll(u8 pattern)
+static u64 get_spr_coll(const pnes_state_t *s, u8 pattern)
 {
-	return get_coll(((pnes->ppu.ctrl & 0x08) ? 0x1000 : 0x0000) + ((u16)pattern) * 16);
+	return get_coll(s, ((s->ppu.ctrl & 0x08) ? 0x1000 : 0x0000) + ((u16)pattern) * 16);
 }
 
-static u64 get_bg_coll(u8 pattern)
+static u64 get_bg_coll(const pnes_state_t *s, u8 pattern)
 {
-	return get_coll(((pnes->ppu.ctrl & 0x10) ? 0x1000 : 0x0000) + ((u16)pattern) * 16);
+	return get_coll(s, ((s->ppu.ctrl & 0x10) ? 0x1000 : 0x0000) + ((u16)pattern) * 16);
 }
 
 static const u64 left_x_coll_mask[] =
@@ -220,18 +219,18 @@ static const u64 left_x_coll_mask[] =
 	0x0000000000000000
 };
 
-static pnes_inline u64 bg_collision_map(u16 nt_pos, u32 sx, u32 sy)
+static pnes_inline u64 bg_collision_map(const pnes_state_t *s, u16 nt_pos, u32 sx, u32 sy)
 {
 	if(0 == sx && 0 == sy)
 	{
-		return get_bg_coll(read_u8(nt_pos));
+		return get_bg_coll(s, read_u8(s, nt_pos));
 	}
 
 	if(0 == sy)
 	{
-		u64 left = get_bg_coll(read_u8(nt_pos));
+		u64 left = get_bg_coll(s, read_u8(s, nt_pos));
 		// todo - THIS is wrong if your on the edge of the screen? surely it wont collide with something ofscreen
-		u64 right = get_bg_coll(read_u8(nt_pos + 1));
+		u64 right = get_bg_coll(s, read_u8(s, nt_pos + 1));
 
 		u64 mask = left_x_coll_mask[sx];
 		left &= mask;
@@ -244,13 +243,13 @@ static pnes_inline u64 bg_collision_map(u16 nt_pos, u32 sx, u32 sy)
 	pnes_fatal("Fix fine y scroll collision stuff.\n");
 }
 
-static pnes_inline void update_2002(s64 clks)
+static pnes_inline void update_2002(pnes_state_t *s, s64 clks)
 {
 	if(0 == (PPU.flags & FLAG_PRE_SKIP))
 	{
 		if(PPU.flags & FLAG_IS_WAIT_PRE)
 		{
-			pnes->cpuclk = pnes->frame_start_clk;
+			s->cpuclk = s->frame_start_clk;
 			PPU.status &= ~(STATUS_SPROVF | STATUS_SPRHIT);
 			PPU.flags &= ~(FLAG_IS_WAIT_PRE | FLAG_RESET_AT_PRE);
 			PPU.flags |= FLAG_PRE_SKIP;
@@ -280,7 +279,7 @@ static pnes_inline void update_2002(s64 clks)
 
 	pnes_trap_assert(0 == (PPU.flags & FLAG_RESET_AT_PRE), "Wat? PRE not seen yet?");
 
-	if(!is_rendering())
+	if(!is_rendering(s))
 	{
 		return;
 	}
@@ -288,7 +287,7 @@ static pnes_inline void update_2002(s64 clks)
 	if(0 == (FLAG_SPRITE_OF_EVAL & PPU.flags))
 	{
 		/*
-		printf("NOF: %04x\n", pnes->pc);
+		printf("NOF: %04x\n", s->pc);
 		u8 spr_on_scanline[VISIBLE_SCANLINES + 7] = {0};
 		for(u32 i = 0; i < 64; ++i)
 		{
@@ -318,25 +317,25 @@ static pnes_inline void update_2002(s64 clks)
 	}
 	if(0 == (FLAG_SPRITE_HIT_EVAL & PPU.flags))
 	{
-		u64 eval_spr0 = pnes->frame_start_clk + (s64)PNES_PPU_TO_MASTER(((u64)PPU.oam[0].x) + (((u64)PPU.oam[0].y) * PPU_W));
+		u64 eval_spr0 = s->frame_start_clk + (s64)PNES_PPU_TO_MASTER(((u64)PPU.oam[0].x) + (((u64)PPU.oam[0].y) * PPU_W));
 
 		if(FLAG_IS_WAIT_HIT & PPU.flags)
 		{
-			if(pnes->pc == PPU.wait_hit_pc)
+			if(s->pc == PPU.wait_hit_pc)
 			{
-				// printf("XX - %04X vs %04X\n", pnes->pc, PPU.wait_hit_pc);
-				if(pnes->cpuclk < eval_spr0)
+				// printf("XX - %04X vs %04X\n", s->pc, PPU.wait_hit_pc);
+				if(s->cpuclk < eval_spr0)
 				{
 					// printf("Do CPU (hit wait) ffwd...\n");
-					pnes->cpuclk = eval_spr0;
+					s->cpuclk = eval_spr0;
 				}
 
-				// printf("now at %lld, spr0 at %lld\n", pnes->cpuclk, eval_spr0);
+				// printf("now at %lld, spr0 at %lld\n", s->cpuclk, eval_spr0);
 			}
 			PPU.flags &= ~FLAG_IS_WAIT_HIT;
 		}
 
-		if(pnes->cpuclk >= eval_spr0)
+		if(s->cpuclk >= eval_spr0)
 		{
 			ppu_addr_t t;
 
@@ -349,7 +348,7 @@ static pnes_inline void update_2002(s64 clks)
 			//
 			// TODO XXX - All this logic is probably wrong if sprite 0 is cut at the left or right edge of the screen.
 			//
-			get_t_at(eval_spr0, &t, &fx);
+			get_t_at(s, eval_spr0, &t, &fx);
 
 			x = fx + PPU.oam[0].x + (t.cx * 8);
 			cx = x >> 3;
@@ -360,8 +359,8 @@ static pnes_inline void update_2002(s64 clks)
 			// Get background pixels
 			//
 			u32 nt_pos = 0x2000 + (t.nt * 0x400) + cx + (cy * 32);
-			u64 bg_coll = bg_collision_map((u16)nt_pos, fx, fy); // TODO XXX y+1?
-			u64 spr_coll = get_spr_coll(PPU.oam[0].tile);
+			u64 bg_coll = bg_collision_map(s, (u16)nt_pos, fx, fy); // TODO XXX y+1?
+			u64 spr_coll = get_spr_coll(s, PPU.oam[0].tile);
 
 			//printf("%llx vs %llx (%02X, %02X, %02X)\n",
 			//	bg_coll, spr_coll,
@@ -376,54 +375,53 @@ static pnes_inline void update_2002(s64 clks)
 		}
 		else
 		{
-			PPU.wait_hit_pc = pnes->pc;
+			PPU.wait_hit_pc = s->pc;
 			PPU.flags |= FLAG_IS_WAIT_HIT;
 		}
 	}
 }
 
 //
-// Per register handlers. ppu_read_u8 / ppu_write_u8 dispatch to them (interpreter and
-// indexed accesses). The JIT calls them directly when the register is known at
-// translation time (ppu_read_regs / ppu_write_regs), which skips the switch. Each one
-// serves a single register and takes no address (fixed), except the shared open bus read.
+// Per register handlers. ppu_read_u8 / ppu_write_u8 dispatch to them, the JIT calls them
+// directly when the register is known at translation time (ppu_read_regs / ppu_write_regs).
+// Each one serves a single register and takes no address (fixed), except the open bus read.
 //
-static u8 ppu_read_open(u16 addr) // $2000/1/3/5/6: open bus
+static u8 ppu_read_open(pnes_state_t *s, u16 addr) // $2000/1/3/5/6: open bus
 {
 	(void)addr;
 	PNES_STAT(pnes_stats->io_read[addr]++);
 	return PPU.last;
 }
 
-static u8 ppu_read_2002(void)
+static u8 ppu_read_2002(pnes_state_t *s)
 {
 	PNES_STAT(pnes_stats->io_read[0x2002]++);
-	update_2002(clks_in_frame());
+	update_2002(s, clks_in_frame(s));
 	u8 ret = (PPU.last & 0x1F) | (PPU.status & 0xE0);
 	PPU.status &= 0x7F;
 	PPU.latch = 0;
 	return ret;
 }
 
-static u8 ppu_read_2004(void)
+static u8 ppu_read_2004(pnes_state_t *s)
 {
 	PNES_STAT(pnes_stats->io_read[0x2004]++);
 	return *(((uint8_t *)PPU.oam) + PPU.oam_addr);
 }
 
-static u8 ppu_read_2007(void)
+static u8 ppu_read_2007(pnes_state_t *s)
 {
 	u8 ret;
 	PNES_STAT(pnes_stats->io_read[0x2007]++);
 	if(PPU.v.addr >= 0x3F00)
 	{
-		ret = read_u8(PPU.v.addr);
+		ret = read_u8(s, PPU.v.addr);
 		PPU.readbuf = ret;
 	}
 	else
 	{
 		ret = PPU.readbuf;
-		PPU.readbuf = read_u8(PPU.v.addr);
+		PPU.readbuf = read_u8(s, PPU.v.addr);
 	}
 	PPU.v.addr += (PPU.ctrl & CTRL_INCR) ? 32 : 1;
 	return ret;
@@ -438,20 +436,20 @@ const io_handler_t ppu_read_regs[8] =
 	FIXED(ppu_read_2004),	OPEN(ppu_read_open),	OPEN(ppu_read_open),	FIXED(ppu_read_2007)
 };
 
-u8 ppu_read_u8(u16 addr)
+u8 ppu_read_u8(pnes_state_t *s, u16 addr)
 {
 	switch(addr & 0x07)
 	{
-		case 2:		return ppu_read_2002();
-		case 4:		return ppu_read_2004();
-		case 7:		return ppu_read_2007();
-		default:	return ppu_read_open(addr);
+		case 2:		return ppu_read_2002(s);
+		case 4:		return ppu_read_2004(s);
+		case 7:		return ppu_read_2007(s);
+		default:	return ppu_read_open(s, addr);
 	}
 }
 
-static pnes_inline void push_t_update(void)
+static pnes_inline void push_t_update(pnes_state_t *s)
 {
-	if(!in_visible_scanline())
+	if(!in_visible_scanline(s))
 	{
 		return;	
 	}
@@ -463,12 +461,12 @@ static pnes_inline void push_t_update(void)
 
 	t_update_t *tu = (PPU.t_updates + PPU.num_t_updates++);
 
-	tu->clk = pnes->cpuclk;
+	tu->clk = s->cpuclk;
 	tu->t.reg = PPU.t.reg;
 	tu->x = PPU.x;
 }
 
-static void ppu_write_2000(u8 val)
+static void ppu_write_2000(pnes_state_t *s, u8 val)
 {
 	PPU.last = val;
 	PNES_STAT(pnes_stats->io_write[0x2000]++);
@@ -477,75 +475,82 @@ static void ppu_write_2000(u8 val)
 	// TODO : Immediately raise NMI if (PPU.ctrl & PPU.status & NMI_BIT)
 }
 
-static void ppu_write_2001(u8 val)
+static void ppu_write_2001(pnes_state_t *s, u8 val)
 {
 	PPU.last = val;
 	PNES_STAT(pnes_stats->io_write[0x2001]++);
 	PPU.mask = val;
 }
 
-static void ppu_write_2002(u8 val)
+static void ppu_write_2002(pnes_state_t *s, u8 val)
 {
 	PPU.last = val;
 	PNES_STAT(pnes_stats->io_write[0x2002]++);
 }
 
-static void ppu_write_2003(u8 val)
+static void ppu_write_2003(pnes_state_t *s, u8 val)
 {
 	PPU.last = val;
 	PNES_STAT(pnes_stats->io_write[0x2003]++);
 	PPU.oam_addr = val;
 }
 
-static void ppu_write_2004(u8 val)
+static void ppu_write_2004(pnes_state_t *s, u8 val)
 {
 	PPU.last = val;
 	PNES_STAT(pnes_stats->io_write[0x2004]++);
 	*(((uint8_t *)PPU.oam) + PPU.oam_addr++) = val;
 }
 
-static void ppu_write_2005(u8 val)
+static void ppu_write_2005(pnes_state_t *s, u8 val)
 {
 	PPU.last = val;
 	PNES_STAT(pnes_stats->io_write[0x2005]++);
-	push_t_update();
+	push_t_update(s);
+	//
+	// t is updated as a whole. cx: bits 0-4, cy: bits 5-9, y: bits 12-14.
+	//
+	u16 t = PPU.t.reg;
 	if(!PPU.latch)
 	{
 		PPU.x = val & 7;
-		PPU.t.cx = val >> 3;
+		t = (u16)((t & ~0x001F) | (val >> 3));
 	}
 	else
 	{
-		PPU.t.y = val & 7;
-		PPU.t.cy = (val >> 3);
+		t = (u16)((t & ~0x73E0) | ((val & 7) << 12) | ((val >> 3) << 5));
 	}
+	PPU.t.reg = t;
 	PPU.latch ^= 1;
 }
 
-static void ppu_write_2006(u8 val)
+static void ppu_write_2006(pnes_state_t *s, u8 val)
 {
 	PPU.last = val;
 	PNES_STAT(pnes_stats->io_write[0x2006]++);
 	//
 	// TODO This commits V=T, but its a bit too frequent. Ignore for now.
 	//
+	// t is updated as a whole. hi: bits 8-14, lo: bits 0-7.
+	u16 t = PPU.t.reg;
 	if(!PPU.latch)
 	{
-		PPU.t.hi = val & 0x3F;
+		t = (u16)((t & 0x80FF) | ((val & 0x3F) << 8));
 	}
 	else
 	{
-		PPU.t.lo = val;
-		PPU.v.reg = PPU.t.reg;
+		t = (u16)((t & 0xFF00) | val);
+		PPU.v.reg = t;
 	}
+	PPU.t.reg = t;
 	PPU.latch ^= 1;
 }
 
-static void ppu_write_2007(u8 val)
+static void ppu_write_2007(pnes_state_t *s, u8 val)
 {
 	PPU.last = val;
 	PNES_STAT(pnes_stats->io_write[0x2007]++);
-	write_u8(PPU.v.addr, val);
+	write_u8(s, PPU.v.addr, val);
 	PPU.v.addr += (PPU.ctrl & CTRL_INCR) ? 32 : 1;
 }
 
@@ -558,23 +563,24 @@ const io_handler_t ppu_write_regs[8] =
 #undef FIXED
 #undef OPEN
 
-void ppu_write_u8(u16 addr, u8 val)
+void ppu_write_u8(pnes_state_t *s, u16 addr, u8 val)
 {
 	switch(addr & 0x07)
 	{
-		case 0x00: ppu_write_2000(val); break;
-		case 0x01: ppu_write_2001(val); break;
-		case 0x02: ppu_write_2002(val); break;
-		case 0x03: ppu_write_2003(val); break;
-		case 0x04: ppu_write_2004(val); break;
-		case 0x05: ppu_write_2005(val); break;
-		case 0x06: ppu_write_2006(val); break;
-		case 0x07: ppu_write_2007(val); break;
+		case 0x00: ppu_write_2000(s, val); break;
+		case 0x01: ppu_write_2001(s, val); break;
+		case 0x02: ppu_write_2002(s, val); break;
+		case 0x03: ppu_write_2003(s, val); break;
+		case 0x04: ppu_write_2004(s, val); break;
+		case 0x05: ppu_write_2005(s, val); break;
+		case 0x06: ppu_write_2006(s, val); break;
+		case 0x07: ppu_write_2007(s, val); break;
 	}
 }
 
 void ppu_raise_nmi(void)
 {
+	pnes_state_t *s = pnes;
 	// pnes_trap_assert(clks_in_frame() >= PPU_START_TO_NMI_CLKS, "NMI too early?");
 
 	PPU.status |= NMI_BIT;
@@ -584,33 +590,35 @@ void ppu_raise_nmi(void)
 		emu_raise_nmi();
 	}
 
-	if(pnes->on_frame_callback) // TODO XXX REMOVE THIS
+	if(s->on_frame_callback) // TODO XXX REMOVE THIS
 	{
-		pnes->on_frame_callback(pnes, pnes->on_frame_context);
+		s->on_frame_callback(s, s->on_frame_context);
 	}
 
 	PPU.flags = FLAG_RESET_AT_PRE;
-	pnes->frame_start_clk += PPU_FRAME_CLKS;
-	pnes->intclk = (u32)((pnes->frame_start_clk + PPU_START_TO_NMI_CLKS) - pnes->cpuclk);
+	s->frame_start_clk += PPU_FRAME_CLKS;
+	s->intclk = (u32)((s->frame_start_clk + PPU_START_TO_NMI_CLKS) - s->cpuclk);
 	PPU.v.reg = PPU.t.reg;
 	PPU.num_t_updates = 0;
 }
 
 void ppu_ffwd_nmi(void)
 {
-	s64 clks = clks_in_frame();
+	pnes_state_t *s = pnes;
+	s64 clks = clks_in_frame(s);
 
 	pnes_trap_assert(clks < PPU_START_TO_NMI_CLKS, "wat? ahead of NMI @ forward?");
 
 	u64 advance = (u64)(((s64)PPU_START_TO_NMI_CLKS) - clks);
-	pnes->cpuclk += advance;
+	s->cpuclk += advance;
 
 	ppu_raise_nmi();
 }
 
 void ppu_power(void)
 {
-	pnes->frame_start_clk = 0;
-	pnes->intclk = (u32)(pnes->frame_start_clk + PPU_START_TO_NMI_CLKS);
+	pnes_state_t *s = pnes;
+	s->frame_start_clk = 0;
+	s->intclk = (u32)(s->frame_start_clk + PPU_START_TO_NMI_CLKS);
 }
 

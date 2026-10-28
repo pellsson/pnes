@@ -1161,7 +1161,91 @@ cl_patched
         cpx #$ff
         trap_ne
 
+; ---- 15. JSR / RTS where the return address wraps around the stack page ----
+; JSR stores the return address with one 16-bit store and RTS loads it with one 16-bit
+; load, except when the two bytes wrap ($0100 / $01FF): then byte accesses.
+; $FF and $0200 hold a marker, a wrong 16-bit access would hit them.
+        lda #$5a
+        sta $ff
+        sta $0200
+
+; JSR at SP=$00: hi to $0100, lo to $01FF
+        ldx #$00
+        txs
+        jsr sw_check0
+sw_ret0
+        tsx
+        cpx #$00
+        trap_ne
+
+; JSR at SP=$01: hi to $0101, lo to $0100 (no wrap), the callee's RTS runs at SP=$FF
+        ldx #$01
+        txs
+        jsr sw_check1
+sw_ret1
+        tsx
+        cpx #$01
+        trap_ne
+
+; real RTS (address pushed by hand) at SP=$FE: reads $01FF, $0100
+        ldx #$00
+        txs
+        lda #((sw_rts0-1)>>8)
+        pha
+        lda #((sw_rts0-1)&$ff)
+        pha
+        rts
+        trap
+sw_rts0
+        tsx
+        cpx #$00
+        trap_ne
+
+; real RTS at SP=$FF: reads $0100, $0101
+        ldx #$01
+        txs
+        lda #((sw_rts1-1)>>8)
+        pha
+        lda #((sw_rts1-1)&$ff)
+        pha
+        rts
+        trap
+sw_rts1
+        tsx
+        cpx #$01
+        trap_ne
+
+        lda $ff
+        cmp #$5a
+        trap_ne
+        lda $0200
+        cmp #$5a
+        trap_ne
+        ldx #$ff
+        txs
+
         jmp success
+
+sw_check0
+        lda $0100
+        cmp #((sw_ret0-1)>>8)
+        trap_ne
+        lda $01ff
+        cmp #((sw_ret0-1)&$ff)
+        trap_ne
+        lda $ff
+        cmp #$5a
+        trap_ne
+        rts
+
+sw_check1
+        lda $0101
+        cmp #((sw_ret1-1)>>8)
+        trap_ne
+        lda $0100
+        cmp #((sw_ret1-1)&$ff)
+        trap_ne
+        rts
 
 cl_count
         iny

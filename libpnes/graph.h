@@ -80,6 +80,7 @@ typedef enum gwhy
 	gwhy_stack_unbalanced,	// SP offset not 0 at the RTS
 	gwhy_stack_mismatch,	// paths merge with different SP offsets
 	gwhy_nested,			// a call inside the callee is not collapsible
+	gwhy_limit,				// a path in the callee was cut by a graph limit
 	gwhy_count
 }
 gwhy_t;
@@ -167,8 +168,8 @@ graph_t;
 graph_t *graph_build(u16 entry, const graph_limits_t *limits);
 void graph_free(graph_t *g);
 
-// Flags live where code at addr starts (OR over all contexts), N V Z C when no node starts there.
-u8 graph_live_in_at(const graph_t *g, u16 addr);
+// Flags live where code at addr starts in context ctx, N V Z C when no node starts there.
+u8 graph_live_in_at(const graph_t *g, u16 addr, u16 ctx);
 
 const char *graph_end_name(u8 end);
 const char *graph_verdict_name(u8 verdict);

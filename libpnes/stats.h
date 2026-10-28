@@ -2,8 +2,7 @@
 #define __STATS_H_DEF__
 
 //
-// JIT / IO statistics. Only exists when built with stats=yes (PNES_STATS), otherwise
-// every PNES_STAT(...) compiles to nothing and there is no stats code or data at all.
+// JIT / IO statistics, stats=yes builds only (PNES_STATS). Otherwise PNES_STAT(...) is nothing.
 //
 
 #ifdef PNES_STATS
@@ -48,6 +47,7 @@ typedef struct pnes_stats
 	//
 	bool emit_counters;
 	FILE *block_map;
+	FILE *block_il;		// <block map>.il: host offset of every IL instruction (exp/smbdump.py)
 }
 pnes_stats_t;
 

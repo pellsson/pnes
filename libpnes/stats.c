@@ -27,6 +27,61 @@ bool pnes_stats_block_map(const char *path)
 		return false;
 	}
 	pnes_stats->emit_counters = false;
+
+	//
+	// <block map>.il: the image base, the pnes_state_t fields (name, offset, size) and then one
+	// line per block with the host offset of every IL instruction (jit_assemble_block).
+	//
+	char il_path[1024];
+	snprintf(il_path, sizeof(il_path), "%s.il", path);
+	if((pnes_stats->block_il = fopen(il_path, "w")))
+	{
+#ifdef PNES_WIN
+		extern char __ImageBase;
+		fprintf(pnes_stats->block_il, "IMAGEBASE %016llX\n", (unsigned long long)(uptr)&__ImageBase);
+#endif
+#define IL_FIELD(f) \
+		fprintf(pnes_stats->block_il, "FIELD %s %X %X\n", #f, pnes_offsetof(pnes_state_t, f), (u32)sizeof(((pnes_state_t *)0)->f))
+
+		IL_FIELD(C);
+		IL_FIELD(Z);
+		IL_FIELD(V);
+		IL_FIELD(N);
+		IL_FIELD(I);
+		IL_FIELD(D);
+		IL_FIELD(B);
+		IL_FIELD(F1);
+		IL_FIELD(jit_find_branch);
+		IL_FIELD(jit_exit);
+		IL_FIELD(jit_exit_int_reason);
+		IL_FIELD(addr_to_bank_id);
+		IL_FIELD(ram);
+		IL_FIELD(cpuclk);
+		IL_FIELD(intclk);
+		IL_FIELD(emuclk);
+		IL_FIELD(frame_start_clk);
+		IL_FIELD(pc);
+		IL_FIELD(status);
+		IL_FIELD(a);
+		IL_FIELD(x);
+		IL_FIELD(y);
+		IL_FIELD(sp);
+		IL_FIELD(valid_flags);
+		IL_FIELD(exit_status);
+		IL_FIELD(hack_commit_flags);
+		IL_FIELD(pad_input_0);
+		IL_FIELD(pad_shift_0);
+		IL_FIELD(pad_shift_1);
+		IL_FIELD(pad_strobe);
+		IL_FIELD(page_table);
+		IL_FIELD(chr_table);
+		IL_FIELD(ppu);
+		IL_FIELD(ex_ram);
+		IL_FIELD(rom);
+		IL_FIELD(jit_pages);
+		IL_FIELD(jit_entry);
+#undef IL_FIELD
+	}
 	return true;
 }
 
@@ -130,9 +185,18 @@ static const char *kind_str(u8 kind)
 {
 	static pnes_tls char buf[16];
 	buf[0] = 0;
-	if(kind & PNES_STATS_SITE_BLOCK) strcat(buf, "B");
-	if(kind & PNES_STATS_SITE_LOOP) strcat(buf, "L");
-	if(kind & PNES_STATS_SITE_TAIL) strcat(buf, "T");
+	if(kind & PNES_STATS_SITE_BLOCK)
+	{
+		strcat(buf, "B");
+	}
+	if(kind & PNES_STATS_SITE_LOOP)
+	{
+		strcat(buf, "L");
+	}
+	if(kind & PNES_STATS_SITE_TAIL)
+	{
+		strcat(buf, "T");
+	}
 	return buf;
 }
 
@@ -174,9 +238,18 @@ void pnes_stats_dump(FILE *fp)
 		}
 		total_instrs += site->count * site->instrs;
 
-		if(site->kind & PNES_STATS_SITE_BLOCK) entries_by_kind[0] += site->count;
-		if(site->kind & PNES_STATS_SITE_LOOP) entries_by_kind[1] += site->count;
-		if(site->kind & PNES_STATS_SITE_TAIL) entries_by_kind[2] += site->count;
+		if(site->kind & PNES_STATS_SITE_BLOCK)
+		{
+			entries_by_kind[0] += site->count;
+		}
+		if(site->kind & PNES_STATS_SITE_LOOP)
+		{
+			entries_by_kind[1] += site->count;
+		}
+		if(site->kind & PNES_STATS_SITE_TAIL)
+		{
+			entries_by_kind[2] += site->count;
+		}
 	}
 
 	qsort(at, 0x10000, sizeof(*at), cmp_addr_total);

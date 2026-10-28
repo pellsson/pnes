@@ -28,9 +28,8 @@ static void *grow(void *p, u32 *alloc, u32 needed, size_t elem)
 }
 
 //
-// ---------- node lookup: open addressing on (bank, address, context) ----------
+// Node lookup: open addressing on (bank, address, context).
 //
-
 static u32 key_hash(u8 bank, u16 addr, u16 ctx)
 {
 	u32 h = ((u32)addr * 2654435761u) ^ ((u32)ctx * 40503u) ^ ((u32)bank * 97u);
@@ -122,10 +121,6 @@ static u16 intern_ctx(graph_t *g, u16 parent, u16 ret)
 	c->depth = (u8)(g->ctx[parent].depth + 1);
 	return (u16)(g->num_ctx++);
 }
-
-//
-// ---------- discovery ----------
-//
 
 typedef struct discover
 {
@@ -277,8 +272,15 @@ static bool writes_operand(mnem_t m)
 {
 	switch(m)
 	{
-		case mnem_sta: case mnem_stx: case mnem_sty:
-		case mnem_inc: case mnem_dec: case mnem_asl: case mnem_lsr: case mnem_rol: case mnem_ror:
+		case mnem_sta:
+		case mnem_stx:
+		case mnem_sty:
+		case mnem_inc:
+		case mnem_dec:
+		case mnem_asl:
+		case mnem_lsr:
+		case mnem_rol:
+		case mnem_ror:
 			return true;
 		default:
 			return false;
@@ -314,9 +316,8 @@ static void decode_node(discover_t *ds, u32 n)
 	s16 run_min = 0;
 	u16 addr = start;
 
-	// Flags with a value known from instructions in this node (LDA #imm, CLC, ...), so
-	// branches that always / never go are not followed both ways (multi entry idioms like
-	// "LDX #$04 / BNE common" otherwise fall through into data).
+	// Flags with a value known from instructions in this node (LDA #imm, CLC, ...): a branch
+	// with a known outcome is only followed one way.
 	u8 known = 0;
 	u8 known_val = 0;
 
@@ -397,10 +398,19 @@ static void decode_node(discover_t *ds, u32 n)
 		// Stack and return address effects.
 		switch(m)
 		{
-			case mnem_pha: case mnem_php: ++run; break;
-			case mnem_pla: case mnem_plp: --run; break;
-			case mnem_txs: node->flags |= GNODE_TXS; break;
-			default: break;
+			case mnem_pha:
+			case mnem_php:
+				++run;
+				break;
+			case mnem_pla:
+			case mnem_plp:
+				--run;
+				break;
+			case mnem_txs:
+				node->flags |= GNODE_TXS;
+				break;
+			default:
+				break;
 		}
 		if(run < run_min)
 		{
@@ -426,8 +436,14 @@ static void decode_node(discover_t *ds, u32 n)
 
 		switch(m)
 		{
-			case mnem_bcc: case mnem_bcs: case mnem_beq: case mnem_bmi:
-			case mnem_bne: case mnem_bpl: case mnem_bvc: case mnem_bvs:
+			case mnem_bcc:
+			case mnem_bcs:
+			case mnem_beq:
+			case mnem_bmi:
+			case mnem_bne:
+			case mnem_bpl:
+			case mnem_bvc:
+			case mnem_bvs:
 				node->term = gterm_branch;
 				if(known & br_flags)
 				{
@@ -520,9 +536,8 @@ static void decode_node(discover_t *ds, u32 n)
 }
 
 //
-// ---------- stack proof per call ----------
+// Stack proof per call.
 //
-
 static void prove_calls(graph_t *g)
 {
 	// Deepest calls first: a call's verdict depends on the calls inside its callee.
@@ -543,7 +558,7 @@ static void prove_calls(graph_t *g)
 		order[i] = i;
 		call_of_ctx[g->calls[i].callee_ctx] = i;
 	}
-	// Insertion sort by callee depth, descending (few calls).
+	// Insertion sort by callee depth, descending.
 	for(u32 i = 1; i < g->num_calls; ++i)
 	{
 		u32 v = order[i];
@@ -585,14 +600,23 @@ static void prove_calls(graph_t *g)
 			const gnode_t *node = g->nodes + n;
 			const s16 out = (s16)(node->sp_in + node->sp_delta);
 
-			if(node->flags & GNODE_TXS)				NOT_COLLAPSIBLE(gwhy_txs);
-			if(node->flags & GNODE_PAGE1_WRITE)		NOT_COLLAPSIBLE(gwhy_page1_write);
+			if(node->flags & GNODE_TXS)
+			{
+				NOT_COLLAPSIBLE(gwhy_txs);
+			}
+			if(node->flags & GNODE_PAGE1_WRITE)
+			{
+				NOT_COLLAPSIBLE(gwhy_page1_write);
+			}
 			if((node->flags & GNODE_POINTER_STORE) && (gverdict_collapsible == verdict))
 			{
 				verdict = gverdict_guard;
 				why = gwhy_pointer_store;
 			}
-			if((node->sp_in + node->sp_min) < 0)		NOT_COLLAPSIBLE(gwhy_stack_underflow);
+			if((node->sp_in + node->sp_min) < 0)
+			{
+				NOT_COLLAPSIBLE(gwhy_stack_underflow);
+			}
 
 			for(u32 s = 0; s < node->num_succ; ++s)
 			{
@@ -604,6 +628,11 @@ static void prove_calls(graph_t *g)
 				if(GRAPH_NO_NODE == t)
 				{
 					call->has_exits = true;
+					// Cut by a limit: the code past it is not proven and can still be reached.
+					if((gend_limit_nodes == node->succ_end[s]) || (gend_limit_instrs == node->succ_end[s]))
+					{
+						NOT_COLLAPSIBLE(gwhy_limit);
+					}
 					continue;
 				}
 
@@ -611,7 +640,10 @@ static void prove_calls(graph_t *g)
 				{
 					case gedge_return:
 						has_return = true;
-						if(0 != out)							NOT_COLLAPSIBLE(gwhy_stack_unbalanced);
+						if(0 != out)
+						{
+							NOT_COLLAPSIBLE(gwhy_stack_unbalanced);
+						}
 						continue;
 
 					case gedge_call:
@@ -682,11 +714,9 @@ static void prove_calls(graph_t *g)
 }
 
 //
-// ---------- flag liveness ----------
-//
-// Backward fixpoint over the nodes. Call edges go into the callee and its RTS has a return
-// edge to the return site, so calls are followed exactly. Every path the graph cannot follow
-// (unknown caller, RTI, JMP (ind), not ROM, limits, ...) counts as reading all flags.
+// Flag liveness: backward fixpoint over the nodes. Call edges go into the callee and its RTS
+// has a return edge to the return site, so calls are followed exactly. Every path the graph
+// cannot follow (unknown caller, RTI, JMP (ind), not ROM, limits, ...) reads all flags.
 //
 static void graph_liveness(graph_t *g)
 {
@@ -699,7 +729,7 @@ static void graph_liveness(graph_t *g)
 	do
 	{
 		changed = false;
-		for(u32 n = g->num_nodes; n-- > 0;)
+		for(s32 n = (s32)g->num_nodes - 1; n >= 0; --n)
 		{
 			gnode_t *node = g->nodes + n;
 			u8 out = 0;
@@ -721,10 +751,6 @@ static void graph_liveness(graph_t *g)
 	}
 	while(changed);
 }
-
-//
-// ---------- API ----------
-//
 
 graph_t *graph_build(u16 entry, const graph_limits_t *limits)
 {
@@ -770,19 +796,10 @@ graph_t *graph_build(u16 entry, const graph_limits_t *limits)
 	return g;
 }
 
-u8 graph_live_in_at(const graph_t *g, u16 addr)
+u8 graph_live_in_at(const graph_t *g, u16 addr, u16 ctx)
 {
-	u8 live = 0;
-	bool found = false;
-	for(u32 n = 0; n < g->num_nodes; ++n)
-	{
-		if(g->nodes[n].addr == addr)
-		{
-			live |= g->nodes[n].live_in;
-			found = true;
-		}
-	}
-	return found ? live : GRAPH_FLAGS_NVZC;
+	u32 n = find_node(g, bank_of(addr), addr, ctx);
+	return (GRAPH_NO_NODE == n) ? GRAPH_FLAGS_NVZC : g->nodes[n].live_in;
 }
 
 void graph_free(graph_t *g)
@@ -824,7 +841,7 @@ const char *graph_why_name(u8 why)
 	static const char *names[gwhy_count] =
 	{
 		"none", "txs", "page1_write", "pointer_store", "stack_underflow",
-		"stack_unbalanced", "stack_mismatch", "nested"
+		"stack_unbalanced", "stack_mismatch", "nested", "limit"
 	};
 	return (why < gwhy_count) ? names[why] : "?";
 }

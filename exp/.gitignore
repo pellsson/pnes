@@ -1,0 +1,12 @@
+smbdump/
+*.exe
+*.obj
+*.log
+*.out
+*.prof
+*.dis
+all.asm
+blockmap.txt
+bm*.txt
+prof.txt
+tmp_*

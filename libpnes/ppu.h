@@ -4,8 +4,8 @@
 void ppu_raise_nmi(void);
 void ppu_ffwd_nmi(void);
 
-u8 ppu_read_u8(u16 addr);
-void ppu_write_u8(u16 addr, u8 v);
+u8 ppu_read_u8(pnes_state_t *s, u16 addr);
+void ppu_write_u8(pnes_state_t *s, u16 addr, u8 v);
 
 // Per register handlers ($2000 + n), for callers that know the register up front (the JIT).
 extern const io_handler_t ppu_read_regs[8];

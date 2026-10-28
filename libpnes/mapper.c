@@ -1,7 +1,8 @@
 #include "pnes.h"
 
-static void write_u8(u16 addr, u8 v)
+static void write_u8(pnes_state_t *s, u16 addr, u8 v)
 {
+	(void)s;
 	pnes_fatal("WRITING TO ROM, %04X = %02X", addr, v);
 }
 

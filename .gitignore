@@ -8,3 +8,4 @@ bin
 obj/
 .claude/settings.local.json
 smb.nes
+/pnes-v*.exe

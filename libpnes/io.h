@@ -3,5 +3,9 @@
 
 bool io_initialize(void);
 
+// Handler the JIT calls for a $4000-$5FFF access with the address known at translation time.
+io_handler_t io_direct_read(const page_info_t *pg, u16 addr);
+io_handler_t io_direct_write(const page_info_t *pg, u16 addr);
+
 #endif // __PNES_IO_H_DEF__
 

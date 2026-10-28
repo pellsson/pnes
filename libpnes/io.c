@@ -1,45 +1,102 @@
 #include "pnes.h"
 #include "io.h"
 
-static u8 read_u8(u16 addr)
+//
+// Per register handlers ($4014 / $4016 / $4017). read_u8 / write_u8 dispatch to them
+// (interpreter and indexed accesses), the JIT calls them directly when the address is
+// known at translation time (io_direct_read / io_direct_write).
+//
+static u8 io_read_4016(pnes_state_t *s)
 {
+	PNES_STAT(pnes_stats->io_read[0x4016]++);
+	if(s->pad_strobe)
+	{
+		return s->pad_input_0 & 1;
+	}
+
+	u8 v = s->pad_shift_0 & 1;
+	s->pad_shift_0 >>= 1;
+	return v;
+}
+
+static u8 io_read_4017(pnes_state_t *s)
+{
+	PNES_STAT(pnes_stats->io_read[0x4017]++);
+	u8 v = s->pad_shift_1 & 1;
+	s->pad_shift_1 >>= 1;
+	return v;
+}
+
+static void io_write_4014(pnes_state_t *s, u8 v)
+{
+	PNES_STAT(pnes_stats->io_write[0x4014]++);
+	memcpy(s->ppu.oam, s->ram + (0x100 * v), 0x100);
+}
+
+static void io_write_4016(pnes_state_t *s, u8 v)
+{
+	PNES_STAT(pnes_stats->io_write[0x4016]++);
+	if(s->pad_strobe && !(v & 1))
+	{
+		s->pad_shift_0 = s->pad_input_0;
+		s->pad_shift_1 = 0;
+	}
+	s->pad_strobe = v & 1;
+}
+
+static u8 read_u8(pnes_state_t *s, u16 addr)
+{
+	switch(addr)
+	{
+		case 0x4016:	return io_read_4016(s);
+		case 0x4017:	return io_read_4017(s);
+		default:		break;
+	}
 	PNES_STAT(pnes_stats->io_read[addr]++);
-	if(0x4016 == addr)
-	{
-		if(pnes->pad_strobe)
-			return pnes->pad_input_0 & 1;
-
-		u8 v = pnes->pad_shift_0 & 1;
-		pnes->pad_shift_0 >>= 1;
-		return v;
-	}
-	else if(0x4017 == addr)
-	{
-		u8 v = pnes->pad_shift_1 & 1;
-		pnes->pad_shift_1 >>= 1;
-		return v;
-	}
-
 	return 0;
 }
 
-static void write_u8(u16 addr, u8 v)
+static void write_u8(pnes_state_t *s, u16 addr, u8 v)
 {
-	PNES_STAT(pnes_stats->io_write[addr]++);
-	if(0x4014 == addr)
+	switch(addr)
 	{
-		memcpy(pnes->ppu.oam, pnes->ram + (0x100 * v), 0x100);
-	}
-	else if(0x4016 == addr)
-	{
-		if(pnes->pad_strobe && !(v & 1))
-		{
-			pnes->pad_shift_0 = pnes->pad_input_0;
-			pnes->pad_shift_1 = 0;
-		}
-		pnes->pad_strobe = v & 1;
+		case 0x4014:	io_write_4014(s, v); break;
+		case 0x4016:	io_write_4016(s, v); break;
+		default:		PNES_STAT(pnes_stats->io_write[addr]++); break;
 	}
 }
+
+#define FIXED(fn)	{ (io_fn_t)(fn), io_arg_fixed }
+#define OPEN(fn)	{ (io_fn_t)(fn), io_arg_open }
+
+io_handler_t io_direct_read(const page_info_t *pg, u16 addr)
+{
+	if(read_u8 == pg->io_read)
+	{
+		switch(addr)
+		{
+			case 0x4016:	return (io_handler_t)FIXED(io_read_4016);
+			case 0x4017:	return (io_handler_t)FIXED(io_read_4017);
+		}
+	}
+	return (io_handler_t)OPEN(pg->io_read);
+}
+
+io_handler_t io_direct_write(const page_info_t *pg, u16 addr)
+{
+	if(write_u8 == pg->io_write)
+	{
+		switch(addr)
+		{
+			case 0x4014:	return (io_handler_t)FIXED(io_write_4014);
+			case 0x4016:	return (io_handler_t)FIXED(io_write_4016);
+		}
+	}
+	return (io_handler_t)OPEN(pg->io_write);
+}
+
+#undef FIXED
+#undef OPEN
 
 bool io_initialize(void)
 {

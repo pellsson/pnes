@@ -580,8 +580,7 @@ static u64 total_frames = 0;
 static bool gogo = false;
 
 //
-// Per worker frame counters, one cache line each and written only by their worker, so
-// counting frames costs no atomics and no cache line bouncing between cores.
+// Per worker frame counters, one cache line each, written only by their worker.
 //
 #define MAX_WORKERS 1024
 
@@ -604,6 +603,7 @@ static u64 sum_worker_frames(int nworkers)
     }
     return total;
 }
+
 static int bench_seconds = 0;
 static int stats_frames = 0;
 static const char *blockmap_path = NULL;
@@ -679,7 +679,7 @@ static void *gogo_worker(void *arg)
             pnes_jit_run_frame();
         }
 
-        slot->frames = slot->frames + 1; // single writer, plain store
+        slot->frames = slot->frames + 1;
     }
 
     // return NULL;
@@ -718,12 +718,11 @@ static int spawn_workers(const char *rom)
 
 static void run_gogo(const char *rom)
 {
-    printf("Spawning %d worker%s...\n", get_num_cpus(), get_num_cpus() > 1 ? "s" : "");
-    fflush(stdout);
-
     int ncpus = spawn_workers(rom);
 
-    // The main thread sleeps, all hardware threads are left to the workers.
+    printf("Spawning %d worker%s...\n", ncpus, ncpus > 1 ? "s" : "");
+    fflush(stdout);
+
     u64 last_frames = sum_worker_frames(ncpus);
     u64 last_ms = get_ms();
 
@@ -754,7 +753,7 @@ static void run_bench(const char *rom)
 
     ncpus = spawn_workers(rom);
 
-    // Let the workers start and warm up. The main thread sleeps, it does not spin.
+    // Let the workers warm up.
     sleep_ms(100);
 
     u64 start_frames = sum_worker_frames(ncpus);
@@ -848,6 +847,10 @@ int main(int argc, const char *argv[])
             }
             graphs_frames = atoi(argv[++i]);
             graphs_dir = argv[++i];
+            if(graphs_frames <= 0)
+            {
+                pnes_fatal("--graphs requires a positive number of frames\n");
+            }
         }
         else
         {
@@ -882,7 +885,7 @@ int main(int argc, const char *argv[])
 
     //
     // --blockmap <file>: write every compiled block (host range, guest address, code) for
-    // host profiling. stats=yes builds only. Applies to the single threaded runs below.
+    // host profiling. stats=yes builds only.
     //
     if(blockmap_path)
     {
@@ -905,9 +908,8 @@ int main(int argc, const char *argv[])
     }
 
     //
-    // --graphs <frames> <dir>: run <frames> JIT frames for hotness, then write region graphs
-    // (RESET / NMI / IRQ vectors + the hottest block entries) as JSON for tools/graphview.py,
-    // and exit. stats=yes builds only.
+    // --graphs <frames> <dir>: run <frames> JIT frames, then write region graphs (RESET / NMI /
+    // IRQ vectors + the hottest block entries) as JSON for tools/graphview.py. stats=yes builds only.
     //
     if(graphs_dir)
     {

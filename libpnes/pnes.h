@@ -94,12 +94,17 @@ mirroring_t;
 
 #pragma pack(push, 1)
 
-typedef u8 (*read_cb)(u16 addr);
-typedef void (*write_cb)(u16 addr, u8 v);
+struct pnes_state;
+
+//
+// IO handlers get the instance they act on (the JIT passes its pnes register).
+//
+typedef u8 (*read_cb)(struct pnes_state *s, u16 addr);
+typedef void (*write_cb)(struct pnes_state *s, u16 addr, u8 v);
 
 //
 // IO handler for a register known up front (the JIT calls it directly). A fixed handler
-// serves one register and takes no address: u8 fn(void) / void fn(u8 v). An open one is
+// serves one register and takes no address: u8 fn(s) / void fn(s, u8 v). An open one is
 // shared by several and gets it: read_cb / write_cb.
 //
 typedef void (*io_fn_t)(void);
@@ -142,8 +147,6 @@ typedef union ppu_addr
 	uint16_t reg;
 }
 ppu_addr_t;
-
-struct pnes_state;
 
 typedef void (*pnes_on_frame)(struct pnes_state *inst, void *context);
 

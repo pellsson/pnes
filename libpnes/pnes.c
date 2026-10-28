@@ -19,7 +19,7 @@ u8 pnes_read_u8(u16 addr)
 
 	if(pnes_unlikely(PAGE_FLAG_IO_READ & pg->flags))
 	{
-		return pg->io_read(addr);
+		return pg->io_read(pnes, addr);
 	}
 	return pg->data[addr & PAGE_OFFSET_MASK];
 }
@@ -35,7 +35,7 @@ void pnes_write_u8(u16 addr, u8 v)
 
 	if(pnes_unlikely(PAGE_FLAG_IO_WRITE & pg->flags))
 	{
-		pg->io_write(addr, v);
+		pg->io_write(pnes, addr, v);
 		return;
 	}
 

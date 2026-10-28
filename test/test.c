@@ -373,8 +373,7 @@ int main(void)
 		goto cleanup;
 	}
 
-	// Test 5: supertest (JIT edge cases). Its code lives at $C000+, so it never
-	// shares JIT cache entries with the functional test run above.
+	// Test 5: supertest (JIT edge cases), at $C000+ so it shares no JIT entries with the test above.
 	printf("\n=== Supertest ===\n");
 	free(test_image);
 #ifdef PNES_WIN
@@ -385,7 +384,8 @@ int main(void)
 	if(!test_image)
 	{
 		pnes_errorf("Unable to load supertest image.\n");
-		return 1;
+		rc = 1;
+		goto cleanup;
 	}
 
 	test_start_pc = 0xC000;
