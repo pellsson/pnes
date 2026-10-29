@@ -413,6 +413,7 @@ static u8 ppu_read_open(pnes_state_t *s, u16 addr) // $2000/1/3/5/6: open bus
 static u8 ppu_read_2002(pnes_state_t *s)
 {
 	PNES_STAT(pnes_stats->io_read[0x2002]++);
+	pnes_sync_clocks(s);
 	update_2002(s, clks_in_frame(s));
 	u8 ret = (PPU.last & 0x1F) | (PPU.status & 0xE0);
 	PPU.status &= 0x7F;
@@ -468,6 +469,7 @@ u8 ppu_read_u8(pnes_state_t *s, u16 addr)
 
 static pnes_inline void push_t_update(pnes_state_t *s)
 {
+	pnes_sync_clocks(s);
 	if(!in_visible_scanline(s))
 	{
 		return;	
@@ -610,11 +612,30 @@ void ppu_raise_nmi(void)
 	pnes_state_t *s = pnes;
 	// pnes_trap_assert(clks_in_frame() >= PPU_START_TO_NMI_CLKS, "NMI too early?");
 
-	PPU.status |= NMI_BIT;
-
-	if(PPU.ctrl & NMI_BIT)
+	// A frame in which the game never read the controller is a lag frame (FCEUX's
+	// definition). On such a frame a replay still advances, so its input is dropped.
+	if(!s->pad_polled)
 	{
-		emu_raise_nmi();
+		s->lag_frames++;
+	}
+	s->pad_polled = 0;
+
+	// Dead frames after power/reset end silently; the boundary that ends the last one is
+	// the first real vblank (see ppu_reset).
+	bool live = true;
+	if(PPU.dead_frames)
+	{
+		live = (0 == --PPU.dead_frames);
+	}
+
+	if(live)
+	{
+		PPU.status |= NMI_BIT;
+
+		if(PPU.ctrl & NMI_BIT)
+		{
+			emu_raise_nmi();
+		}
 	}
 
 	if(s->end_of_frame_callback)
@@ -642,10 +663,35 @@ void ppu_ffwd_nmi(void)
 	ppu_raise_nmi();
 }
 
-void ppu_power(void)
+//
+// Power-on / reset timing. FCEUX (which FM2 movies are recorded against) runs two "dead"
+// frames after power-on and after a reset: 262 scanlines each, with no vblank flag and no
+// NMI. The first vblank is the start of the frame after them. We do the same: the frame
+// boundaries still happen every 262 lines (callbacks, replay input), but the first
+// PPU_DEAD_FRAMES boundaries raise neither the flag nor the NMI. Games that spin on $2002
+// at boot (SMB) then leave their wait loops on the same movie frame as FCEUX.
+//
+#define PPU_DEAD_FRAMES			2
+
+void ppu_reset(void)
 {
 	pnes_state_t *s = pnes;
-	s->frame_start_clk = 0;
-	s->intclk = (u32)(s->frame_start_clk + PPU_START_TO_NMI_CLKS);
+
+	PPU.ctrl = 0;
+	PPU.mask = 0;
+	PPU.status = 0;
+	PPU.latch = 0;
+	PPU.flags = 0;
+	PPU.num_t_updates = 0;
+	PPU.dead_frames = PPU_DEAD_FRAMES;
+
+	// The first boundary (the "NMI point") is exactly one frame from now.
+	s->frame_start_clk = s->cpuclk + (PPU_FRAME_CLKS - PPU_START_TO_NMI_CLKS);
+	s->intclk = (u32)((s->frame_start_clk + PPU_START_TO_NMI_CLKS) - s->cpuclk);
+}
+
+void ppu_power(void)
+{
+	ppu_reset();
 }
 

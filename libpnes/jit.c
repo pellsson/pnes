@@ -1546,17 +1546,19 @@ u32 jit_exec(void)
 	{
 		// pnes_logf("Entering: 0x%04X\n", pnes->pc);
 		//
-		// The JIT only tracks intclk (in a register); cpuclk/emuclk must follow it so the
-		// PPU/NMI timing (ppu_raise_nmi recomputes intclk from cpuclk) stays cycle-exact.
-		// A block consumes (intclk_before - intclk_after) master clocks.
+		// JIT code only counts intclk (in a register). cpuclk/emuclk are derived from it: the
+		// clocks consumed since entry are (base_intclk - intclk). IO handlers that need the
+		// current time do the same via pnes_sync_clocks(); handlers that move time (sprite 0
+		// fast-forward, OAM DMA) adjust intclk, which this picks up. Recomputing from the base
+		// (rather than adding to cpuclk) keeps that single-sourced.
 		//
-		const s32 intclk_before = pnes->intclk;
+		pnes->jit_base_cpuclk = pnes->cpuclk;
+		pnes->jit_base_emuclk = pnes->emuclk;
+		pnes->jit_base_intclk = pnes->intclk;
+		pnes->jit_active = 1;
 		reason = jit_enter(pnes, (jit_code_proto)jit_page->entrypoint);
-		{
-			const u64 consumed = (u64)(intclk_before - pnes->intclk);
-			pnes->cpuclk += consumed;
-			pnes->emuclk += consumed;
-		}
+		pnes->jit_active = 0;
+		pnes_sync_clocks_from(pnes);
 		PNES_STAT(pnes_stats->exits[reason & 7]++);
 		// pnes_logf("Exit reason: %d (0x%04X)\n", reason, pnes->pc);
 		if(JIT_EXIT_NOT_TRANSLATED == reason)

@@ -9,6 +9,7 @@
 static u8 io_read_4016(pnes_state_t *s)
 {
 	PNES_STAT(pnes_stats->io_read[0x4016]++);
+	s->pad_polled = 1; // controller read this frame (for lag-frame detection)
 	if(s->pad_strobe)
 	{
 		return s->pad_input_0 & 1;
@@ -22,6 +23,7 @@ static u8 io_read_4016(pnes_state_t *s)
 static u8 io_read_4017(pnes_state_t *s)
 {
 	PNES_STAT(pnes_stats->io_read[0x4017]++);
+	s->pad_polled = 1; // controller read this frame (for lag-frame detection)
 	if(s->pad_strobe)
 	{
 		return s->pad_input_1 & 1;
@@ -36,6 +38,12 @@ static void io_write_4014(pnes_state_t *s, u8 v)
 {
 	PNES_STAT(pnes_stats->io_write[0x4014]++);
 	memcpy(s->ppu.oam, s->ram + (0x100 * v), 0x100);
+
+	// The DMA halts the CPU for ~513 cycles; that decides whether a heavy frame lags.
+	const u64 cost = PNES_CPU_TO_MASTER(PNES_OAM_DMA_STALL);
+	s->cpuclk += cost;
+	s->emuclk += cost;
+	s->intclk -= (s32)cost;
 }
 
 static void io_write_4016(pnes_state_t *s, u8 v)

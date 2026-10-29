@@ -364,14 +364,6 @@ bool pnes_load_rom_mem(const void *data, size_t size)
 	mapper_set_mirroring(h->mirroring ? mirroring_vertical : mirroring_horizontal);
 
 	//
-	// Power-on clears volatile memory so a load is a clean, reproducible start (needed for
-	// deterministic replay). ppu_power() re-initializes the PPU timing afterwards.
-	//
-	memset(pnes->ram, 0, sizeof(pnes->ram));
-	memset(pnes->ex_ram, 0, sizeof(pnes->ex_ram));
-	memset(&pnes->ppu, 0, sizeof(pnes->ppu));
-
-	//
 	// Loading a ROM cancels any in-progress replay (its recording is tied to the old ROM).
 	// pnes_play_recording reinstalls the callback afterwards if the caller wants it.
 	//
@@ -379,10 +371,23 @@ bool pnes_load_rom_mem(const void *data, size_t size)
 	pnes->start_of_frame_context = NULL;
 	pnes->replay_frame = 0;
 
-	emu_power();
-	ppu_power();
+	pnes_power_on();
 
 	return true;
+}
+
+//
+// Power cycle: volatile memory cleared (a clean, reproducible start, needed for deterministic
+// replay), CPU and PPU restarted. Translations are kept; they only depend on the ROM.
+//
+void pnes_power_on(void)
+{
+	memset(pnes->ram, 0, sizeof(pnes->ram));
+	memset(pnes->ex_ram, 0, sizeof(pnes->ex_ram));
+	memset(&pnes->ppu, 0, sizeof(pnes->ppu));
+
+	emu_power();
+	ppu_power();
 }
 
 bool pnes_load_rom(const char *filename)

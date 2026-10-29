@@ -663,6 +663,18 @@ static void emit_sub_r32_i32(u8 dst, u32 src)
 	}
 }
 
+// add r32, imm32 — always imm32 so the length is fixed (used by the fixed-stride exit stub).
+static void emit_add_r32_i32(u8 dst, u32 src)
+{
+	create_rm_b(rm, dst);
+	emit_enc_op(0x81, 0x00, &rm, src, EMIT_USE_GROUP | EMIT_IMM32);
+}
+
+static u32 len_add_r32_i32(u8 dst)
+{
+	return (dst >= 0x08) ? 7 : 6; // REX? + opcode + modrm + imm32
+}
+
 static void emit_sub_m32_i32(const rm_operand_t *rm, u32 src)
 {
 	emit_enc_op(0x81, 0x05, rm, src, EMIT_IMM32 | EMIT_MEM);
@@ -747,6 +759,11 @@ static void emit_mov_r32_m32(u8 dst, const rm_operand_t *rm)
 static void emit_mov_m64_r64(const rm_operand_t *rm, u8 dst)
 {
 	emit_enc_op(0x89, dst, rm, 0, EMIT_OPERAND_64 | EMIT_MEM);
+}
+
+static void emit_mov_m32_r32(const rm_operand_t *rm, u8 src)
+{
+	emit_enc_op(0x89, src, rm, 0, EMIT_MEM);
 }
 
 static void emit_mov_r64_m64(u8 src, const rm_operand_t *rm)
@@ -1197,12 +1214,19 @@ static void quick_load_flags_rax(void)
 	emit_sahf();
 }
 
+//
+// Around an IO handler call. intclk lives in rbp while JIT code runs; handlers may read it
+// (to know the current time, see pnes_sync_clocks) and change it (sprite 0 fast-forward,
+// OAM DMA stall), so it is spilled before the call and reloaded after.
+//
 static pnes_inline void begin_call(void)
 {
+	create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, intclk));
+	emit_mov_m32_r32(&rm, rbp);
 	//
 	// lea rsp, [rsp-0x20] ; shadow space
 	//
-	create_rm_bd(rm, rsp, (0x20 ^ 0xFFFFFFFF) + 1); // -1
+	set_rm_bd(rm, rsp, (0x20 ^ 0xFFFFFFFF) + 1); // -1
 	emit_lea_r64_m64(rsp, &rm);
 }
 
@@ -1210,10 +1234,8 @@ static pnes_inline void end_call(void)
 {
 	create_rm_bd(rm, rsp, 0x20);
 	emit_lea_r64_m64(rsp, &rm);
-	/*
-	emit_pop_r64(rax);
-
-	*/
+	set_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, intclk));
+	emit_mov_r32_m32(rbp, &rm);
 }
 
 static bool emit_io_inst_abs(const instruction_t *p, u16 addr, u8 offset_reg, enc_iomem io, u8 arg)
@@ -2688,14 +2710,13 @@ static bool write_op_cycles(const instruction_t *p, u32 exit_to)
 	if(op_ccycles == p->operation)
 	{
 		//
-		// Exit (NMI) if this segment would overrun the budget, WITHOUT consuming it: compare
-		// first, subtract only on the taken path. This keeps intclk exact on exit (the segment
-		// is re-entered next frame) instead of over-decrementing by an un-run segment.
+		// Hot path: one sub. If the budget is exhausted the exit stub (write_prologue) adds
+		// the segment's clocks back, since this segment is re-entered next frame — so intclk
+		// stays exact without an over-decrement.
 		//
-		emit_cmp_r32_i32(rbp, clocks);
+		emit_sub_r32_i32(rbp, clocks);
 		pnes->valid_flags = 0;
 		emit_rel_jle(emit_current_offset(), exit_to);
-		emit_sub_r32_i32(rbp, clocks);
 	}
 	else
 	{
@@ -2924,7 +2945,7 @@ static bool write_op_jcc(const block_t *b, const instruction_t *p, jit_fwd_ctx_t
 static u32 len_cond_cycle_exit(void)
 {
 	create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, jit_exit_int_reason));
-	return len_mov_r32_i32(transfer_reg, 1234) + len_jmp_m64(&rm);
+	return len_add_r32_i32(rbp) + len_mov_r32_i32(transfer_reg, 1234) + len_jmp_m64(&rm);
 }
 
 static u32 write_prologue(const block_t *b)
@@ -2936,11 +2957,16 @@ static u32 write_prologue(const block_t *b)
 		const instruction_t *p = b->instr + i;
 		if(op_ccycles == p->operation)
 		{
+			// The op_ccycles sub over-decremented intclk by this (un-run) segment on exit;
+			// add it back so intclk reflects only executed clocks. Fixed size (imm32) so the
+			// stubs stay uniform for the exit_to = curr_ccycle * cycle_exit_len indexing.
+			emit_add_r32_i32(rbp, PNES_CPU_TO_MASTER(p->operand[0].value));
 			emit_mov_r32_i32(transfer_reg, p->org_addr);
 			create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, jit_exit_int_reason));
 			emit_jmp_m64(&rm);
 
-			entrypoint += len_mov_r32_i32(transfer_reg, p->org_addr) + len_jmp_m64(&rm);
+			entrypoint += len_add_r32_i32(rbp)
+				+ len_mov_r32_i32(transfer_reg, p->org_addr) + len_jmp_m64(&rm);
 		}
 	}
 

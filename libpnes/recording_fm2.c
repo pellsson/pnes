@@ -1,6 +1,7 @@
 #include "pnes.h"
 #include "recording_fm2.h"
 #include "emulator.h"
+#include "ppu.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -327,6 +328,10 @@ pnes_recording_t *pnes_recording_load_fm2(const char *path)
 		FILL_STREAM(use_c1, off_c1, rec->controllers[1], c1);
 		FILL_STREAM(use_cmd, off_cmd, rec->commands, cmd);
 		#undef FILL_STREAM
+
+		rec->num_frames = num_frames;
+		rec->start_command = use_cmd ? (cmd[0] & 0x03) : 0;
+		rec->repeat = false;
 	}
 
 	pnes_logf("Loaded FM2: %u frames, controllers %d/%d%s.\n",
@@ -348,18 +353,33 @@ void pnes_recording_free(pnes_recording_t *rec)
 static void replay_start_of_frame(pnes_state_t *s, void *ctx)
 {
 	const pnes_recording_t *rec = (const pnes_recording_t *)ctx;
-	const u32 f = s->replay_frame;
+	u32 f = s->replay_frame;
+
+	if(rec->repeat && (f >= rec->num_frames))
+	{
+		//
+		// Start over. The movie's own frame 0 command (applied below) restarts the console
+		// the way the movie expects; a movie without one began at power-on, so power cycle.
+		//
+		if(0 == rec->start_command)
+		{
+			pnes_power_on();
+		}
+		s->replay_frame = f = 0;
+	}
 
 	if(rec->commands && (f < rec->commands->num_input_frames))
 	{
 		const u8 c = rec->commands->input_frame[f];
+		// CPU and PPU both restart, like FCEUX's PowerNES / ResetNES.
 		if(c & 0x02)
 		{
-			emu_power();
+			pnes_power_on();
 		}
 		else if(c & 0x01)
 		{
 			emu_reset();
+			ppu_reset();
 		}
 	}
 

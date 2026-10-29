@@ -5,6 +5,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -468,11 +469,70 @@ static int test_replay(void)
 	return 0;
 }
 
+// ========== Replay diagnostic ==========
+// test.exe --lagdiag [emu|jit] [frames] [lo] [hi]  prints each lag frame (and every frame in lo..hi)
+// test.exe --lagdiag [emu|jit] [frames] dump      one line per frame with SMB state fields and a RAM
+//                                                 checksum, in the same format as an FCEUX Lua dump
+//                                                 so the two can be diffed frame by frame.
+typedef struct { u32 last_lag; u32 lo; u32 hi; } lagdiag_t;
+
+static void lagdiag_eof(pnes_state_t *s, void *ctx)
+{
+	lagdiag_t *d = (lagdiag_t *)ctx;
+	bool lag = (s->lag_frames != d->last_lag);
+	if(d->lo == 0xFFFFFFFE) // dump mode: same fields as the FCEUX Lua dump
+	{
+		static const u16 addrs[] = { 0x86, 0xCE, 0x6D, 0x71C, 0x09, 0x747, 0x0E, 0x770, 0x772, 0x756, 0x7A7, 0x33, 0x45, 0x57, 0x1D, 0x6D5 };
+		u64 sum = 0;
+		for(u32 i = 0; i < 0x800; ++i) if(i < 0x100 || i >= 0x200) sum = (sum + (u64)s->ram[i] * (i + 1)) % 2147483647ULL;
+		printf("%5u lag=%3u L=%d", s->replay_frame, s->lag_frames, lag ? 1 : 0);
+		for(u32 i = 0; i < pnes_countof(addrs); ++i) printf(" %02X", s->ram[addrs[i]]);
+		printf(" ck=%llu\n", (unsigned long long)sum);
+		d->last_lag = s->lag_frames;
+		return;
+	}
+	if(lag || (s->replay_frame >= d->lo && s->replay_frame <= d->hi))
+	{
+		printf("%s frame=%5u pc=%04X st=%02X fl=%02X ctrl=%02X mask=%02X oam0=(y%02X t%02X a%02X x%02X) spr0chk=%02X tmrctl=%02X pad=%02X cif=%lld\n",
+			lag ? "LAG " : "    ", s->replay_frame, s->pc, s->ppu.status, s->ppu.flags, s->ppu.ctrl, s->ppu.mask,
+			s->ppu.oam[0].y, s->ppu.oam[0].tile, s->ppu.oam[0].attr, s->ppu.oam[0].x,
+			s->ram[0x722], s->ram[0x747], s->pad_input_0, (long long)(s->cpuclk - s->frame_start_clk));
+		d->last_lag = s->lag_frames;
+	}
+}
+
+static int lag_diag(bool jit, int frames, u32 lo, u32 hi)
+{
+	lagdiag_t d = { 0, lo, hi };
+	if(!pnes_load_rom("smb.nes")) return 1;
+	pnes_recording_t *rec = pnes_recording_load_fm2("smb-happylee-maxscore.fm2");
+	if(!rec) return 1;
+	rec->repeat = true; // past the movie's end it starts over (exercises --repeat)
+	if(!pnes_play_recording(rec)) return 1;
+	pnes_set_end_of_frame_callback(lagdiag_eof, &d);
+	for(int i = 0; i < frames; ++i)
+	{
+		if(jit) pnes_jit_run_frame(); else pnes_emu_run_frame();
+	}
+	printf("total lag frames: %u after %d frames (%s)\n", pnes->lag_frames, frames, jit ? "jit" : "emu");
+	pnes_recording_free(rec);
+	return 0;
+}
+
 // ========== Main ==========
 
-int main(void)
+int main(int argc, char **argv)
 {
 	int rc = 0;
+
+	if(argc > 1 && 0 == strcmp(argv[1], "--lagdiag"))
+	{
+		if(!pnes_initialize(NULL, NULL)) return 1;
+		return lag_diag(argc > 2 && 0 == strcmp(argv[2], "jit"),
+			argc > 3 ? atoi(argv[3]) : 3000,
+			argc > 4 ? ((0 == strcmp(argv[4], "dump")) ? 0xFFFFFFFE : (u32)atoi(argv[4])) : 0xFFFFFFFF,
+			argc > 5 ? (u32)atoi(argv[5]) : 0);
+	}
 
 #ifdef PNES_WIN
 	test_image = read_file("test\\test_data\\test_no_selfmod.bin", &test_size);

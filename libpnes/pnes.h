@@ -52,6 +52,9 @@
 #define PNES_NES_WIDTH 256
 #define PNES_NES_HEIGHT 240
 
+// CPU cycles the OAM DMA ($4014) halts the CPU for (1 dummy + 256*2 transfer).
+#define PNES_OAM_DMA_STALL 513
+
 #define PNES_CPU_CLK_MULT 12
 #define PNES_PPU_CLK_MULT 4
 #define PNES_PPU_TO_MASTER(n) ((n)*PNES_PPU_CLK_MULT)
@@ -199,6 +202,7 @@ void pnes_write_u8(u16 addr, u8 v);
 void pnes_dump(void);
 
 bool pnes_load_rom(const char *filename);
+void pnes_power_on(void); // power cycle the loaded ROM (RAM cleared, CPU/PPU restarted)
 bool pnes_load_rom_mem(const void *data, size_t size);
 
 // A snapshot is a linear blob (size + memcpy of the saveable prefix), safe to write to
@@ -222,6 +226,26 @@ u32 jit_exec(void);
 void jit_clear_all(void);
 
 extern pnes_tls pnes_state_t *pnes;
+
+//
+// cpuclk/emuclk from intclk while JIT code runs (intclk is the only clock it maintains).
+// pnes_sync_clocks(): call from an IO handler before using cpuclk. No-op under the
+// interpreter, which keeps all three current itself.
+//
+static pnes_inline void pnes_sync_clocks_from(pnes_state_t *s)
+{
+	const s64 consumed = (s64)s->jit_base_intclk - (s64)s->intclk;
+	s->cpuclk = s->jit_base_cpuclk + consumed;
+	s->emuclk = s->jit_base_emuclk + consumed;
+}
+
+static pnes_inline void pnes_sync_clocks(pnes_state_t *s)
+{
+	if(s->jit_active)
+	{
+		pnes_sync_clocks_from(s);
+	}
+}
 
 #include "stats.h"
 

@@ -12,6 +12,7 @@ extern const io_handler_t ppu_read_regs[8];
 extern const io_handler_t ppu_write_regs[8];
 
 void ppu_power(void);
+void ppu_reset(void); // soft reset: re-arms the power-on frame timing (see ppu.c)
 
 #endif // __PNES_PPU_H_DEF__
 

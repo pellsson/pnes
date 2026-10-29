@@ -19,6 +19,9 @@ typedef struct pnes_recording
 {
 	pnes_input_stream_t *controllers[2]; // NULL if that controller is unused
 	pnes_input_stream_t *commands;       // NULL if the movie has no reset/power commands
+	u32 num_frames;                      // length of the movie (every stream has this many)
+	u8 start_command;                    // the movie's frame 0 command (bit0 reset, bit1 power), 0 if none
+	bool repeat;                         // playback: at the end, restart the console and the movie
 }
 pnes_recording_t;
 
@@ -34,7 +37,9 @@ void pnes_recording_free(pnes_recording_t *rec);
 //
 // Begin replaying a recording. Installs a start-of-frame callback that, each frame, applies
 // the recorded reset/power commands and feeds the recorded controller input. Past the last
-// recorded frame the input is held at zero. Requires a ROM to be loaded.
+// recorded frame the input is held at zero, unless rec->repeat is set: then the movie starts
+// over, restarting the console the way the movie itself starts (its frame 0 reset/power
+// command, or a power cycle if it has none). Requires a ROM to be loaded.
 //
 bool pnes_play_recording(const pnes_recording_t *rec);
 
