@@ -1499,6 +1499,39 @@ jit_page_t *get_next_jit_page(void)
 	return translate_at(pnes->pc);
 }
 
+extern void jit_not_translated(void);
+
+// Drop every translation and the code backing it. Called on ROM load, not on snapshot load.
+void jit_clear_all(void)
+{
+	if(pnes->exec)
+	{
+		pheap_destroy(pnes->exec);
+	}
+	pnes->exec = pnes->exec_alloc_config
+		? pheap_create_custom(PHEAP_FLAG_EXEC, (const pheap_alloc_config_t *)pnes->exec_alloc_config)
+		: pheap_create(PHEAP_FLAG_EXEC);
+	if(!pnes->exec)
+	{
+		pnes_fatal("Unable to recreate exec heap while clearing translations.\n");
+	}
+
+	memset(pnes->jit_pages, 0, sizeof(pnes->jit_pages));
+
+	for(u32 i = 0; i < pnes_countof(pnes->jit_entry); ++i)
+	{
+		pnes->jit_entry[i] = (void *)jit_not_translated;
+	}
+
+	if(pnes->jit_patch_table)
+	{
+		free(pnes->jit_patch_table);
+		pnes->jit_patch_table = NULL;
+	}
+
+	memset(&pnes->emitter, 0, sizeof(pnes->emitter));
+}
+
 u32 jit_exec(void)
 {
 	u32 reason;
@@ -1512,7 +1545,18 @@ u32 jit_exec(void)
 	for(;;)
 	{
 		// pnes_logf("Entering: 0x%04X\n", pnes->pc);
+		//
+		// The JIT only tracks intclk (in a register); cpuclk/emuclk must follow it so the
+		// PPU/NMI timing (ppu_raise_nmi recomputes intclk from cpuclk) stays cycle-exact.
+		// A block consumes (intclk_before - intclk_after) master clocks.
+		//
+		const s32 intclk_before = pnes->intclk;
 		reason = jit_enter(pnes, (jit_code_proto)jit_page->entrypoint);
+		{
+			const u64 consumed = (u64)(intclk_before - pnes->intclk);
+			pnes->cpuclk += consumed;
+			pnes->emuclk += consumed;
+		}
 		PNES_STAT(pnes_stats->exits[reason & 7]++);
 		// pnes_logf("Exit reason: %d (0x%04X)\n", reason, pnes->pc);
 		if(JIT_EXIT_NOT_TRANSLATED == reason)

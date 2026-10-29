@@ -20,6 +20,10 @@ LDDIRS=$(foreach lib, $(LIBDIRS), /LIBPATH:$(lib))
 all: $(OUTDIR)/$(TESTBIN)
 	@echo Everything is built.
 
+# Rebuild on any header change (Windows has no auto dependency generation). After `all` so
+# it stays the default goal.
+$(OBJECTS): $(wildcard *.h) $(wildcard ../libpnes/*.h) ../libpnes/pnes.hybrid
+
 $(OUTDIR)/$(TESTBIN): $(OBJDIR) $(OBJECTS) $(OUTDIR)/$(LIBPNES)
 	@echo Linking test binary...
 	$(V)$(LD) $(OBJECTS) $(LDFLAGS) $(LDDIRS) $(LIBS) $(OUTDIR)/$(LIBPNES) $(LDOUT)$@

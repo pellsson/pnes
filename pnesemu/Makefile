@@ -28,6 +28,10 @@ LDDIRS=$(foreach lib, $(LIBDIRS), /LIBPATH:$(lib))
 all: $(OUTDIR)/$(PNESEMU)
 	@echo Everything is built.
 
+# Rebuild on any header change (Windows has no auto dependency generation). After `all` so
+# it stays the default goal.
+$(OBJECTS): $(wildcard *.h) $(wildcard ../libpnes/*.h) ../libpnes/pnes.hybrid
+
 $(OUTDIR)/$(PNESEMU): $(OBJDIR) $(OBJECTS) $(OUTDIR)/$(LIBPNES)
 	@echo Linking pnes binary...
 	$(V)$(LD) $(OBJECTS) $(LDFLAGS) $(LDDIRS) $(LIBS) $(OUTDIR)/$(LIBPNES) $(LDOUT)$@

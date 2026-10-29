@@ -2,6 +2,7 @@
 #include <pnes.h>
 #include <ppu.h>
 #include <graph.h>
+#include <recording_fm2.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -225,9 +226,6 @@ static void numa_free(void *p, size_t n)
 #define BACK_WIDTH      PNES_NES_WIDTH
 #define BACK_HEIGHT     PNES_NES_HEIGHT
 
-#define WINDOW_WIDTH    (PNES_NES_WIDTH * 2)
-#define WINDOW_HEIGHT   (PNES_NES_HEIGHT * 2)
-
 static u32 back[BACK_WIDTH * BACK_HEIGHT] = { 0 };
 
 static Texture2D texture;
@@ -236,6 +234,15 @@ static bool gui = false;
 static bool emulate = false;
 static bool step = false;
 static bool ffwd = false;
+
+// --scale <f>: window is the NES resolution scaled by this factor (aspect preserved).
+static float win_scale = 2.0f;
+static int win_w = PNES_NES_WIDTH * 2;
+static int win_h = PNES_NES_HEIGHT * 2;
+
+// --replay <file.fm2>: play back a movie. Runs under whatever mode the other flags select.
+static const char *replay_path = NULL;
+static pnes_recording_t *g_rec = NULL;
 
 #define rgb_u32(r, g, b) \
     (0xFF000000 | (((b) & 0xFF) << 16) | (((g) & 0xFF) << 8) | ((r) & 0xFF))
@@ -512,6 +519,7 @@ static void run_pnes(void)
             break;
         }
 
+        if(!replay_path) // during replay the start-of-frame callback drives input.
         {
             u8 pad = 0;
             if(IsKeyDown(KEY_X))      pad |= 0x01;
@@ -522,7 +530,7 @@ static void run_pnes(void)
             if(IsKeyDown(KEY_DOWN))   pad |= 0x20;
             if(IsKeyDown(KEY_LEFT))   pad |= 0x40;
             if(IsKeyDown(KEY_RIGHT))  pad |= 0x80;
-            pnes_set_pad(0, pad);
+            pnes_set_input(0, pad);
         }
 
         u64 now = get_ms();
@@ -559,7 +567,7 @@ static void run_pnes(void)
 
         DrawTexturePro(texture, 
             (Rectangle){ 0.0f, 0.0f, (float)texture.width, (float)texture.height },
-            (Rectangle){ 0.0f, 0.0f, (float)WINDOW_WIDTH, (float)WINDOW_HEIGHT }, 
+            (Rectangle){ 0.0f, 0.0f, (float)win_w, (float)win_h },
             (Vector2){ 0.0f, 0.0f }, 
             0.0f, 
             WHITE);
@@ -666,6 +674,17 @@ static void *gogo_worker(void *arg)
     {
         printf("Worker: unable to load rom: %s\n", rom);
         return NULL;
+    }
+
+    if(replay_path)
+    {
+        // Each worker replays independently (its own TLS pnes cursor). The recording
+        // leaks when the worker exits, which is fine: workers run for the process life.
+        pnes_recording_t *rec = pnes_recording_load_fm2(replay_path);
+        if(rec)
+        {
+            pnes_play_recording(rec);
+        }
     }
 
     for(;;)
@@ -831,6 +850,28 @@ int main(int argc, const char *argv[])
                 pnes_fatal("--stats requires a positive number of frames\n");
             }
         }
+        else if(0 == strcmp(argv[i], "--replay"))
+        {
+            if(i + 1 >= argc)
+            {
+                pnes_fatal("--replay requires an FM2 file\n");
+            }
+            replay_path = argv[++i];
+        }
+        else if(0 == strcmp(argv[i], "--scale"))
+        {
+            if(i + 1 >= argc)
+            {
+                pnes_fatal("--scale requires a factor\n");
+            }
+            win_scale = (float)atof(argv[++i]);
+            if(win_scale <= 0.0f)
+            {
+                pnes_fatal("--scale requires a positive factor\n");
+            }
+            win_w = (int)((float)PNES_NES_WIDTH * win_scale);
+            win_h = (int)((float)PNES_NES_HEIGHT * win_scale);
+        }
         else if(0 == strcmp(argv[i], "--blockmap"))
         {
             if(i + 1 >= argc)
@@ -908,6 +949,19 @@ int main(int argc, const char *argv[])
     }
 
     //
+    // --replay <file.fm2>: validate against the loaded ROM, then feed its input each frame.
+    //
+    if(replay_path)
+    {
+        if(NULL == (g_rec = pnes_recording_load_fm2(replay_path)))
+        {
+            printf("Unable to load replay: %s\n", replay_path);
+            return 1;
+        }
+        pnes_play_recording(g_rec);
+    }
+
+    //
     // --graphs <frames> <dir>: run <frames> JIT frames, then write region graphs (RESET / NMI /
     // IRQ vectors + the hottest block entries) as JSON for tools/graphview.py. stats=yes builds only.
     //
@@ -960,9 +1014,9 @@ int main(int argc, const char *argv[])
     }
     else
     {
-        pnes_set_on_frame_callback(on_frame, 0);
+        pnes_set_end_of_frame_callback(on_frame, 0);
 
-        InitWindow(WINDOW_WIDTH, WINDOW_HEIGHT, "PNESEMU");
+        InitWindow(win_w, win_h, "PNESEMU");
 
         memset(back, 0, sizeof(back));
 

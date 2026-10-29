@@ -22,6 +22,11 @@ static u8 io_read_4016(pnes_state_t *s)
 static u8 io_read_4017(pnes_state_t *s)
 {
 	PNES_STAT(pnes_stats->io_read[0x4017]++);
+	if(s->pad_strobe)
+	{
+		return s->pad_input_1 & 1;
+	}
+
 	u8 v = s->pad_shift_1 & 1;
 	s->pad_shift_1 >>= 1;
 	return v;
@@ -39,7 +44,7 @@ static void io_write_4016(pnes_state_t *s, u8 v)
 	if(s->pad_strobe && !(v & 1))
 	{
 		s->pad_shift_0 = s->pad_input_0;
-		s->pad_shift_1 = 0;
+		s->pad_shift_1 = s->pad_input_1;
 	}
 	s->pad_strobe = v & 1;
 }

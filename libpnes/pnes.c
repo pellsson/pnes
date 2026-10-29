@@ -4,6 +4,7 @@
 #include "io.h"
 #include "decode.h"
 #include "ppu.h"
+#include "md5.h"
 
 pnes_tls pnes_state_t *pnes = NULL;
 
@@ -73,6 +74,9 @@ bool pnes_initialize(const pheap_alloc_config_t *mem_alloc, const pheap_alloc_co
 		goto cleanup;
 	}
 
+	// Kept so jit_clear_all can recreate the exec heap on ROM load (caller owns it).
+	pnes->exec_alloc_config = (void *)exec_alloc;
+
 #ifdef PNES_STATS
 	if(!pnes_stats_init())
 	{
@@ -139,16 +143,26 @@ cleanup:
 	return false;
 }
 
-void pnes_set_on_frame_callback(pnes_on_frame cb, void *context)
+void pnes_set_start_of_frame_callback(pnes_on_frame cb, void *context)
 {
-	pnes->on_frame_callback = cb;
-	pnes->on_frame_context = context;
+	pnes->start_of_frame_callback = cb;
+	pnes->start_of_frame_context = context;
 }
 
-void pnes_set_pad(int pad, u8 buttons)
+void pnes_set_end_of_frame_callback(pnes_on_frame cb, void *context)
 {
-	if(0 == pad)
-		pnes->pad_input_0 = buttons;
+	pnes->end_of_frame_callback = cb;
+	pnes->end_of_frame_context = context;
+}
+
+void pnes_set_input(u8 controller_id, u8 value)
+{
+	switch(controller_id)
+	{
+		case 0: pnes->pad_input_0 = value; break;
+		case 1: pnes->pad_input_1 = value; break;
+		default: break;
+	}
 }
 
 void pnes_dump(void)
@@ -248,6 +262,9 @@ bool pnes_load_rom_mem(const void *data, size_t size)
 
 	pnes->is_powered = 0;
 
+	// New ROM: drop the old ROM's translations (snapshots keep them, ROM loads don't).
+	jit_clear_all();
+
 	if(size < sizeof(*h))
 	{
 		pnes_errorf("ROM image is too small to make sense...\n");
@@ -307,6 +324,21 @@ bool pnes_load_rom_mem(const void *data, size_t size)
 		pnes_errorf("Disk image is smaller than the header suggests. Fix the header\n");
 		return false;
 	}
+
+	//
+	// ROM identity hash (matches FCEUX): MD5 over trainer + PRG + CHR, i.e. the file after
+	// the 16-byte iNES header. Used to validate FM2 movies against the loaded ROM.
+	//
+	{
+		MD5_CTX md5;
+		const u8 *hashed = (const u8 *)(h + 1);
+		unsigned long n = (unsigned long)((h->trainer_data ? 0x200 : 0)
+			+ (h->prg_banks * INES_ROM_BLOCK_SIZE) + (h->chr_banks * INES_CHR_BLOCK_SIZE));
+		MD5_Init(&md5);
+		MD5_Update(&md5, hashed, n);
+		MD5_Final(pnes->rom_md5, &md5);
+	}
+
 	//
 	// TODO : Remove pnes->rom? Why do we need it?
 	//
@@ -330,6 +362,22 @@ bool pnes_load_rom_mem(const void *data, size_t size)
 	}
 
 	mapper_set_mirroring(h->mirroring ? mirroring_vertical : mirroring_horizontal);
+
+	//
+	// Power-on clears volatile memory so a load is a clean, reproducible start (needed for
+	// deterministic replay). ppu_power() re-initializes the PPU timing afterwards.
+	//
+	memset(pnes->ram, 0, sizeof(pnes->ram));
+	memset(pnes->ex_ram, 0, sizeof(pnes->ex_ram));
+	memset(&pnes->ppu, 0, sizeof(pnes->ppu));
+
+	//
+	// Loading a ROM cancels any in-progress replay (its recording is tied to the old ROM).
+	// pnes_play_recording reinstalls the callback afterwards if the caller wants it.
+	//
+	pnes->start_of_frame_callback = NULL;
+	pnes->start_of_frame_context = NULL;
+	pnes->replay_frame = 0;
 
 	emu_power();
 	ppu_power();
@@ -383,6 +431,38 @@ cleanup:
 	return rc;
 }
 
+// Size of the saved prefix: everything before the save_state_offset marker.
+#define PNES_SAVE_SIZE pnes_offsetof(pnes_state_t, save_state_offset)
+
+pnes_snapshot_t *pnes_snapshot_create(void)
+{
+	pnes_snapshot_t *s = malloc(sizeof(u32) + PNES_SAVE_SIZE);
+	if(s)
+	{
+		s->size = PNES_SAVE_SIZE;
+	}
+	return s;
+}
+
+void pnes_snapshot_save(pnes_snapshot_t *out)
+{
+	out->size = PNES_SAVE_SIZE;
+	memcpy(out->data, pnes, PNES_SAVE_SIZE); // the saved prefix starts at offset 0.
+}
+
+bool pnes_snapshot_load(const pnes_snapshot_t *in)
+{
+	if(in->size != PNES_SAVE_SIZE)
+	{
+		pnes_errorf("Snapshot size mismatch (%u != %u); incompatible build.\n",
+			in->size, (u32)PNES_SAVE_SIZE);
+		return false;
+	}
+	// Overwrites only the saved prefix; the suffix (pointers/JIT/ROM) stays valid.
+	memcpy(pnes, in->data, PNES_SAVE_SIZE);
+	return true;
+}
+
 bool pnes_emu_step(void)
 {
 	if(!pnes->is_powered)
@@ -394,13 +474,23 @@ bool pnes_emu_step(void)
 	return true;
 }
 
+static void dispatch_start_of_frame(void)
+{
+	if(pnes->start_of_frame_callback)
+	{
+		pnes->start_of_frame_callback(pnes, pnes->start_of_frame_context);
+	}
+}
+
 bool pnes_emu_run_frame(void)
 {
 	if(!pnes->is_powered)
 	{
 		pnes_errorf("Cant emulate frame if it is not powered.\n");
-		return false;	
+		return false;
 	}
+
+	dispatch_start_of_frame();
 
 	for(;;)
 	{
@@ -421,8 +511,10 @@ bool pnes_jit_run_frame(void)
 	if(!pnes->is_powered)
 	{
 		pnes_errorf("Cant emulate frame if it is not powered.\n");
-		return false;	
+		return false;
 	}
+
+	dispatch_start_of_frame();
 
 	for(;;)
 	{

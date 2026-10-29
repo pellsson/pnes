@@ -617,9 +617,9 @@ void ppu_raise_nmi(void)
 		emu_raise_nmi();
 	}
 
-	if(s->on_frame_callback) // TODO XXX REMOVE THIS
+	if(s->end_of_frame_callback)
 	{
-		s->on_frame_callback(s, s->on_frame_context);
+		s->end_of_frame_callback(s, s->end_of_frame_context);
 	}
 
 	PPU.flags = FLAG_RESET_AT_PRE;

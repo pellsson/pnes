@@ -1,6 +1,7 @@
 #include "pnes.h"
 #include "emulator.h"
 #include "mapper.h"
+#include "recording_fm2.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -299,6 +300,174 @@ static int test_emu_benchmark(void)
 	return 0;
 }
 
+// ========== Snapshot test ==========
+
+static u32 fnv1a(const void *p, u32 n)
+{
+	const u8 *b = p;
+	u32 h = 0x811C9DC5u;
+	for(u32 i = 0; i < n; ++i)
+	{
+		h = (h ^ b[i]) * 0x01000193u;
+	}
+	return h;
+}
+
+// Verifies: a snapshot restores the saved state exactly (in memory and via disk), and
+// translations survive a load (the same ROM is still loaded).
+static int test_snapshot(void)
+{
+	printf("\n=== Snapshot test ===\n");
+
+	emu_power();
+	setup_test_state();
+	if(0 != test_jit(NULL))
+	{
+		return 1;
+	}
+
+	pnes_snapshot_t *a = pnes_snapshot_create();
+	if(!a)
+	{
+		pnes_errorf("snapshot create failed\n");
+		return 1;
+	}
+	pnes_snapshot_save(a);
+	printf("  snapshot size: %u bytes\n", a->size);
+
+	const u32 sig = fnv1a(pnes, a->size);
+
+	// Corrupt live state, then restore from the snapshot.
+	memset(pnes->ram, 0xCC, sizeof(pnes->ram));
+	pnes->a ^= 0xFF;
+	pnes->pc = 0x1234;
+
+	if(!pnes_snapshot_load(a) || fnv1a(pnes, a->size) != sig)
+	{
+		pnes_errorf("in-memory restore mismatch\n");
+		free(a);
+		return 1;
+	}
+	printf("  in-memory restore OK\n");
+
+	// Translations must survive the load: resuming from the restored (trapped) PC
+	// re-traps immediately on the already-translated code.
+	if(0 != test_jit(NULL))
+	{
+		pnes_errorf("translations invalid after load\n");
+		free(a);
+		return 1;
+	}
+	printf("  translations preserved after load\n");
+
+	// Disk round-trip.
+	{
+		const char *path = "bin\\snap.tmp";
+		FILE *fp = fopen(path, "wb");
+		if(!fp
+		|| 1 != fwrite(&a->size, sizeof(a->size), 1, fp)
+		|| a->size != fwrite(a->data, 1, a->size, fp))
+		{
+			pnes_errorf("snapshot write failed\n");
+			if(fp) fclose(fp);
+			free(a);
+			return 1;
+		}
+		fclose(fp);
+
+		u32 sz = 0;
+		fp = fopen(path, "rb");
+		if(!fp || 1 != fread(&sz, sizeof(sz), 1, fp))
+		{
+			pnes_errorf("snapshot read failed\n");
+			if(fp) fclose(fp);
+			free(a);
+			return 1;
+		}
+		pnes_snapshot_t *b = malloc(sizeof(u32) + sz);
+		b->size = sz;
+		if(sz != fread(b->data, 1, sz, fp))
+		{
+			pnes_errorf("snapshot read failed\n");
+			fclose(fp);
+			free(b);
+			free(a);
+			return 1;
+		}
+		fclose(fp);
+
+		memset(pnes->ram, 0x55, sizeof(pnes->ram));
+		if(!pnes_snapshot_load(b) || fnv1a(pnes, b->size) != sig)
+		{
+			pnes_errorf("disk round-trip restore mismatch\n");
+			free(b);
+			free(a);
+			return 1;
+		}
+		free(b);
+		printf("  disk round-trip restore OK\n");
+	}
+
+	free(a);
+	return 0;
+}
+
+// ========== Replay test ==========
+
+// Loads smb.nes + the HappyLee FM2 (if present in the working dir), validates the ROM via
+// MD5, plays frames, and checks two independent replays produce identical RAM. Skipped if
+// the files are not present (they are not part of the repo).
+static int test_replay(void)
+{
+	const char *rom_path = "smb.nes";
+	const char *fm2_path = "smb-happylee-maxscore.fm2";
+	const int frames = 400;
+
+	printf("\n=== Replay test ===\n");
+
+	if(!pnes_load_rom(rom_path))
+	{
+		printf("  (skipped: %s not found)\n", rom_path);
+		return 0;
+	}
+
+	pnes_recording_t *rec = pnes_recording_load_fm2(fm2_path);
+	if(!rec)
+	{
+		printf("  (skipped: could not load/validate %s)\n", fm2_path);
+		return 0;
+	}
+
+	u32 sig[2] = { 0, 0 };
+	for(int pass = 0; pass < 2; ++pass)
+	{
+		if(!pnes_load_rom(rom_path) || !pnes_play_recording(rec))
+		{
+			pnes_recording_free(rec);
+			pnes_errorf("replay setup failed\n");
+			return 1;
+		}
+		for(int i = 0; i < frames; ++i)
+		{
+			pnes_jit_run_frame();
+		}
+		sig[pass] = fnv1a(pnes->ram, sizeof(pnes->ram));
+	}
+
+	printf("  played %d frames, replay_frame=%u, RAM fnv=%08X\n",
+		frames, pnes->replay_frame, sig[0]);
+
+	pnes_recording_free(rec);
+
+	if(sig[0] != sig[1])
+	{
+		pnes_errorf("replay is not deterministic (%08X != %08X)\n", sig[0], sig[1]);
+		return 1;
+	}
+	printf("  deterministic across two replays\n");
+	return 0;
+}
+
 // ========== Main ==========
 
 int main(void)
@@ -344,6 +513,14 @@ int main(void)
 	if(0 != test_jit(NULL))
 	{
 		printf("*** JIT TEST FAILED ***\n");
+		rc = 1;
+		goto cleanup;
+	}
+
+	// Test 2b: Save states round-trip and keep translations
+	if(0 != test_snapshot())
+	{
+		printf("*** SNAPSHOT TEST FAILED ***\n");
 		rc = 1;
 		goto cleanup;
 	}
@@ -395,6 +572,14 @@ int main(void)
 	if(0 != test_interpreter_jit_agreement())
 	{
 		printf("*** SUPERTEST FAILED ***\n");
+		rc = 1;
+		goto cleanup;
+	}
+
+	// Test 6: FM2 replay (skipped if smb.nes / the movie are absent)
+	if(0 != test_replay())
+	{
+		printf("*** REPLAY TEST FAILED ***\n");
 		rc = 1;
 		goto cleanup;
 	}

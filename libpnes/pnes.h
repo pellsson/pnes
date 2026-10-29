@@ -150,6 +150,9 @@ ppu_addr_t;
 
 typedef void (*pnes_on_frame)(struct pnes_state *inst, void *context);
 
+// pnes.hybrid is shared verbatim with the assembler, so it can hold no comments.
+// Layout: fields before the save_state_offset marker are pure value state (the snapshot
+// is a memcpy of that prefix); fields after it are pointers/JIT/ROM and are not saved.
 #include "hybrid.h"
 #include "pnes.hybrid"
 
@@ -182,8 +185,12 @@ typedef void (*pnes_on_frame)(struct pnes_state *inst, void *context);
 
 bool pnes_initialize(const pheap_alloc_config_t *mem_alloc, const pheap_alloc_config_t *exec_alloc);
 
-void pnes_set_on_frame_callback(pnes_on_frame cb, void *context);
-void pnes_set_pad(int pad, u8 buttons);
+void pnes_set_start_of_frame_callback(pnes_on_frame cb, void *context);
+void pnes_set_end_of_frame_callback(pnes_on_frame cb, void *context);
+
+// Set a controller's input (0 or 1). The value persists until set again; the controller
+// keeps returning it. Replay and the keyboard both drive input through this.
+void pnes_set_input(u8 controller_id, u8 value);
 
 u8 pnes_read_u8(u16 addr);
 u16 pnes_read_u16(u16 addr);
@@ -194,11 +201,25 @@ void pnes_dump(void);
 bool pnes_load_rom(const char *filename);
 bool pnes_load_rom_mem(const void *data, size_t size);
 
+// A snapshot is a linear blob (size + memcpy of the saveable prefix), safe to write to
+// disk. Use at a frame boundary. Load requires the same ROM; it keeps translations.
+typedef struct pnes_snapshot
+{
+	u32 size;
+	u8 data[];
+}
+pnes_snapshot_t;
+
+pnes_snapshot_t *pnes_snapshot_create(void);
+void pnes_snapshot_save(pnes_snapshot_t *out);
+bool pnes_snapshot_load(const pnes_snapshot_t *in);
+
 bool pnes_emu_step(void);
 bool pnes_emu_run_frame(void);
 bool pnes_jit_run_frame(void);
 
 u32 jit_exec(void);
+void jit_clear_all(void);
 
 extern pnes_tls pnes_state_t *pnes;
 

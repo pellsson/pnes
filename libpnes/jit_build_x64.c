@@ -2687,9 +2687,15 @@ static bool write_op_cycles(const instruction_t *p, u32 exit_to)
 
 	if(op_ccycles == p->operation)
 	{
-		emit_sub_r32_i32(rbp, clocks);
+		//
+		// Exit (NMI) if this segment would overrun the budget, WITHOUT consuming it: compare
+		// first, subtract only on the taken path. This keeps intclk exact on exit (the segment
+		// is re-entered next frame) instead of over-decrementing by an un-run segment.
+		//
+		emit_cmp_r32_i32(rbp, clocks);
 		pnes->valid_flags = 0;
 		emit_rel_jle(emit_current_offset(), exit_to);
+		emit_sub_r32_i32(rbp, clocks);
 	}
 	else
 	{
