@@ -91,7 +91,9 @@ typedef void (*page_write_u8_proto)(u16, u8);
 typedef enum mirroring
 {
 	mirroring_vertical,
-	mirroring_horizontal
+	mirroring_horizontal,
+	mirroring_one_lower,	// single screen, CIRAM $000
+	mirroring_one_upper		// single screen, CIRAM $400
 }
 mirroring_t;
 
@@ -181,10 +183,25 @@ typedef void (*pnes_on_frame)(struct pnes_state *inst, void *context);
 #define pnes_page_is_simple_r(addr) \
 	(PAGE_FLAG_FIXED == (pnes_page((addr)).flags & (PAGE_FLAG_FIXED | PAGE_FLAG_IO_READ)))
 
-// Code at addr is JIT compiled: fixed ROM, not IO, not volatile (RAM code is interpreted).
+// Code at addr is JIT compiled: ROM (fixed or switchable), not IO, not volatile (RAM code is interpreted).
 #define pnes_addr_is_jit_rom(addr) \
-	(((addr) >= ROM_BASE) \
-	&& (PAGE_FLAG_FIXED == (pnes_page((addr)).flags & (PAGE_FLAG_FIXED | PAGE_FLAG_IO_READ | PAGE_FLAG_VOLATILE))))
+	(((addr) >= ROM_BASE) && !(pnes_page((addr)).flags & (PAGE_FLAG_IO_READ | PAGE_FLAG_VOLATILE)))
+
+// Code at addr lives in a switchable PRG slot: what is there depends on the mapper registers.
+#define pnes_addr_is_banked(addr) \
+	(((addr) >= ROM_BASE) && !(pnes_page((addr)).flags & PAGE_FLAG_FIXED))
+
+// CIRAM index of a nametable address ($2000-$3EFF) under a mirroring mode.
+static pnes_inline u16 pnes_ciram_index(mirroring_t mirroring, u16 addr)
+{
+	switch(mirroring)
+	{
+		case mirroring_horizontal:	return ((addr >> 1) & 0x400) | (addr & 0x3FF);
+		case mirroring_one_lower:	return addr & 0x3FF;
+		case mirroring_one_upper:	return 0x400 | (addr & 0x3FF);
+		default:					return addr & 0x7FF;
+	}
+}
 
 bool pnes_initialize(const pheap_alloc_config_t *mem_alloc, const pheap_alloc_config_t *exec_alloc);
 
@@ -203,6 +220,7 @@ void pnes_dump(void);
 
 bool pnes_load_rom(const char *filename);
 void pnes_power_on(void); // power cycle the loaded ROM (RAM cleared, CPU/PPU restarted)
+void pnes_reset(void); // soft reset: CPU/PPU restarted, memory kept
 bool pnes_load_rom_mem(const void *data, size_t size);
 
 // A snapshot is a linear blob (size + memcpy of the saveable prefix), safe to write to
@@ -218,12 +236,23 @@ pnes_snapshot_t *pnes_snapshot_create(void);
 void pnes_snapshot_save(pnes_snapshot_t *out);
 bool pnes_snapshot_load(const pnes_snapshot_t *in);
 
+// Draw the frame that just finished into out (PNES_NES_WIDTH * PNES_NES_HEIGHT pixels,
+// R,G,B,A bytes). Only valid inside the end-of-frame callback.
+void pnes_render_frame(const pnes_state_t *inst, u32 *out);
+
 bool pnes_emu_step(void);
 bool pnes_emu_run_frame(void);
 bool pnes_jit_run_frame(void);
 
 u32 jit_exec(void);
-void jit_clear_all(void);
+// Make the JIT charge what the interpreter charges: +1 cycle for a taken branch (+2 across a
+// page) and +1 for an indexed read that crosses a page. Off by default: it costs a little speed
+// and games rarely depend on it, but a movie only stays in sync over a long run with it on.
+// Drops every translation.
+void pnes_jit_set_exact_timing(bool on);
+
+void jit_clear_all(void);		// drop every translation (deferred to the next jit_exec while JIT code runs)
+void jit_sync_entries(void);	// jit_entry follows the current PRG mapping (mappers call it after a switch)
 
 extern pnes_tls pnes_state_t *pnes;
 

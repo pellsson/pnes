@@ -145,17 +145,21 @@ static u8 bank_of(u16 addr)
 }
 
 // gend_none when code at addr can be followed, else why not.
-static u8 classify_target(u16 addr)
+static u8 classify_target(graph_t *g, u16 addr)
 {
-	if(pnes_addr_is_jit_rom(addr))
+	if(!pnes_addr_is_jit_rom(addr))
 	{
-		return gend_none;
+		return gend_not_rom;
 	}
-	if((addr >= ROM_BASE) && !(pnes_page(addr).flags & PAGE_FLAG_FIXED))
+	if(pnes_addr_is_banked(addr))
 	{
-		return gend_bank_dynamic;
+		if(!g->follow_banked)
+		{
+			return gend_bank_dynamic;
+		}
+		g->bank_dep = true;
 	}
-	return gend_not_rom;
+	return gend_none;
 }
 
 static void reset_node(graph_t *g, u32 n)
@@ -182,7 +186,7 @@ static u32 resolve_target(discover_t *ds, u16 addr, u16 ctx, u8 *end)
 	graph_t *g = ds->g;
 	const u8 bank = bank_of(addr);
 
-	*end = classify_target(addr);
+	*end = classify_target(g, addr);
 	if(gend_none != *end)
 	{
 		return GRAPH_NO_NODE;
@@ -334,7 +338,7 @@ static void decode_node(discover_t *ds, u32 n)
 			break;
 		}
 
-		u8 why = classify_target(addr);
+		u8 why = classify_target(g, addr);
 		if((gend_none == why) && (g->total_instrs >= g->limits.max_instrs))
 		{
 			why = gend_limit_instrs;
@@ -754,6 +758,11 @@ static void graph_liveness(graph_t *g)
 
 graph_t *graph_build(u16 entry, const graph_limits_t *limits)
 {
+	return graph_build_ex(entry, limits, true);
+}
+
+graph_t *graph_build_ex(u16 entry, const graph_limits_t *limits, bool follow_banked)
+{
 	graph_t *g = calloc(1, sizeof(*g));
 	discover_t ds;
 	memset(&ds, 0, sizeof(ds));
@@ -764,6 +773,7 @@ graph_t *graph_build(u16 entry, const graph_limits_t *limits)
 	}
 
 	g->limits = limits ? *limits : default_limits;
+	g->follow_banked = follow_banked;
 	g->entry = entry;
 	g->bank = bank_of(entry);
 

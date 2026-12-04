@@ -1,0 +1,1147 @@
+#!/usr/bin/env python3
+"""MCP server for pnes TAS tooling. No dependencies: speaks MCP (JSON-RPC over stdio, one
+message per line) and drives bin/pnes-tas over a pipe. See MCPPLAN.md."""
+
+import base64
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import zlib
+from urllib.parse import quote
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ENGINE = os.environ.get("PNES_TAS_ENGINE", os.path.join(ROOT, "bin", "pnes-tas"))
+DATA = os.environ.get("PNES_TAS_DATA", os.path.join(ROOT, "mcp", "data"))
+
+BUTTONS = "RLDUTSBA"  # FM2 order; bit 7 .. bit 0
+ALIASES = {"<": "L", ">": "R", "^": "U", "V": "D"}
+KEYWORDS = {"ram", "ram16", "prev", "s8", "s16", "abs", "min", "max", "input", "input2", "frame", "lag", "sp", "pc", "a", "x", "y"}
+
+
+class ToolError(Exception):
+    pass
+
+
+# ----------------------------------------------------------------------------------------
+# Inputs
+# ----------------------------------------------------------------------------------------
+
+def parse_input(value):
+    """An input byte from 'R.....B.', 'RB', '<a', '', '.', '$82', '0x82' or a number."""
+    if isinstance(value, bool):
+        raise ToolError("bad input %r" % (value,))
+    if isinstance(value, int):
+        if not 0 <= value <= 255:
+            raise ToolError("input %d is not a byte" % value)
+        return value
+    text = str(value).strip()
+    if text.startswith("$") or text.lower().startswith("0x"):
+        try:
+            n = int(text[1:] if text.startswith("$") else text[2:], 16)
+        except ValueError:
+            raise ToolError("bad input %r" % value)
+        if not 0 <= n <= 255:
+            raise ToolError("input %r is not a byte" % value)
+        return n
+    out = 0
+    for ch in text:
+        if ch in ". _-":
+            continue
+        ch = ALIASES.get(ch.upper(), ch.upper())
+        if ch not in BUTTONS:
+            raise ToolError("bad button %r in %r (buttons are R L D U T=start S=select B A, or < > ^ v)" % (ch, value))
+        out |= 0x80 >> BUTTONS.index(ch)
+    return out
+
+
+def show_input(byte):
+    return "".join(b if byte & (0x80 >> i) else "." for i, b in enumerate(BUTTONS))
+
+
+def expand_segment(seg):
+    """A search segment as (frames, [input bytes]).
+
+    buttons: every combination of these buttons is tried (minus the excluded ones).
+    always:  buttons held in every combination.
+    exclude: combinations never pressed together; default left+right and up+down.
+    inputs:  an explicit list instead of buttons."""
+    if not isinstance(seg, dict):
+        raise ToolError("a segment is an object: {frames, buttons | inputs, always, exclude}")
+    frames = seg.get("frames", 1)
+    if not isinstance(frames, int) or isinstance(frames, bool) or not 1 <= frames <= 64:
+        raise ToolError("segment frames must be 1 to 64")
+    always = parse_input(seg.get("always", ""))
+    if "inputs" in seg:
+        if "buttons" in seg:
+            raise ToolError("a segment has buttons or inputs, not both")
+        if not isinstance(seg["inputs"], list) or not seg["inputs"]:
+            raise ToolError("segment inputs must be a non-empty list")
+        raw = [parse_input(i) | always for i in seg["inputs"]]
+    else:
+        mask = parse_input(seg.get("buttons", ""))
+        bits = [1 << i for i in range(8) if mask & (1 << i)]
+        raw = []
+        for n in range(1 << len(bits)):
+            raw.append(sum(b for i, b in enumerate(bits) if n & (1 << i)) | always)
+    excludes = seg.get("exclude", ["LR", "UD"])
+    if not isinstance(excludes, list):
+        raise ToolError("segment exclude must be a list such as [\"LR\", \"UD\"]")
+    excludes = [parse_input(e) for e in excludes]
+    out = []
+    for v in raw:
+        if any(e and (v & e) == e for e in excludes):
+            continue
+        if v not in out:
+            out.append(v)
+    if not out:
+        raise ToolError("a segment has no inputs left after exclusions")
+    # Fewest buttons first, so the lowest numbered sequences are the quiet ones.
+    out.sort(key=lambda v: (bin(v).count("1"), v))
+    return frames, out
+
+
+# ----------------------------------------------------------------------------------------
+# PNG
+# ----------------------------------------------------------------------------------------
+
+def png_from_rgba(raw, width, height, scale=1):
+    rows = []
+    for y in range(height):
+        row = raw[y * width * 4:(y + 1) * width * 4]
+        if scale > 1:
+            row = b"".join(row[i:i + 4] * scale for i in range(0, len(row), 4))
+        # opaque RGB is enough
+        rgb = bytearray(len(row) // 4 * 3)
+        rgb[0::3] = row[0::4]
+        rgb[1::3] = row[1::4]
+        rgb[2::3] = row[2::4]
+        rows.extend([b"\x00" + bytes(rgb)] * scale)
+
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", width * scale, height * scale, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(b"".join(rows), 6))
+            + chunk(b"IEND", b""))
+
+
+# ----------------------------------------------------------------------------------------
+# Engine
+# ----------------------------------------------------------------------------------------
+
+class Engine:
+    def __init__(self):
+        self.proc = None
+
+    def start(self):
+        if self.proc and self.proc.poll() is None:
+            return
+        if not os.path.exists(ENGINE):
+            raise ToolError("%s is missing: run `make && make -C mcp` in %s" % (ENGINE, ROOT))
+        self.proc = subprocess.Popen([ENGINE], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr, cwd=ROOT)
+
+    def call(self, command, **args):
+        self.start()
+        parts = [command]
+        for key, value in args.items():
+            if value is None:
+                continue
+            if isinstance(value, bool):
+                value = int(value)
+            parts.append("%s=%s" % (key, quote(str(value), safe="")))
+        try:
+            self.proc.stdin.write((" ".join(parts) + "\n").encode())
+            self.proc.stdin.flush()
+            line = self.proc.stdout.readline()
+        except (BrokenPipeError, OSError):
+            line = b""
+        if not line:
+            self.proc = None
+            raise ToolError("the engine died (state is lost: load the ROM again)")
+        reply = json.loads(line)
+        if not reply.get("ok"):
+            raise ToolError(reply.get("error", "engine error"))
+        return reply
+
+    def stop(self):
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.stdin.write(b"quit\n")
+                self.proc.stdin.flush()
+                self.proc.wait(timeout=5)
+            except Exception:
+                self.proc.kill()
+        self.proc = None
+
+
+class Session:
+    def __init__(self):
+        self.engine = Engine()
+        self.md5 = None
+        self.banked = False     # the cartridge switches PRG banks: code addresses need a bank
+        self.rom = None
+        self.labels = {}
+        self.search = None  # what the last search asked for, to label its results
+
+    # -- per ROM storage ------------------------------------------------------------------
+
+    def dir(self):
+        if not self.md5:
+            raise ToolError("no ROM loaded")
+        path = os.path.join(DATA, self.md5)
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    def load_labels(self):
+        try:
+            with open(os.path.join(self.dir(), "labels.json")) as f:
+                self.labels = json.load(f)
+        except (OSError, ValueError):
+            self.labels = {}
+
+    def save_labels(self):
+        path = os.path.join(self.dir(), "labels.json")
+        with open(path + ".tmp", "w") as f:
+            json.dump(self.labels, f, indent=1, sort_keys=True)
+        os.replace(path + ".tmp", path)
+
+    def expr(self, text):
+        """Replace label names by their addresses."""
+        if not isinstance(text, str) or not text.strip():
+            raise ToolError("an expression is required")
+
+        def sub(m):
+            name = m.group(0)
+            if name.lower() in KEYWORDS or name not in self.labels:
+                return name
+            return "$%X" % self.labels[name]["addr"]
+
+        return re.sub(r"(?<![$\w])[A-Za-z_]\w*", sub, text)
+
+    def addr(self, value):
+        if isinstance(value, bool):
+            raise ToolError("bad address %r" % (value,))
+        if isinstance(value, int):
+            n = value
+        else:
+            text = str(value).strip()
+            if text in self.labels:
+                n = self.labels[text]["addr"]
+            else:
+                try:
+                    n = int(text[1:], 16) if text.startswith("$") else int(text, 0)
+                except ValueError:
+                    raise ToolError("bad address %r (a number, $hex or a label)" % value)
+        if not 0 <= n <= 0xFFFF:
+            raise ToolError("address %r is out of range" % value)
+        return n
+
+    def name_of(self, addr):
+        for name, info in self.labels.items():
+            if info["addr"] == addr:
+                return name
+        return None
+
+    def where(self, r):
+        if "frame" not in r:
+            return ""
+        return "frame %d%s, branch %d (%d frames), lag %d, hash %s" % (
+            r["frame"], " (mid-frame)" if r.get("mid") else "", r["branch"], r["frames"], r["lag"], r["hash"])
+
+
+S = Session()
+
+
+def fmt_addr(addr):
+    name = S.name_of(addr)
+    return "$%04X%s" % (addr, " (%s)" % name if name else "")
+
+
+def fmt_line(line):
+    text = line["text"]
+    m = re.search(r"\$([0-9A-Fa-f]{2,4})", text)
+    note = ""
+    if m and "#" not in text:
+        name = S.name_of(int(m.group(1), 16))
+        if name:
+            note = "  ; " + name
+    here = S.name_of(line["addr"])
+    return "%s$%04X  %-8s  %s%s" % ((here + ":\n") if here else "", line["addr"], line["bytes"].upper(), text, note)
+
+
+def fmt_cpu(r):
+    flags = "".join(c if r["p"] & (0x80 >> i) else c.lower() for i, c in enumerate("NV-BDIZC"))
+    return "A=%02X X=%02X Y=%02X SP=%02X P=%02X [%s] PC=$%04X\nnext: %s" % (r["a"], r["x"], r["y"], r["sp"], r["p"], flags, r["pc"], fmt_line(r["next"]))
+
+
+def fmt_bank(bank):
+    """' in bank N' for ROM addresses of a banked cartridge, '' otherwise."""
+    return " in bank %d" % bank if S.banked and bank is not None and bank >= 0 else ""
+
+
+def fmt_hits(hits):
+    return "\n".join("  %s %s%s = $%02X by the instruction at $%04X%s (watch %d)" % (
+        h["kind"], fmt_addr(h["addr"]), fmt_bank(h.get("bank")) if h["kind"] != "exec" else "", h["value"], h["pc"], fmt_bank(h.get("pc_bank")), h["watch"]) for h in hits)
+
+
+# ----------------------------------------------------------------------------------------
+# Tools
+# ----------------------------------------------------------------------------------------
+
+def t_load(a):
+    r = S.engine.call("load", rom=os.path.abspath(os.path.join(ROOT, a["rom"])),
+                      fm2=os.path.abspath(os.path.join(ROOT, a["fm2"])) if a.get("fm2") else None, threads=a.get("threads"))
+    S.md5 = r["md5"]
+    S.banked = bool(r.get("mapper"))
+    S.rom = os.path.abspath(os.path.join(ROOT, a["rom"]))
+    S.search = None
+    S.load_labels()
+    return "Loaded %s (md5 %s%s), %d frames of movie, %d search threads, %d labels.\n%s" % (
+        a["rom"], r["md5"], ", mapper %d" % r["mapper"] if r.get("mapper") else "", r["frames"], r["threads"], len(S.labels), S.where(r))
+
+
+def t_status(a):
+    r = S.engine.call("status")
+    if not r["loaded"]:
+        return "No ROM loaded."
+    return "%s (md5 %s), %d search threads.\n%s" % (r["rom"], r["md5"], r["threads"], S.where(r))
+
+
+def t_seek(a):
+    return S.where(S.engine.call("seek", frame=a["frame"]))
+
+
+def t_run_frame(a):
+    return S.where(S.engine.call("run", n=a.get("n", 1)))
+
+
+def t_step(a):
+    r = S.engine.call("step", n=a.get("n", 1), ignore_watches=a.get("ignore_watches", False))
+    out = "Stopped after %d instructions: %s%s.\n" % (r["steps"], {"steps": "step count reached", "watch": "watch hit", "frame": "end of frame"}[r["reason"]],
+                                                    " (the frame also ended)" if r["frame_ended"] and r["reason"] != "frame" else "")
+    if r["hits"]:
+        out += fmt_hits(r["hits"]) + "\n"
+    return out + fmt_cpu(r) + "\n" + S.where(r)
+
+
+def t_run_until(a):
+    given = [k for k in ("expr", "pc", "watch") if a.get(k) not in (None, False)]
+    if len(given) != 1:
+        raise ToolError("give exactly one of expr, pc, watch")
+    if "expr" in given:
+        r = S.engine.call("until", expr=S.expr(a["expr"]), limit=a.get("limit"))
+        return "%s after %d frames.\n%s" % ("Condition holds" if r["found"] else "Condition never held", r["frames_run"], S.where(r))
+    if "pc" in given:
+        r = S.engine.call("until", pc=S.addr(a["pc"]), bank=a.get("bank"), limit=a.get("limit"))
+    else:
+        r = S.engine.call("until", watch=1, limit=a.get("limit"))
+    out = "%s after %d instructions (%d frame ends).\n" % ("Stopped" if r["found"] else "Nothing hit", r["steps"], r["frames_run"])
+    if r["hits"]:
+        out += fmt_hits(r["hits"]) + "\n"
+    return out + fmt_cpu(r) + "\n" + S.where(r)
+
+
+def t_read_ram(a):
+    addr = S.addr(a.get("addr", 0))
+    n = a.get("n", 64)
+    r = S.engine.call("ram", addr=addr, n=n)
+    data = bytes.fromhex(r["data"])
+    lines = []
+    for off in range(0, len(data), 16):
+        row = data[off:off + 16]
+        lines.append("$%04X: %s" % (addr + off, " ".join("%02X" % b for b in row)))
+    names = ["%s=$%02X" % (name, data[info["addr"] - addr]) for name, info in sorted(S.labels.items()) if addr <= info["addr"] < addr + len(data)]
+    if names:
+        lines.append("labels: " + ", ".join(names))
+    return "\n".join(lines) + "\n" + S.where(r)
+
+
+def t_read_state(a):
+    r = S.engine.call("state")
+    p = r["ppu"]
+    out = [fmt_cpu(r), "cpu clock %d" % r["cpuclk"]]
+    if r["mapper"]:
+        out.append("mapper %d, %d PRG banks of 16K: bank %d at $8000, bank %d at $C000" % (r["mapper"], r["prg_banks"], r["prg"][0], r["prg"][1]))
+    out += [
+           "PPU ctrl=%02X mask=%02X status=%02X v=%04X t=%04X x=%d" % (p["ctrl"], p["mask"], p["status"], p["v"], p["t"], p["x"]),
+           "palette " + p["palette"].upper()]
+    oam = bytes.fromhex(p["oam"])
+    shown = 0
+    for i in range(64):
+        y, tile, attr, x = oam[i * 4:i * 4 + 4]
+        if y >= 0xEF:
+            continue
+        if shown == 0:
+            out.append("sprites on screen (index: x, y, tile, attributes):")
+        shown += 1
+        out.append("  %2d: x=%3d y=%3d tile=%02X attr=%02X%s%s%s" % (i, x, y, tile, attr, " hflip" if attr & 0x40 else "", " vflip" if attr & 0x80 else "", " behind" if attr & 0x20 else ""))
+    if not shown:
+        out.append("no sprites on screen")
+    return "\n".join(out) + "\n" + S.where(r)
+
+
+def t_disasm(a):
+    r = S.engine.call("disasm", addr=S.addr(a["addr"]) if "addr" in a else None, n=a.get("n", 16))
+    return "\n".join(fmt_line(l) for l in r["lines"])
+
+
+def t_inputs(a):
+    r = S.engine.call("inputs", **{"from": a.get("from"), "n": a.get("n", 60), "branch": a.get("branch")})
+    p1, p2, cmd = (bytes.fromhex(r[k]) for k in ("pad1", "pad2", "cmd"))
+    lines = ["branch %d, %d frames. Buttons: %s (T=start, S=select)" % (r["of_branch"], r["length"], BUTTONS)]
+    # Runs of identical frames are folded.
+    i = 0
+    while i < len(p1):
+        j = i
+        while j + 1 < len(p1) and (p1[j + 1], p2[j + 1], cmd[j + 1]) == (p1[i], p2[i], cmd[i]):
+            j += 1
+        frame = r["from"] + i
+        span = "%d" % frame if i == j else "%d-%d" % (frame, r["from"] + j)
+        extra = (" pad2=" + show_input(p2[i]) if p2[i] else "") + (" reset" if cmd[i] & 1 else "") + (" power" if cmd[i] & 2 else "")
+        lines.append("%13s: %s%s%s" % (span, show_input(p1[i]), extra, "  (x%d)" % (j - i + 1) if j > i else ""))
+        i = j + 1
+    return "\n".join(lines)
+
+
+def t_watch_add(a):
+    first = S.addr(a["addr"])
+    last = S.addr(a["last"]) if "last" in a else first
+    kinds = a.get("kinds", "w")
+    r = S.engine.call("watch_add", first=first, last=last, kinds=kinds, bank=a.get("bank"))
+    return "Watch %d on %s%s%s for %s. step and run_until(watch=true) stop on it." % (
+        r["id"], fmt_addr(first), "-$%04X" % last if last != first else "", " in bank %d" % a["bank"] if a.get("bank") is not None else "", kinds)
+
+
+def t_watch_remove(a):
+    S.engine.call("watch_remove", id=a.get("id", -1))
+    return "Removed." if "id" in a else "All watches removed."
+
+
+def t_watch_list(a):
+    r = S.engine.call("watch_list")
+    if not r["watches"]:
+        return "No watches."
+    return "\n".join("%d: %s%s%s %s" % (w["id"], fmt_addr(w["first"]), "-$%04X" % w["last"] if w["last"] != w["first"] else "",
+                                         " in bank %d" % w["bank"] if w["bank"] >= 0 else "", w["kinds"]) for w in r["watches"])
+
+
+def t_branch_new(a):
+    r = S.engine.call("branch_new", **{"from": a.get("from")})
+    out = "Branch %d created." % r["new_branch"]
+    if a.get("select", True):
+        r = S.engine.call("branch_select", b=r["new_branch"], frame=r["frame"])
+        out += " Selected."
+    return out + "\n" + S.where(r)
+
+
+def t_branch_select(a):
+    return S.where(S.engine.call("branch_select", b=a["branch"], frame=a.get("frame")))
+
+
+def t_branch_set_input(a):
+    inputs = a["inputs"]
+    if not isinstance(inputs, list):
+        inputs = [inputs]
+    data = bytes(parse_input(i) for i in inputs) * a.get("repeat", 1)
+    if not data:
+        raise ToolError("inputs is empty")
+    r = S.engine.call("branch_set", b=a.get("branch"), frame=a["frame"], pad=a.get("controller", 1) - 1, data=data.hex())
+    return "Set %d frames from frame %d.\n%s" % (r["set"], a["frame"], S.where(r))
+
+
+def t_branch_list(a):
+    r = S.engine.call("branch_list")
+    lines = []
+    for b in r["branches"]:
+        d = b["first_difference"]
+        lines.append("%s branch %d: %d frames, %s" % ("*" if b["branch"] == r["branch"] else " ", b["branch"], b["length"],
+                                                    "the movie as loaded" if b["branch"] == 0 else ("identical to the movie" if d < 0 else "differs from frame %d" % d)))
+    return "\n".join(lines)
+
+
+def t_branch_delete(a):
+    S.engine.call("branch_delete", b=a["branch"])
+    return "Branch %d deleted." % a["branch"]
+
+
+def t_export_fm2(a):
+    path = os.path.abspath(os.path.join(ROOT, a["path"]))
+    r = S.engine.call("export", b=a.get("branch"), path=path)
+    return "Wrote %d frames to %s." % (r["length"], path)
+
+
+def t_series(a):
+    exprs = a["exprs"]
+    if not isinstance(exprs, list) or not 1 <= len(exprs) <= 8:
+        raise ToolError("exprs is a list of 1 to 8 expressions")
+    args = {"from": a["from"], "to": a["to"], "step": a.get("step", 1), "fast": a.get("fast", False)}
+    for i, e in enumerate(exprs):
+        args["expr%d" % i] = S.expr(e)
+    r = S.engine.call("series", **args)
+    lines = ["frame\t" + "\t".join(exprs)]
+    rows = list(zip(*r["values"]))
+    last = None
+    folded = 0
+    for i, row in enumerate(rows):
+        if a.get("changes_only", False) and row == last:
+            folded += 1
+            continue
+        last = row
+        lines.append("%d\t%s" % (r["from"] + i * r["step"], "\t".join(str(v) for v in row)))
+    if folded:
+        lines.append("(%d unchanged rows left out)" % folded)
+    return "\n".join(lines)
+
+
+def search_args(a):
+    args = {"frame": a.get("frame"), "tail": a.get("tail_frames", 0), "any": a.get("any", False),
+            "cond": S.expr(a["cond"]), "max": a.get("max_sequences"), "threads": a.get("threads")}
+    segments = a.get("segments")
+    if not isinstance(segments, list) or not segments:
+        raise ToolError("segments is a non-empty list")
+    described = []
+    for i, seg in enumerate(segments):
+        frames, inputs = expand_segment(seg)
+        args["seg%d" % i] = "%d:%s" % (frames, ",".join("%02x" % v for v in inputs))
+        described.append("%d frame%s x %d inputs" % (frames, "" if frames == 1 else "s", len(inputs)))
+    if "tail_input" in a and a["tail_input"] != "movie":
+        args["tail_input"] = parse_input(a["tail_input"])
+    if a.get("prune"):
+        args["prune"] = S.expr(a["prune"])
+    if a.get("maximize") and a.get("minimize"):
+        raise ToolError("maximize or minimize, not both")
+    if a.get("maximize") or a.get("minimize"):
+        args["objective"] = S.expr(a.get("maximize") or a.get("minimize"))
+        args["minimize"] = bool(a.get("minimize"))
+    if a.get("key"):
+        args["key"] = S.expr(a["key"])
+    names = []
+    for i, v in enumerate(a.get("collect", [])):
+        if isinstance(v, str):
+            v = {"value": v}
+        if not isinstance(v, dict) or "value" not in v:
+            raise ToolError("collect entries are expressions or {value, when}")
+        args["value%d" % i] = S.expr(v["value"])
+        if v.get("when"):
+            args["when%d" % i] = S.expr(v["when"])
+        names.append(v["value"] + (" when " + v["when"] if v.get("when") else ""))
+    return args, names, described
+
+
+def fmt_duration(sec):
+    if sec < 0:
+        return "unknown"
+    if sec < 120:
+        return "%.1f s" % sec
+    if sec < 7200:
+        return "%.0f minutes" % (sec / 60)
+    if sec < 172800:
+        return "%.1f hours" % (sec / 3600)
+    if sec < 86400 * 730:
+        return "%.0f days" % (sec / 86400)
+    return "%.3g years" % (sec / (86400 * 365.25))
+
+
+def t_search_estimate(a):
+    args, _, described = search_args(a)
+    r = S.engine.call("search_estimate", **args)
+    S.search = None
+    head = "%s\n%d sequences on %d threads." % ("; ".join(described), r["sequences"], r["threads"])
+    if r["finished"]:
+        return head + " It fits in the sample: all of it ran in %.2f s (%d hits). search_start runs it for the results." % (r["sample_seconds"], r["sample_hits"])
+    return head + (" Measured: the first %d ran in %.2f s (%d frames emulated, %d hits), %.0f sequences/s, so about %s for all of it."
+                   " Every thread sampled the start of its own share; pruning and early hits elsewhere can make it shorter or longer.") % (
+        r["sampled"], r["sample_seconds"], r["sample_frames"], r["sample_hits"], r["sequences_per_second"], fmt_duration(r["seconds"]))
+
+
+def t_search_start(a):
+    args, names, described = search_args(a)
+    r = S.engine.call("search_start", **args)
+    S.search = {"values": names, "objective": a.get("maximize") or a.get("minimize")}
+    return "Started from frame %d: %s = %d sequences on %d threads. Poll search_status, then search_results." % (
+        r["start_frame"], "; ".join(described), r["sequences"], r["threads"])
+
+
+def fmt_search_status(r):
+    pct = 100.0 * r["done"] / r["sequences"] if r["sequences"] else 100.0
+    rate = r["done"] / r["seconds"] if r["seconds"] > 0 else 0
+    state = "running" if r["running"] else ("stopped early" if r["stopped_early"] else "finished")
+    eta = ""
+    if r["running"] and rate > 0:
+        eta = ", about %.0f s left" % ((r["sequences"] - r["done"]) / rate)
+    return "%s: %d of %d sequences (%.1f%%), %d hits, %d frames in %.2f s on %d threads%s" % (
+        state, r["done"], r["sequences"], pct, r["hits"], r["emulated"], r["seconds"], r["threads"], eta)
+
+
+def t_search_status(a):
+    return fmt_search_status(S.engine.call("search_status", wait_ms=int(a.get("wait_seconds", 0) * 1000)))
+
+
+def t_search_cancel(a):
+    return fmt_search_status(S.engine.call("search_cancel"))
+
+
+def t_search_results(a):
+    r = S.engine.call("search_results", n=a.get("n", 20), verify=a.get("verify", True))
+    info = S.search or {"values": [], "objective": None}
+    lines = [fmt_search_status(r),
+             "%d distinct outcomes kept (at most 128), showing %d. Start frame %d on branch %d." % (r["distinct"], len(r["results"]), r["start_frame"], r["of_branch"])]
+    for h in r["results"]:
+        inputs = [show_input(b) for b in bytes.fromhex(h["inputs"])]
+        line = "#%d: hit at frame %d, %d presses" % (h["index"], h["hit_frame"], h["presses"])
+        if "objective" in h:
+            line += ", %s = %d" % (info["objective"] or "objective", h["objective"])
+        for name, v in zip(info["values"] or ["value%d" % i for i in range(len(h["values"]))], h["values"]):
+            line += ", %s = %d" % (name, v)
+        if "verified" in h:
+            if h["verified"]:
+                line += "  [verified on the interpreter]"
+            else:
+                i = h["interpreter"]
+                line += "  [NOT confirmed by the interpreter: condition %s, values %s, objective %d]" % (
+                    "holds" if i["condition"] else "does not hold", i["values"], i["objective"])
+        lines.append(line)
+        lines.append("     " + " ".join(inputs))
+    if r["differ"]:
+        lines.append("%d results differ on the interpreter: the engines should agree, so this is a JIT bug: trust the interpreter." % r["differ"])
+    lines.append("search_apply(index) puts a result in a new branch.")
+    lines.append(S.where(r))
+    return "\n".join(lines)
+
+
+def t_search_apply(a):
+    r = S.engine.call("search_apply", index=a.get("index", 0))
+    out = "Branch %d holds the result (inputs from frame %d, hit at frame %d)." % (r["new_branch"], r["start_frame"], r["hit_frame"])
+    if a.get("select", True):
+        r2 = S.engine.call("branch_select", b=r["new_branch"], frame=r["hit_frame"])
+        out += " Selected.\n" + S.where(r2)
+    return out
+
+
+def t_screenshot(a):
+    fd, path = tempfile.mkstemp(suffix=".rgba")
+    os.close(fd)
+    try:
+        r = S.engine.call("screenshot", frame=a.get("frame"), path=path)
+        with open(path, "rb") as f:
+            raw = f.read()
+    finally:
+        os.unlink(path)
+    scale = a.get("scale", 2)
+    if scale not in (1, 2, 3, 4):
+        raise ToolError("scale is 1 to 4")
+    png = png_from_rgba(raw, r["width"], r["height"], scale)
+    text = "The screen at the start of frame %d (drawn by frame %d)." % (r["of_frame"], max(r["of_frame"] - 1, 0))
+    if a.get("path"):
+        out = os.path.abspath(os.path.join(ROOT, a["path"]))
+        with open(out, "wb") as f:
+            f.write(png)
+        text += " Saved to %s." % out
+    return [{"type": "text", "text": text}, {"type": "image", "data": base64.b64encode(png).decode(), "mimeType": "image/png"}]
+
+
+def t_label_set(a):
+    name = a["name"]
+    if not re.fullmatch(r"[A-Za-z_]\w*", name) or name.lower() in KEYWORDS:
+        raise ToolError("a label is a name like player_x and not a word of the expression language")
+    S.dir()
+    if a.get("delete"):
+        if S.labels.pop(name, None) is None:
+            raise ToolError("no such label")
+        S.save_labels()
+        return "Deleted %s." % name
+    if "addr" not in a:
+        raise ToolError("addr is required")
+    S.labels[name] = {"addr": S.addr(a["addr"]), "note": a.get("note", "")}
+    S.save_labels()
+    return "%s = $%04X. Usable in expressions (ram[%s]) and as an address." % (name, S.labels[name]["addr"], name)
+
+
+def t_label_list(a):
+    S.dir()
+    if not S.labels:
+        return "No labels for this ROM."
+    return "\n".join("$%04X %s%s" % (i["addr"], n, "  ; " + i["note"] if i.get("note") else "")
+                     for n, i in sorted(S.labels.items(), key=lambda kv: (kv[1]["addr"], kv[0])))
+
+
+def t_note_add(a):
+    text = a["text"].strip()
+    if not text:
+        raise ToolError("text is empty")
+    with open(os.path.join(S.dir(), "notes.jsonl"), "a") as f:
+        f.write(json.dumps({"time": time.strftime("%Y-%m-%d %H:%M"), "frame": a.get("frame"), "text": text}) + "\n")
+    return "Noted."
+
+
+def t_note_list(a):
+    try:
+        with open(os.path.join(S.dir(), "notes.jsonl")) as f:
+            notes = [json.loads(l) for l in f if l.strip()]
+    except OSError:
+        notes = []
+    if a.get("contains"):
+        notes = [n for n in notes if a["contains"].lower() in n["text"].lower()]
+    if not notes:
+        return "No notes."
+    return "\n".join("[%s%s] %s" % (n["time"], ", frame %d" % n["frame"] if n.get("frame") is not None else "", n["text"]) for n in notes[-a.get("n", 50):])
+
+
+def t_poke(a):
+    r = S.engine.call("poke", addr=S.addr(a["addr"]), value=parse_input(a["value"]) if isinstance(a["value"], str) else a["value"])
+    return ("Poked. This state is not something the movie produces: it is for experiments only, is never saved in a branch or an export, "
+            "and is dropped by the next seek.\n" + S.where(r))
+
+
+def t_coverage(a):
+    r = S.engine.call("coverage", **{"from": a["from"], "to": a["to"], "base_from": a.get("base_from"), "base_to": a.get("base_to"), "base_branch": a.get("base_branch")})
+    diff = a.get("base_from") is not None
+    head = "%d instructions executed in frames %d-%d of branch %d" % (r["executed"], a["from"], a["to"] - 1, r["branch"])
+    if diff:
+        head += "; %d of them never executed in the base range, in %d places:" % (r["instructions"], r["num_ranges"])
+        if not r["instructions"]:
+            return head.replace(", in 0 places:", ".")
+    else:
+        head += ", in %d runs of code:" % r["num_ranges"]
+    lines = [head]
+    for first, last, n, bank in r["ranges"]:
+        name = S.name_of(first)
+        lines.append("  %s$%04X-$%04X  %3d instructions%s" % ("bank %2d  " % bank if S.banked and bank >= 0 else ("         " if S.banked else ""), first, last, n, "  ; " + name if name else ""))
+    if r["num_ranges"] > len(r["ranges"]):
+        lines.append("  ... and %d more" % (r["num_ranges"] - len(r["ranges"])))
+    return "\n".join(lines)
+
+
+def beam_inputs(a):
+    seg = {k: a[k] for k in ("buttons", "always", "exclude", "inputs") if k in a}
+    if "buttons" not in seg and "inputs" not in seg:
+        raise ToolError("give buttons or inputs")
+    _, inputs = expand_segment(seg)
+    if len(inputs) > 64:
+        raise ToolError("at most 64 different inputs per frame (%d given)" % len(inputs))
+    return inputs
+
+
+def t_beam_search(a):
+    if a.get("maximize") and a.get("minimize"):
+        raise ToolError("maximize or minimize, not both")
+    objective = a.get("maximize") or a.get("minimize")
+    inputs = beam_inputs(a)
+    r = S.engine.call("beam", frame=a.get("frame"), depth=a.get("max_frames", 60), width=a.get("width", 512),
+                      inputs=",".join("%02x" % v for v in inputs), cond=S.expr(a["cond"]) if a.get("cond") else None,
+                      objective=S.expr(objective) if objective else None, minimize=bool(a.get("minimize")),
+                      prune=S.expr(a["prune"]) if a.get("prune") else None, key=S.expr(a["key"]) if a.get("key") else None,
+                      budget=a.get("max_emulated_frames"), threads=a.get("threads"), seconds=a.get("max_seconds"))
+    lines = ["From frame %d with %d inputs per frame: %d frames deep, %d frames emulated on %d threads, at most %d states alive." % (
+        r["start_frame"], len(inputs), r["levels"], r["emulated"], r["threads"], r["max_states"])]
+    early = " before the frame budget ran out" if r["out_of_budget"] else (" before the time ran out (max_seconds)" if r["out_of_time"] else "")
+    if a.get("cond"):
+        if r["found"]:
+            lines.append("The condition first holds after %d frames (frame %d).%s" % (
+                r["levels"], r["start_frame"] + r["levels"],
+                " States were dropped along the way (width), so an earlier hit is not ruled out." if r["truncated"] else
+                " No state was dropped: with these inputs nothing reaches it earlier."))
+        else:
+            lines.append("The condition never held%s." % (early if early else
+                                                          (" (states were dropped: not exhaustive)" if r["truncated"] else " within the depth: with these inputs it is unreachable")))
+    elif early:
+        lines.append("Stopped early%s: these are the best states %d frames in." % (early.replace(" before", ","), r["levels"]))
+    for h in r["results"]:
+        line = "#%d: %d frames" % (h["index"], h["frames"])
+        if objective:
+            line += ", %s = %d" % (objective, h["objective"])
+        line += "  [verified on the interpreter]" if h["verified"] else "  [NOT confirmed by the interpreter (objective there: %d)]" % h["interpreter_objective"]
+        lines.append(line)
+        data = bytes.fromhex(h["inputs"])
+        runs = []
+        i = 0
+        while i < len(data):
+            j = i
+            while j + 1 < len(data) and data[j + 1] == data[i]:
+                j += 1
+            runs.append("%s%s" % (show_input(data[i]), " x%d" % (j - i + 1) if j > i else ""))
+            i = j + 1
+        lines.append("     " + ", ".join(runs))
+    if r["results"]:
+        lines.append("beam_apply(index) puts a result in a new branch.")
+    return "\n".join(lines)
+
+
+def fold_inputs(data):
+    runs = []
+    i = 0
+    while i < len(data):
+        j = i
+        while j + 1 < len(data) and data[j + 1] == data[i]:
+            j += 1
+        runs.append("%s%s" % (show_input(data[i]), " x%d" % (j - i + 1) if j > i else ""))
+        i = j + 1
+    return ", ".join(runs)
+
+
+def t_glitch_hunt(a):
+    inputs = beam_inputs(a)
+    r = S.engine.call("glitch", frame=a.get("frame"), frames=a.get("trial_frames", 120), trials=a.get("trials", 2000), hold=a.get("max_hold", 8),
+                      seed=a.get("seed", 1), inputs=",".join("%02x" % v for v in inputs), base_from=a.get("base_from"), base_to=a.get("base_to"),
+                      prune=S.expr(a["prune"]) if a.get("prune") else None, budget=a.get("max_emulated_frames"))
+    lines = ["%d random trials of %d frames from frame %d (%d inputs, %d frames emulated). Normal = frames %d-%d of branch %d." % (
+        r["trials"], r["trial_frames"], r["start_frame"], len(inputs), r["emulated"], r["base_from"], r["base_to"] - 1, r["branch"]),
+        "%d trials did something the baseline never does; %d different kinds kept." % (r["odd_trials"], len(r["results"]))]
+    if not r["results"]:
+        lines.append("Nothing unusual.")
+    for h in r["results"]:
+        what = []
+        if h["ram_exec"]:
+            what.append("EXECUTES %d INSTRUCTIONS OUTSIDE ROM" % h["ram_exec"])
+        if h["new_code"]:
+            what.append("%d instructions of new code (first at $%04X%s)" % (h["new_code"], h["first_new"], fmt_bank(h.get("first_new_bank"))))
+        if h["novel"]:
+            what.append("%d RAM addresses with values never seen there" % h["novel"])
+        if h["odd_pc"]:
+            what.append("a frame ends at a new place")
+        if h["deep_stack"]:
+            what.append("the stack goes deeper than ever")
+        lines.append("#%d (seed %d): first odd at frame %d: %s%s" % (
+            h["index"], h["seed"], h["first_frame"], "; ".join(what) or "nothing",
+            "  [confirmed on the interpreter]" if h["confirmed"] else "  [JIT only: NOT confirmed by the interpreter]"))
+        if h["addrs"]:
+            lines.append("     " + ", ".join("%s=$%02X (normal $%02X-$%02X)" % (fmt_addr(x[0]), x[1], x[2], x[3]) if x[2] <= x[3] else
+                                             "%s=$%02X" % (fmt_addr(x[0]), x[1]) for x in h["addrs"]) + (" ..." if h["novel"] > len(h["addrs"]) else ""))
+        lines.append("     " + fold_inputs(bytes.fromhex(h["inputs"])))
+    if r["results"]:
+        lines.append("glitch_apply(index) puts a trial in a new branch; then coverage / run_until / watch_add to see what it does.")
+    return "\n".join(lines)
+
+
+def t_beam_apply(a):
+    r = S.engine.call("beam_apply", index=a.get("index", 0))
+    out = "Branch %d holds the result (inputs from frame %d to %d)." % (r["new_branch"], r["start_frame"], r["hit_frame"] - 1)
+    if a.get("select", True):
+        out += " Selected.\n" + S.where(S.engine.call("branch_select", b=r["new_branch"], frame=r["hit_frame"]))
+    return out
+
+
+def t_scan(a):
+    if bool(a.get("maximize")) == bool(a.get("minimize")):
+        raise ToolError("give maximize or minimize")
+    metric = a.get("maximize") or a.get("minimize")
+    sign = 1 if a.get("maximize") else -1
+    first, last, step = a["from"], a["to"], a.get("step", 1)
+    if step < 1 or last < first or (last - first) // step >= 5000:
+        raise ToolError("from <= to, step >= 1, at most 5000 start frames")
+    args, _, described = search_args({"segments": a["segments"], "cond": "1", "tail_frames": a.get("tail_frames", 0),
+                                      ("maximize" if sign > 0 else "minimize"): metric})
+    depth = sum(expand_segment(s)[0] for s in a["segments"]) + a.get("tail_frames", 0)
+    status = S.engine.call("status")
+    base = S.engine.call("series", **{"from": first + depth, "to": last + depth, "step": step, "expr0": S.expr(metric)})["values"][0]
+    deadline = time.time() + a.get("time_limit", 45)
+    found = []
+    unconfirmed = 0
+    frame = first
+    done = 0
+    for i, frame in enumerate(range(first, last + 1, step)):
+        if time.time() > deadline:
+            break
+        args["frame"] = frame
+        S.engine.call("search_start", **args)
+        while S.engine.call("search_status", wait_ms=60000)["running"]:
+            pass
+        res = S.engine.call("search_results", n=1, verify=1)["results"]
+        done = i + 1
+        if not res or (res[0]["objective"] - base[i]) * sign <= 0:
+            continue
+        if not res[0]["verified"]:
+            unconfirmed += 1
+            continue
+        found.append((frame, base[i], res[0]["objective"], res[0]["inputs"]))
+    S.search = None
+    S.engine.call("branch_select", b=status["branch"], frame=status["frame"])
+    lines = ["Tried %s at %d start frames (%d-%d), comparing %s %d frames later with what branch %d does." % (
+        "; ".join(described), done, first, first + (done - 1) * step if done else first, metric, depth, status["branch"])]
+    if done < len(base):
+        lines.append("Out of time: continue with from=%d." % (first + done * step))
+    if not found:
+        lines.append("Nothing beats the branch.")
+    for frame, was, now, inputs in found:
+        lines.append("  frame %d: %d -> %d  with %s" % (frame, was, now, " ".join(show_input(b) for b in bytes.fromhex(inputs))))
+    if unconfirmed:
+        lines.append("%d apparent improvements were JIT artifacts (not confirmed by the interpreter) and are left out." % unconfirmed)
+    return "\n".join(lines)
+
+
+def t_milestones(a):
+    marks = a["marks"]
+    if not isinstance(marks, list) or not marks or not all(isinstance(m, dict) and "name" in m and "expr" in m for m in marks):
+        raise ToolError("marks is a list of {name, expr}")
+    status = S.engine.call("status")
+    branches = a.get("branches", sorted({0, status["branch"]}))
+    table = {}
+    for b in branches:
+        frame = a.get("from", 0)
+        r = S.engine.call("branch_select", b=b, frame=frame)
+        row = []
+        for m in marks:
+            if frame is None:
+                row.append(None)
+                continue
+            r = S.engine.call("until", expr=S.expr(m["expr"]), limit=max(1, min(1000000, r["frames"] + 600 - r["frame"])), fast=a.get("fast", False))
+            frame = r["frame"] if r["found"] else None
+            row.append(frame)
+        table[b] = row
+    S.engine.call("branch_select", b=status["branch"], frame=status["frame"])
+    ref = table[branches[0]]
+    lines = ["milestone\t" + "\t".join("branch %d" % b for b in branches)]
+    for i, m in enumerate(marks):
+        cells = []
+        for b in branches:
+            v = table[b][i]
+            if v is None:
+                cells.append("never")
+            elif b == branches[0] or ref[i] is None:
+                cells.append(str(v))
+            else:
+                cells.append("%d (%+d)" % (v, v - ref[i]))
+        lines.append("%s\t%s" % (m["name"], "\t".join(cells)))
+    lines.append("Frames are where each expression first holds, looking for them in order.")
+    return "\n".join(lines)
+
+
+def t_open_gui(a):
+    status = S.engine.call("status")
+    branch = a.get("branch", status["branch"])
+    path = os.path.join(S.dir(), "gui-branch%d.fm2" % branch)
+    S.engine.call("export", b=branch, path=path)
+    cmd = os.environ.get("PNES_TAS_GUI")
+    cmd = cmd.split() if cmd else [os.path.join(ROOT, "bin", "pnes")]
+    if not (os.path.exists(cmd[0]) or shutil_which(cmd[0])):
+        raise ToolError("%s is missing: run `make` in %s" % (cmd[0], ROOT))
+    subprocess.Popen(cmd + [S.rom, "--gui", "--replay", path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, cwd=ROOT)
+    return "Opened branch %d in the pnes window (movie written to %s)." % (branch, path)
+
+
+def shutil_which(name):
+    import shutil
+    return shutil.which(name)
+
+
+EXPR_HELP = ("Expressions: ram[addr] ram16[addr] (addr may be computed), prev(...) = the same against the reference state, "
+             "a x y sp pc frame lag input input2, numbers 12 $0C 0x0C %1100, operators || && | ^ & == != < <= > >= << >> + - * / % - ! ~, "
+             "functions s8 s16 abs min max. Labels can be used as addresses.")
+INPUT_HELP = "Inputs are button letters: R L D U T(start) S(select) B A, e.g. 'RB', 'R.....B.', '' for nothing, or a byte like '$82'."
+
+
+def P(type_, desc, **extra):
+    d = {"type": type_, "description": desc}
+    d.update(extra)
+    return d
+
+
+INT = lambda desc: P("integer", desc)
+STR = lambda desc: P("string", desc)
+BOOL = lambda desc: P("boolean", desc)
+ADDR = lambda desc: {"type": ["integer", "string"], "description": desc + " (number, '$hex' or a label)"}
+SEGMENTS = {
+    "type": "array",
+    "description": "The window to brute force, as a chain of segments tried in order. Each: {frames, buttons, always, exclude, inputs}. "
+                   "buttons: every combination of these buttons is tried each frame ('RLAB' = 12 inputs since left+right is excluded by default). "
+                   "always: buttons held in all of them. exclude: combinations never pressed together, default ['LR','UD'] ([] allows everything). "
+                   "inputs: an explicit list of inputs instead of buttons. Example: 3 frames of RLAB, then 2 frames of only left/right, then 1 of everything: "
+                   "[{frames:3,buttons:'RLAB'},{frames:2,buttons:'RL'},{frames:1,buttons:'RLDUTSBA'}]. At most 64 frames in total.",
+    "items": {"type": "object"},
+}
+SEARCH_PROPS = {
+    "frame": INT("Start frame (default: the current frame). The window's first input is this frame's."),
+    "segments": SEGMENTS,
+    "cond": STR("What makes a sequence a hit. prev() is the start state. " + EXPR_HELP),
+    "any": BOOL("false (default): test cond once, after the last frame. true: a hit is the first frame at which cond holds; the rest of the sequence is not tried."),
+    "tail_frames": INT("Frames to run after the window before/while testing (0 to 3600)."),
+    "tail_input": STR("Controller 1 during the tail: 'movie' (default, what the branch has there) or one input held throughout."),
+    "prune": STR("Give up on a sequence, and every sequence that starts the same, as soon as this holds (e.g. the player died)."),
+    "maximize": STR("Rank hits by this expression, largest first."),
+    "minimize": STR("Rank hits by this expression, smallest first."),
+    "key": STR("Hits with the same key count as one (the best is kept). Default: the collected values."),
+    "collect": {"type": "array", "description": "Up to 8 values to report per hit: an expression (evaluated at the hit), or {value, when} to sample it on the first frame where `when` holds.",
+                "items": {"type": ["string", "object"]}},
+    "max_sequences": INT("Stop after trying this many sequences."),
+    "threads": INT("Threads to use (default: all)."),
+}
+
+TOOLS = [
+    ("load", "Load a ROM (mappers 0 NROM, 1 MMC1, 2 UxROM) and optionally an FM2 movie. Paths are relative to the pnes repo. Frame F always means: the state at the start of frame F, before its input is read.",
+     {"rom": STR("ROM path"), "fm2": STR("FM2 movie path"), "threads": INT("Search threads (default: one per CPU)")}, ["rom"], t_load),
+    ("status", "Where the session is: ROM, frame, branch, state hash.", {}, [], t_status),
+    ("seek", "Go to the start of a frame of the selected branch (interpreter, exact).", {"frame": INT("Frame number")}, ["frame"], t_seek),
+    ("run_frame", "Run n whole frames forward on the interpreter (from mid-frame: finishes the current frame first, counted as one).", {"n": INT("Frames (default 1)")}, [], t_run_frame),
+    ("step", "Execute up to n instructions on the interpreter. Stops early on a watch hit or at the end of the frame, never crosses a frame boundary.",
+     {"n": INT("Instructions (default 1)"), "ignore_watches": BOOL("Do not stop on watches")}, [], t_step),
+    ("run_until", "Run until something happens. expr: tested at every frame boundary, prev() is the frame before. pc: until that address is about to execute. watch: until any watch (watch_add) is hit. " + EXPR_HELP,
+     {"expr": STR("Expression"), "pc": ADDR("Code address"), "bank": INT("With pc, on a banked cartridge: only while this 16K PRG bank is mapped there"), "watch": BOOL("Stop on any watch"), "limit": INT("Give up after this many frames (default 3600)")}, [], t_run_until),
+    ("read_ram", "Hex dump of CPU memory: $0000-$07FF RAM, $6000-$7FFF cartridge RAM, $8000+ ROM. Registers read as 00.",
+     {"addr": ADDR("First address"), "n": INT("Bytes (default 64)")}, [], t_read_ram),
+    ("read_state", "CPU registers, next instruction, PPU registers and the sprites on screen.", {}, [], t_read_state),
+    ("disasm", "Disassemble from an address (default: the program counter).", {"addr": ADDR("Address"), "n": INT("Instructions (default 16)")}, [], t_disasm),
+    ("inputs", "The inputs of a branch over a range of frames. " + INPUT_HELP,
+     {"from": INT("First frame (default: current)"), "n": INT("Frames (default 60)"), "branch": INT("Branch (default: selected)")}, [], t_inputs),
+    ("watch_add", "Watch an address range for reads, writes or execution. To find who writes an address: watch_add it, then run_until(watch=true).",
+     {"addr": ADDR("First address"), "last": ADDR("Last address (default: the same)"), "kinds": STR("Any of r, w, x (default 'w')"),
+      "bank": INT("Banked cartridges: for ROM addresses, only while this 16K PRG bank is mapped there (default: any bank)")}, ["addr"], t_watch_add),
+    ("watch_remove", "Remove one watch, or all without an id.", {"id": INT("Watch id")}, [], t_watch_remove),
+    ("watch_list", "List watches.", {}, [], t_watch_list),
+    ("branch_new", "Copy a branch to edit it. Branch 0 is the movie as loaded and is never changed.",
+     {"from": INT("Branch to copy (default: selected)"), "select": BOOL("Select the new branch (default true)")}, [], t_branch_new),
+    ("branch_select", "Switch branch, staying on the same frame number unless one is given.", {"branch": INT("Branch"), "frame": INT("Frame to go to")}, ["branch"], t_branch_select),
+    ("branch_set_input", "Overwrite inputs of a branch from a frame on: one input per frame. " + INPUT_HELP,
+     {"frame": INT("First frame"), "inputs": {"type": "array", "items": {"type": ["string", "integer"]}, "description": "Inputs, one per frame"},
+      "repeat": INT("Repeat the list this many times"), "controller": INT("1 (default) or 2"), "branch": INT("Branch (default: selected)")}, ["frame", "inputs"], t_branch_set_input),
+    ("branch_list", "List branches and where each first differs from the movie.", {}, [], t_branch_list),
+    ("branch_delete", "Delete a branch.", {"branch": INT("Branch")}, ["branch"], t_branch_delete),
+    ("export_fm2", "Write a branch as an FM2 movie.", {"path": STR("Output path"), "branch": INT("Branch (default: selected)")}, ["path"], t_export_fm2),
+    ("series", "Evaluate expressions at every frame boundary over a range of the selected branch. prev() is the frame before. " + EXPR_HELP,
+     {"exprs": {"type": "array", "items": {"type": "string"}, "description": "1 to 8 expressions"}, "from": INT("First frame"), "to": INT("Last frame"),
+      "step": INT("Sample every this many frames (default 1)"), "changes_only": BOOL("Leave out rows equal to the one before"),
+      "fast": BOOL("Run on the JIT: much faster over long ranges, same results")}, ["exprs", "from", "to"], t_series),
+    ("search_estimate", "Size and duration of a search, measured: the search is run for a quarter of a second and the rest extrapolated from how far it got. Same arguments as search_start. Drops the results of an earlier search.", SEARCH_PROPS, ["segments", "cond"], t_search_estimate),
+    ("search_start", "Brute force inputs on the JIT, in the background, on all threads: every input sequence of the window is tried from the start frame. "
+                     "Controller 2 and everything after the window follow the selected branch. Then search_status / search_results.", SEARCH_PROPS, ["segments", "cond"], t_search_start),
+    ("search_status", "Progress of the search.", {"wait_seconds": P("number", "Wait up to this long for it to finish (max 60)")}, [], t_search_status),
+    ("search_cancel", "Stop the search. What it found so far is kept.", {}, [], t_search_cancel),
+    ("search_results", "Best hits of the finished (or cancelled) search: by objective, then earliest hit, then fewest presses. Each is replayed on the interpreter to confirm it.",
+     {"n": INT("How many (default 20, max 128)"), "verify": BOOL("Replay on the interpreter (default true)")}, [], t_search_results),
+    ("search_apply", "Put a search result in a new branch (copied from the branch the search started on).",
+     {"index": INT("Result index (default 0)"), "select": BOOL("Select it and go to the hit frame (default true)")}, [], t_search_apply),
+    ("screenshot", "The screen at the start of a frame, as an image.",
+     {"frame": INT("Frame (default: current)"), "scale": INT("1 to 4 (default 2)"), "path": STR("Also save the PNG here")}, [], t_screenshot),
+    ("poke", "Write a byte of RAM in the live state, to test a theory. Cheating: the state is dropped by the next seek and never ends up in a branch.",
+     {"addr": ADDR("RAM address"), "value": {"type": ["integer", "string"], "description": "Byte"}}, ["addr", "value"], t_poke),
+    ("coverage", "Which code runs over a range of frames of the selected branch (instruction by instruction, exact). With base_from/base_to: only code that never ran in the base range "
+                 "(of base_branch, default the same branch) - a way to spot a frame range or a branch that does something new.",
+     {"from": INT("First frame"), "to": INT("End frame (not included)"), "base_from": INT("Base range start"), "base_to": INT("Base range end (not included)"), "base_branch": INT("Base branch")},
+     ["from", "to"], t_coverage),
+    ("beam_search", "State space search on the JIT, for windows far too long to brute force: frame by frame, every kept state is tried with every input, states that are the same "
+                    "(same key; default: identical RAM) are merged and the best `width` by the objective go on. With cond: finds the earliest frame at which it can hold. "
+                    "Without: the best objective after max_frames. Runs on all threads and returns when done, at the latest after max_seconds; results are confirmed on the interpreter and are the same on any number of threads. prev() is the start state.",
+     {"frame": INT("Start frame (default: current)"), "max_frames": INT("How far to look (default 60, max 3600)"),
+      "buttons": STR("Every combination of these buttons each frame (left+right and up+down excluded unless exclude says otherwise)"),
+      "always": STR("Buttons held in every input"), "exclude": {"type": "array", "items": {"type": "string"}, "description": "Combinations never pressed together"},
+      "inputs": {"type": "array", "items": {"type": ["string", "integer"]}, "description": "Explicit inputs instead of buttons (at most 64)"},
+      "cond": STR("Goal"), "maximize": STR("Objective, larger is better"), "minimize": STR("Objective, smaller is better"),
+      "prune": STR("Drop states where this holds"), "key": STR("States with the same key are the same state (default: all of RAM)"),
+      "width": INT("States kept per frame (default 512, max 4096)"), "max_emulated_frames": INT("Frame budget (default 3000000)"),
+      "max_seconds": INT("Give up after this long and return the best so far (default 120, max 3600)"), "threads": INT("Threads (default: all)")}, [], t_beam_search),
+    ("beam_apply", "Put a beam_search result in a new branch.", {"index": INT("Result index (default 0)"), "select": BOOL("Select it (default true)")}, [], t_beam_apply),
+    ("glitch_hunt", "Glitch hunting: throw random input (each held for a random few frames) at the game from a frame, on the JIT, and report trials that do something a baseline "
+                    "stretch of the selected branch never does: RAM values outside the range each address ever had, a frame ending at a new place, a deeper stack. The oddest trials "
+                    "are replayed on the interpreter with coverage, which adds: code the baseline never ran, and execution outside ROM. A wide baseline (the whole level, deaths "
+                    "included if you want those ignored) gives fewer, better findings. Same seed, same result.",
+     {"frame": INT("Start frame (default: current)"), "trial_frames": INT("Frames per trial (default 120, max 3600)"), "trials": INT("Number of trials (default 2000)"),
+      "buttons": STR("Every combination of these buttons (left+right, up+down excluded unless exclude says otherwise)"), "always": STR("Buttons held in every input"),
+      "exclude": {"type": "array", "items": {"type": "string"}, "description": "Combinations never pressed together"},
+      "inputs": {"type": "array", "items": {"type": ["string", "integer"]}, "description": "Explicit inputs instead of buttons (at most 64)"},
+      "max_hold": INT("An input is held 1 to this many frames (default 8)"), "seed": INT("Random seed (default 1)"),
+      "base_from": INT("Baseline start (default: 3000 frames before the start)"), "base_to": INT("Baseline end, not included (default: 3000 frames after the trial)"),
+      "prune": STR("End a trial when this holds (e.g. the player died)"), "max_emulated_frames": INT("Frame budget (default 3000000)")}, [], t_glitch_hunt),
+    ("glitch_apply", "Put a glitch_hunt trial in a new branch.", {"index": INT("Result index (default 0)"), "select": BOOL("Select it (default true)")}, [], t_beam_apply),
+    ("scan", "Local optimality scan: run the same small brute force search from every start frame in a range and report where some input beats what the selected branch does, "
+             "measured by an expression a fixed number of frames later (window + tail; the tail follows the branch). One frame of all buttons = a sensitivity sweep. Confirmed on the interpreter.",
+     {"from": INT("First start frame"), "to": INT("Last start frame"), "step": INT("Start frame step (default 1)"), "segments": SEGMENTS,
+      "tail_frames": INT("Frames after the window before measuring"), "maximize": STR("Metric, larger is better"), "minimize": STR("Metric, smaller is better"),
+      "time_limit": P("number", "Seconds before returning what it has (default 45)")}, ["from", "to", "segments"], t_scan),
+    ("milestones", "Split table: the frame at which each expression first holds (looked for in order), per branch, with the difference to the first branch.",
+     {"marks": {"type": "array", "items": {"type": "object"}, "description": "[{name, expr}, ...] in the order they happen"},
+      "branches": {"type": "array", "items": {"type": "integer"}, "description": "Branches to compare (default: 0 and the selected one)"},
+      "from": INT("Frame to start looking from (default 0)"), "fast": BOOL("Use the JIT: faster, same results")}, ["marks"], t_milestones),
+    ("open_gui", "Open a branch in the pnes window to watch it.", {"branch": INT("Branch (default: selected)")}, [], t_open_gui),
+    ("label_set", "Name an address for this ROM (kept on disk). Labels work in expressions and wherever an address is expected.",
+     {"name": STR("Label"), "addr": ADDR("Address"), "note": STR("What it is"), "delete": BOOL("Remove the label")}, ["name"], t_label_set),
+    ("label_list", "List this ROM's labels.", {}, [], t_label_list),
+    ("note_add", "Add a line to this ROM's logbook (kept on disk): findings, dead ends, ideas.", {"text": STR("The note"), "frame": INT("Frame it is about")}, ["text"], t_note_add),
+    ("note_list", "Read the logbook.", {"n": INT("Latest n (default 50)"), "contains": STR("Only notes containing this")}, [], t_note_list),
+]
+HANDLERS = {name: fn for name, _, _, _, fn in TOOLS}
+
+
+def check_args(name, args):
+    for tool, _, props, required, _ in TOOLS:
+        if tool != name:
+            continue
+        for key in args:
+            if key not in props:
+                raise ToolError("%s has no argument %r (it takes: %s)" % (name, key, ", ".join(props) or "nothing"))
+        for key in required:
+            if key not in args:
+                raise ToolError("%s needs %s" % (name, key))
+        for key, value in args.items():
+            want = props[key]["type"]
+            want = want if isinstance(want, list) else [want]
+            ok = {"integer": isinstance(value, int) and not isinstance(value, bool), "string": isinstance(value, str),
+                  "boolean": isinstance(value, bool), "number": isinstance(value, (int, float)) and not isinstance(value, bool),
+                  "array": isinstance(value, list), "object": isinstance(value, dict)}
+            if not any(ok[w] for w in want):
+                raise ToolError("%s: %s must be %s" % (name, key, " or ".join(want)))
+
+
+def handle(msg):
+    method = msg.get("method")
+    if method == "initialize":
+        return {"protocolVersion": (msg.get("params") or {}).get("protocolVersion", "2024-11-05"),
+                "capabilities": {"tools": {}}, "serverInfo": {"name": "pnes-tas", "version": "1.0"},
+                "instructions": "TAS tooling for the pnes NES emulator. load a ROM and movie first. Interactive tools are exact (interpreter); "
+                                "searches run on the JIT and their results are confirmed on the interpreter."}
+    if method == "ping":
+        return {}
+    if method == "tools/list":
+        return {"tools": [{"name": n, "description": d, "inputSchema": {"type": "object", "properties": p, "required": r}} for n, d, p, r, _ in TOOLS]}
+    if method == "tools/call":
+        params = msg.get("params") or {}
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        if name not in HANDLERS:
+            raise LookupError("unknown tool %r" % (name,))
+        try:
+            if not isinstance(args, dict):
+                raise ToolError("arguments must be an object")
+            check_args(name, args)
+            out = HANDLERS[name](args)
+        except ToolError as e:
+            return {"content": [{"type": "text", "text": "Error: %s" % e}], "isError": True}
+        if isinstance(out, str):
+            out = [{"type": "text", "text": out}]
+        return {"content": out}
+    raise LookupError("unknown method %r" % (method,))
+
+
+def main():
+    out = sys.stdout
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+            if not isinstance(msg, dict):
+                raise ValueError
+        except ValueError:
+            out.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}) + "\n")
+            out.flush()
+            continue
+        if "id" not in msg:
+            continue  # a notification
+        try:
+            reply = {"jsonrpc": "2.0", "id": msg["id"], "result": handle(msg)}
+        except LookupError as e:
+            reply = {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": str(e).strip("'\"")}}
+        except Exception as e:  # a bug here must not take the session down
+            reply = {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32603, "message": "%s: %s" % (type(e).__name__, e)}}
+        out.write(json.dumps(reply) + "\n")
+        out.flush()
+    S.engine.stop()
+
+
+if __name__ == "__main__":
+    main()

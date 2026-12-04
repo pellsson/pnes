@@ -1,7 +1,8 @@
 OUTDIR=../bin
 
 SOURCES=pnes.c decode.c emulator.c ppu.c jit.c mapper.c io.c stats.c graph.c graph_dump.c pheap/pheap.c
-SOURCES+=recording_fm2.c md5.c
+SOURCES+=mappers/uxrom.c mappers/mmc1.c
+SOURCES+=recording_fm2.c render.c debug.c md5.c
 SOURCES+=jit_build_x64.c jit_exec_x64.asm
 
 GEN_H=gen_types.h gen_decode.h gen_emulator.h gen_lookups.h gen_emit_x64.h
@@ -18,6 +19,7 @@ CDEFS=$(foreach define, $(DEFINES), $(DFLAG)$(define))
 ADEFS=$(foreach define, $(DEFINES), -D$(define))
 
 vpath %.c pheap/
+vpath %.c mappers/
 
 .PHONY: all
 .PHONY: clean
@@ -31,7 +33,7 @@ all: $(OUTDIR)/$(LIBPNES)
 # edit would not rebuild the objects that include it. Make every object depend on all
 # headers / shared includes so any such edit forces a rebuild. (Must come after `all` so it
 # stays the default goal.)
-PNES_DEPS=$(wildcard *.h) $(wildcard pheap/*.h) $(wildcard asm/*.inc) pnes.hybrid $(GEN_H)
+PNES_DEPS=$(wildcard *.h) $(wildcard pheap/*.h) $(wildcard mappers/*.h) $(wildcard asm/*.inc) pnes.hybrid $(GEN_H)
 $(OBJECTS): $(PNES_DEPS)
 
 clean:

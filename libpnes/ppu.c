@@ -69,33 +69,7 @@ static pnes_inline bool entered_visible_scanlines(s64 clks)
 	return clks >= 0;
 }
 
-static u16 mirror_addr(const pnes_state_t *s, u16 addr)
-{
-	if(mirroring_vertical == s->mirroring)
-	{
-		return addr & 0x7FF;
-	}
-	else if(mirroring_horizontal == s->mirroring)
-	{
-		return ((addr >> 1) & 0x400) + (addr & 0x3FF);
-	}
-
-	pnes_fatal("Dont understand mirroring\n");
-}
-
-static u16 mirrored_addr(const pnes_state_t *s, u16 addr)
-{
-	switch(s->mirroring)
-	{
-		case mirroring_horizontal: 	return ((addr >> 1) & 0x400) + (addr & 0x3FF);
-		case mirroring_vertical:	return (addr & 0x7FF);
-	}
-	//
-	// ???
-	//
-	pnes_fatal("Mmm this need to be looked at. Probably easy\n");
-	return addr - 0x2000;
-}
+#define mirror_addr(s, addr) pnes_ciram_index((s)->mirroring, (addr))
 
 static u8 read_u8(const pnes_state_t *s, u16 addr)
 {
@@ -128,7 +102,12 @@ static void write_u8(pnes_state_t *s, u16 addr, u8 val)
 {
 	if(addr < 0x2000)
 	{
-		pnes_fatal("Writing to CHR (from PPU...?)\n");
+		// CHR RAM takes the write, CHR ROM ignores it.
+		const page_info_t *pg = s->chr_table + chr_page_idx(addr);
+		if(pg->flags & PAGE_FLAG_VOLATILE)
+		{
+			pg->data[chr_page_off(addr)] = val;
+		}
 	}
 	else if(addr < 0x3F00)
 	{
@@ -216,28 +195,105 @@ static const u64 left_x_coll_mask[] =
 	0x0000000000000000
 };
 
-static pnes_inline u64 bg_collision_map(const pnes_state_t *s, u16 nt_pos, u32 sx, u32 sy)
+// Collision bits of the 8 pixel wide strip that starts sx pixels into the tile at nt_pos.
+static pnes_inline u64 bg_collision_strip(const pnes_state_t *s, u16 nt_pos, u32 sx)
 {
-	if(0 == sx && 0 == sy)
+	u64 left = get_bg_coll(s, read_u8(s, nt_pos));
+	if(0 == sx)
 	{
-		return get_bg_coll(s, read_u8(s, nt_pos));
-	}
-
-	if(0 == sy)
-	{
-		u64 left = get_bg_coll(s, read_u8(s, nt_pos));
-		// todo - THIS is wrong if your on the edge of the screen? surely it wont collide with something ofscreen
-		u64 right = get_bg_coll(s, read_u8(s, nt_pos + 1));
-
-		u64 mask = left_x_coll_mask[sx];
-		left &= mask;
-		left <<= sx;
-		left |= (right & (~mask)) >> (8-sx);
-
 		return left;
 	}
 
-	pnes_fatal("Fix fine y scroll collision stuff.\n");
+	// todo - THIS is wrong if your on the edge of the screen? surely it wont collide with something ofscreen
+	u64 right = get_bg_coll(s, read_u8(s, nt_pos + 1));
+
+	u64 mask = left_x_coll_mask[sx];
+	left &= mask;
+	left <<= sx;
+	left |= (right & (~mask)) >> (8-sx);
+
+	return left;
+}
+
+// The 8x8 pixels of background that start sx, sy pixels into the tile at nt_pos (sx, sy < 8).
+static pnes_inline u64 bg_collision_map(const pnes_state_t *s, u16 nt_pos, u32 sx, u32 sy)
+{
+	const u64 top = bg_collision_strip(s, nt_pos, sx);
+	if(0 == sy)
+	{
+		return top;
+	}
+
+	// Rows sy..7 of this tile row, then rows 0..sy-1 of the one below. Like the x direction,
+	// this does not wrap at the edge of the nametable.
+	const u64 bottom = bg_collision_strip(s, nt_pos + 32, sx);
+	return (top << (8 * sy)) | (bottom >> (8 * (8 - sy)));
+}
+
+//
+// Sprite 0 against the background at its position. Returns the collision bits (see
+// get_coll) and the clock of the sprite's top left corner as stored in OAM.
+//
+static pnes_inline u64 spr0_collision(const pnes_state_t *s, u64 *out_clk)
+{
+	ppu_addr_t t;
+	u32 fx;
+	u32 cx;
+	u32 x;
+	u32 cy;
+	u32 fy;
+
+	const u64 clk = s->frame_start_clk + (s64)PNES_PPU_TO_MASTER(((u64)PPU.oam[0].x) + (((u64)PPU.oam[0].y) * PPU_W));
+	*out_clk = clk;
+
+	//
+	// TODO XXX - All this logic is probably wrong if sprite 0 is cut at the left or right edge of the screen.
+	//
+	get_t_at(s, clk, &t, &fx);
+
+	x = fx + PPU.oam[0].x + (t.cx * 8);
+	cx = x >> 3;
+	fx = x & 0x07;
+	cy = t.cy + (PPU.oam[0].y >> 3);
+	fy = t.y + (PPU.oam[0].y & 0x07);
+	cy += fy >> 3;
+	fy &= 0x07;
+
+	u32 nt_pos = 0x2000 + (t.nt * 0x400) + cx + (cy * 32);
+	u64 bg_coll = bg_collision_map(s, (u16)nt_pos, fx, fy); // TODO XXX y+1?
+	u64 spr_coll = get_spr_coll(s, PPU.oam[0].tile);
+
+	return bg_coll & spr_coll;
+}
+
+//
+// When the sprite 0 hit flag gets set this frame. The flag is raised at the first pixel
+// where sprite 0 and the background are both opaque: the sprite is drawn one line below
+// its OAM y, and the first overlap can be several rows into the tile. Games time their
+// frame from this (SMB starts its game logic at the hit), so being a few lines early is
+// enough to miss a real lag frame. Without an overlap: the sprite's OAM position.
+//
+static pnes_inline u64 spr0_hit_clk(const pnes_state_t *s, bool *out_hit)
+{
+	u64 clk;
+	const u64 coll = spr0_collision(s, &clk);
+
+	*out_hit = (0 != coll);
+
+	for(u32 row = 0; row < 8; ++row)
+	{
+		const u8 bits = (u8)(coll >> (8 * (7 - row)));
+		if(bits)
+		{
+			u32 col = 0;
+			while(0 == (bits & (0x80 >> col)))
+			{
+				++col;
+			}
+			return clk + PNES_PPU_TO_MASTER((u64)col + ((u64)(row + 1) * PPU_W));
+		}
+	}
+	return clk;
 }
 
 //
@@ -325,58 +381,26 @@ static pnes_inline void update_2002(pnes_state_t *s, s64 clks)
 	}
 	if(0 == (FLAG_SPRITE_HIT_EVAL & PPU.flags))
 	{
-		u64 eval_spr0 = s->frame_start_clk + (s64)PNES_PPU_TO_MASTER(((u64)PPU.oam[0].x) + (((u64)PPU.oam[0].y) * PPU_W));
+		bool hit;
+		const u64 eval_spr0 = spr0_hit_clk(s, &hit);
 
 		if(FLAG_IS_WAIT_HIT & PPU.flags)
 		{
 			if(s->pc == PPU.wait_hit_pc)
 			{
-				// printf("XX - %04X vs %04X\n", s->pc, PPU.wait_hit_pc);
 				if(s->cpuclk < eval_spr0)
 				{
-					// printf("Do CPU (hit wait) ffwd...\n");
 					ffwd_cpuclk(s, eval_spr0);
 				}
-
-				// printf("now at %lld, spr0 at %lld\n", s->cpuclk, eval_spr0);
 			}
 			PPU.flags &= ~FLAG_IS_WAIT_HIT;
 		}
 
 		if(s->cpuclk >= eval_spr0)
 		{
-			ppu_addr_t t;
-
-			u32 fx;
-			u32 cx;
-			u32 x;
-			u32 cy;
-			u32 fy;
-
-			//
-			// TODO XXX - All this logic is probably wrong if sprite 0 is cut at the left or right edge of the screen.
-			//
-			get_t_at(s, eval_spr0, &t, &fx);
-
-			x = fx + PPU.oam[0].x + (t.cx * 8);
-			cx = x >> 3;
-			fx = x & 0x07;
-			cy = t.cy + (PPU.oam[0].y >> 3);
-			fy = t.y + (PPU.oam[0].y & 0x07);
-			//
-			// Get background pixels
-			//
-			u32 nt_pos = 0x2000 + (t.nt * 0x400) + cx + (cy * 32);
-			u64 bg_coll = bg_collision_map(s, (u16)nt_pos, fx, fy); // TODO XXX y+1?
-			u64 spr_coll = get_spr_coll(s, PPU.oam[0].tile);
-
-			//printf("%llx vs %llx (%02X, %02X, %02X)\n",
-			//	bg_coll, spr_coll,
-			//	PPU.oam[0].x, PPU.oam[0].y, PPU.oam[0].tile);
-
-			if(bg_coll & spr_coll)
+			if(hit)
 			{
-				PPU.status |= STATUS_SPRHIT;				
+				PPU.status |= STATUS_SPRHIT;
 			}
 
 			PPU.flags |= FLAG_SPRITE_HIT_EVAL;
@@ -475,9 +499,12 @@ static pnes_inline void push_t_update(pnes_state_t *s)
 		return;	
 	}
 
+	// The list is only there for the renderer. A game (or a glitched one) that writes more
+	// often than it holds must not take the emulator down: the last entry is reused, so the
+	// newest write still wins from there on.
 	if(PPU.num_t_updates >= pnes_countof(PPU.t_updates))
 	{
-		pnes_fatal("Too many scroll updates in one frame.\n");
+		--PPU.num_t_updates;
 	}
 
 	t_update_t *tu = (PPU.t_updates + PPU.num_t_updates++);
@@ -646,7 +673,12 @@ void ppu_raise_nmi(void)
 	PPU.flags = FLAG_RESET_AT_PRE;
 	s->frame_start_clk += PPU_FRAME_CLKS;
 	s->intclk = (u32)((s->frame_start_clk + PPU_START_TO_NMI_CLKS) - s->cpuclk);
-	PPU.v.reg = PPU.t.reg;
+	// v is reloaded from t at the pre-render line only while rendering. With it off, v is
+	// the game's $2007 address and must stay (CHR RAM uploads span several frames).
+	if(is_rendering(s))
+	{
+		PPU.v.reg = PPU.t.reg;
+	}
 	PPU.num_t_updates = 0;
 }
 

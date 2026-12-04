@@ -1,0 +1,2590 @@
+//
+// pnes-tas: the engine behind the MCP server.
+//
+// One request per line on stdin: `command key=value key=value ...` (values percent-encoded).
+// One reply per line on stdout: a JSON object, {"ok":true,...} or {"ok":false,"error":"..."}.
+// Everything interactive runs on the interpreter; searches run on the JIT (see search.h).
+//
+
+#include "tas.h"
+#include "search.h"
+
+#include <decode.h>
+#include <stdarg.h>
+#include <time.h>
+#include <unistd.h>
+#include <stdatomic.h>
+
+#define SCREEN_W 256
+#define SCREEN_H 240
+
+static struct
+{
+	tas_t t;
+	char rom[1024];
+	FILE *out;
+
+	bool shot;
+	u32 pixels[SCREEN_W * SCREEN_H];
+
+	// The last search: what it started from, for results, verification and apply.
+	search_spec_t spec;
+	pnes_snapshot_t *start;
+	pnes_snapshot_t *scratch;
+	bool have_search;
+	int search_branch;
+	u32 search_depth;
+	bool tail_fixed;
+}
+g;
+
+// ---------------------------------------------------------------------------------------
+// Reply buffer
+// ---------------------------------------------------------------------------------------
+
+static char *g_buf;
+static size_t g_len, g_cap;
+
+static void jb(const char *fmt, ...)
+{
+	for(;;)
+	{
+		va_list args;
+		va_start(args, fmt);
+		const int n = vsnprintf(g_buf + g_len, g_cap - g_len, fmt, args);
+		va_end(args);
+		if((n >= 0) && ((size_t)n < (g_cap - g_len)))
+		{
+			g_len += (size_t)n;
+			return;
+		}
+		g_cap = (g_cap * 2) + (size_t)((n > 0) ? n : 0) + 256;
+		g_buf = realloc(g_buf, g_cap);
+	}
+}
+
+static void jb_str(const char *s)
+{
+	jb("\"");
+	for(; *s; ++s)
+	{
+		const unsigned char c = (unsigned char)*s;
+		if(('"' == c) || ('\\' == c))	jb("\\%c", c);
+		else if(c < 0x20)				jb("\\u%04x", c);
+		else							jb("%c", c);
+	}
+	jb("\"");
+}
+
+static void jb_hex(const u8 *data, size_t n)
+{
+	jb("\"");
+	for(size_t i = 0; i < n; ++i)
+	{
+		jb("%02x", data[i]);
+	}
+	jb("\"");
+}
+
+static bool fail(const char *fmt, ...)
+{
+	char msg[512];
+	va_list args;
+	va_start(args, fmt);
+	vsnprintf(msg, sizeof(msg), fmt, args);
+	va_end(args);
+	g_len = 0;
+	jb("{\"ok\":false,\"error\":");
+	jb_str(msg);
+	return false;
+}
+
+// ---------------------------------------------------------------------------------------
+// Arguments
+// ---------------------------------------------------------------------------------------
+
+#define MAX_ARGS 96
+static struct { char *key; char *value; } g_args[MAX_ARGS];
+static u32 g_num_args;
+
+static int hexval(char c)
+{
+	if((c >= '0') && (c <= '9')) return c - '0';
+	if((c >= 'a') && (c <= 'f')) return c - 'a' + 10;
+	if((c >= 'A') && (c <= 'F')) return c - 'A' + 10;
+	return -1;
+}
+
+static void percent_decode(char *s)
+{
+	char *o = s;
+	for(; *s; ++s)
+	{
+		if(('%' == s[0]) && (hexval(s[1]) >= 0) && (hexval(s[2]) >= 0))
+		{
+			*o++ = (char)((hexval(s[1]) << 4) | hexval(s[2]));
+			s += 2;
+		}
+		else
+		{
+			*o++ = *s;
+		}
+	}
+	*o = 0;
+}
+
+static char *parse_line(char *line)
+{
+	char *save = NULL;
+	char *cmd = strtok_r(line, " \t\r\n", &save);
+	g_num_args = 0;
+	for(char *tok; cmd && (NULL != (tok = strtok_r(NULL, " \t\r\n", &save))); )
+	{
+		char *eq = strchr(tok, '=');
+		if(!eq || (g_num_args == MAX_ARGS))
+		{
+			return NULL;
+		}
+		*eq = 0;
+		percent_decode(eq + 1);
+		g_args[g_num_args].key = tok;
+		g_args[g_num_args].value = eq + 1;
+		++g_num_args;
+	}
+	return cmd;
+}
+
+static const char *arg(const char *key)
+{
+	for(u32 i = 0; i < g_num_args; ++i)
+	{
+		if(0 == strcmp(g_args[i].key, key))
+		{
+			return g_args[i].value;
+		}
+	}
+	return NULL;
+}
+
+static const char *arg_i(const char *key, u32 i)
+{
+	char name[64];
+	snprintf(name, sizeof(name), "%s%u", key, i);
+	return arg(name);
+}
+
+static bool parse_num(const char *s, s64 *out)
+{
+	char *end = NULL;
+	if(!s || !*s)
+	{
+		return false;
+	}
+	if('$' == *s)
+	{
+		*out = (s64)strtoull(s + 1, &end, 16);
+	}
+	else
+	{
+		*out = strtoll(s, &end, 0);
+	}
+	return end && !*end && (end != s) && !(('$' == *s) && (end == (s + 1)));
+}
+
+// Optional number: false (with the error set) if present but malformed or out of range.
+static bool num(const char *key, s64 def, s64 lo, s64 hi, s64 *out)
+{
+	const char *s = arg(key);
+	*out = def;
+	if(!s)
+	{
+		return true;
+	}
+	if(!parse_num(s, out) || (*out < lo) || (*out > hi))
+	{
+		return fail("%s must be a number from %lld to %lld", key, (long long)lo, (long long)hi);
+	}
+	return true;
+}
+
+// ---------------------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------------------
+
+typedef struct pos
+{
+	int branch;
+	u32 frame;
+}
+pos_t;
+
+static pos_t pos_save(void)
+{
+	const pos_t p = { g.t.cur, g.t.frame };
+	return p;
+}
+
+// Back to the start of the frame the session was on, exactly as the movie has it.
+static void pos_restore(pos_t p)
+{
+	if(g.t.cur != p.branch)
+	{
+		tas_branch_select(&g.t, p.branch);
+	}
+	g.t.pure = false; // whatever ran in between, reload
+	tas_seek(&g.t, p.frame, tas_engine_emu);
+}
+
+static void finish_frame(void)
+{
+	if(g.t.mid)
+	{
+		tas_run_frame(&g.t, tas_engine_emu);
+	}
+}
+
+static u8 packed_status(void)
+{
+	return (u8)pnes->status;
+}
+
+static void jb_where(void)
+{
+	jb(",\"frame\":%u,\"branch\":%d,\"mid\":%s,\"frames\":%u,\"lag\":%u,\"hash\":\"%016llx\"",
+		g.t.frame, g.t.cur, g.t.mid ? "true" : "false", g.t.br[g.t.cur].num_frames, pnes->lag_frames,
+		(unsigned long long)tas_hash(&g.t));
+}
+
+static void jb_disasm_line(u16 addr, u32 *size)
+{
+	decode_t d;
+	const bool ok = decode_at(&d, addr);
+	const u32 n = (ok && d.size) ? d.size : 1;
+	u8 bytes[4] = { 0 };
+
+	for(u32 i = 0; (i < n) && (i < 4); ++i)
+	{
+		bytes[i] = pnes_read_u8((u16)(addr + i));
+	}
+	jb("{\"addr\":%u,\"bytes\":", addr);
+	jb_hex(bytes, (n < 4) ? n : 4);
+	jb(",\"text\":");
+	jb_str(ok ? decode_get_disasm(&d) : "???");
+	jb("}");
+	*size = n;
+}
+
+static void jb_hits(const pnes_debug_result_t *r)
+{
+	jb("[");
+	for(u32 i = 0; (i < r->num_hits) && (i < PNES_DEBUG_MAX_HITS); ++i)
+	{
+		const pnes_debug_access_t *h = r->hits + i;
+		jb("%s{\"pc\":%u,\"addr\":%u,\"value\":%u,\"kind\":\"%s\",\"watch\":%d,\"bank\":%d,\"pc_bank\":%d}", i ? "," : "", h->pc, h->addr, h->value,
+			(PNES_DEBUG_READ == h->kind) ? "read" : ((PNES_DEBUG_WRITE == h->kind) ? "write" : "exec"), h->watch,
+			(PNES_DEBUG_NO_BANK == h->bank) ? -1 : h->bank, (PNES_DEBUG_NO_BANK == h->pc_bank) ? -1 : h->pc_bank);
+	}
+	jb("]");
+}
+
+static bool need_loaded(void)
+{
+	return g.t.loaded ? true : fail("no ROM loaded");
+}
+
+static bool parse_arg_expr(expr_t *e, const char *key, const char *text)
+{
+	char err[160];
+	if(!expr_parse(e, text, err, sizeof(err)))
+	{
+		return fail("%s: %s", key, err);
+	}
+	return true;
+}
+
+static void on_end_of_frame(pnes_state_t *inst, void *context)
+{
+	(void)context;
+	if(g.shot)
+	{
+		pnes_render_frame(inst, g.pixels);
+	}
+}
+
+// ---------------------------------------------------------------------------------------
+// Commands: session
+// ---------------------------------------------------------------------------------------
+
+static bool cmd_load(void)
+{
+	const char *rom = arg("rom");
+	const char *fm2 = arg("fm2");
+	s64 threads;
+
+	if(!rom)
+	{
+		return fail("rom is required");
+	}
+	if(!num("threads", 0, 0, SEARCH_MAX_THREADS, &threads))
+	{
+		return false;
+	}
+
+	search_pool_stop();
+	g.have_search = false;
+	pnes_debug_watch_clear();
+	if(g.t.loaded)
+	{
+		tas_free(&g.t);
+	}
+
+	if(!tas_load(&g.t, rom, (fm2 && *fm2) ? fm2 : NULL))
+	{
+		return fail("unable to load %s%s%s (mappers 0, 1 and 2 only; an FM2 must match the ROM)", rom, fm2 ? " with " : "", fm2 ? fm2 : "");
+	}
+	snprintf(g.rom, sizeof(g.rom), "%s", rom);
+
+	if(!search_pool_start(rom, (u32)threads))
+	{
+		return fail("unable to start the search threads");
+	}
+
+	jb("{\"ok\":true,\"rom\":");
+	jb_str(rom);
+	jb(",\"mapper\":%u,\"md5\":", (unsigned)pnes->mapper_id);
+	jb_hex(pnes->rom_md5, 16);
+	jb(",\"threads\":%u", search_pool_threads());
+	jb_where();
+	return true;
+}
+
+static bool cmd_status(void)
+{
+	jb("{\"ok\":true,\"loaded\":%s", g.t.loaded ? "true" : "false");
+	if(g.t.loaded)
+	{
+		jb(",\"rom\":");
+		jb_str(g.rom);
+		jb(",\"mapper\":%u,\"md5\":", (unsigned)pnes->mapper_id);
+		jb_hex(pnes->rom_md5, 16);
+		jb(",\"threads\":%u,\"pc\":%u", search_pool_threads(), pnes->pc);
+		jb_where();
+	}
+	return true;
+}
+
+static bool cmd_seek(void)
+{
+	s64 frame;
+	if(!need_loaded() || !num("frame", -1, 0, 100000000, &frame))
+	{
+		return false;
+	}
+	if(frame < 0)
+	{
+		return fail("frame is required");
+	}
+	tas_seek(&g.t, (u32)frame, tas_engine_emu);
+	jb("{\"ok\":true");
+	jb_where();
+	return true;
+}
+
+static bool cmd_run(void)
+{
+	s64 n;
+	if(!need_loaded() || !num("n", 1, 1, 1000000, &n))
+	{
+		return false;
+	}
+	for(s64 i = 0; i < n; ++i)
+	{
+		tas_run_frame(&g.t, tas_engine_emu);
+	}
+	jb("{\"ok\":true");
+	jb_where();
+	return true;
+}
+
+static const char *reason_name(const pnes_debug_result_t *r)
+{
+	return (pnes_debug_stop_watch == r->reason) ? "watch" : ((pnes_debug_stop_frame == r->reason) ? "frame" : "steps");
+}
+
+static void jb_cpu(void)
+{
+	u32 size;
+	jb(",\"pc\":%u,\"a\":%u,\"x\":%u,\"y\":%u,\"sp\":%u,\"p\":%u,\"next\":", pnes->pc, pnes->a, pnes->x, pnes->y, pnes->sp, packed_status());
+	jb_disasm_line(pnes->pc, &size);
+}
+
+static bool cmd_step(void)
+{
+	s64 n, ignore;
+	pnes_debug_result_t r;
+
+	if(!need_loaded() || !num("n", 1, 1, 100000000, &n) || !num("ignore_watches", 0, 0, 1, &ignore))
+	{
+		return false;
+	}
+	tas_step(&g.t, (u64)n, 0 != ignore, &r);
+	jb("{\"ok\":true,\"reason\":\"%s\",\"steps\":%llu,\"frame_ended\":%s,\"hits\":", reason_name(&r), (unsigned long long)r.steps, r.frame_ended ? "true" : "false");
+	jb_hits(&r);
+	jb_cpu();
+	jb_where();
+	return true;
+}
+
+static bool cmd_until(void)
+{
+	const char *expr_text = arg("expr");
+	const char *pc_text = arg("pc");
+	const char *watch_text = arg("watch");
+	s64 limit;
+
+	s64 fast;
+	if(!need_loaded() || !num("limit", 3600, 1, 1000000, &limit) || !num("fast", 0, 0, 1, &fast))
+	{
+		return false;
+	}
+
+	if(expr_text)
+	{
+		static expr_t e;
+		bool found = false;
+		s64 frames = 0;
+
+		if(!parse_arg_expr(&e, "expr", expr_text))
+		{
+			return false;
+		}
+		expr_compile(&e);
+		finish_frame();
+		for(; (frames < limit) && !found; ++frames)
+		{
+			expr_ctx_t ctx;
+			pnes_snapshot_save(g.scratch);
+			tas_run_frame(&g.t, fast ? tas_engine_jit : tas_engine_emu);
+			tas_expr_ctx(&g.t, &ctx, g.scratch);
+			found = (0 != expr_run(&e, &ctx));
+		}
+		expr_free(&e);
+		jb("{\"ok\":true,\"found\":%s,\"frames_run\":%lld", found ? "true" : "false", (long long)frames);
+		jb_where();
+		return true;
+	}
+
+	if(pc_text || watch_text)
+	{
+		pnes_debug_result_t r;
+		int id = -1;
+		bool found = false;
+		s64 frames = 0, pc = 0, bank = -1;
+		u64 steps = 0;
+
+		if(!num("bank", -1, -1, MAX_BANKS - 1, &bank))
+		{
+			return false;
+		}
+
+		if(pc_text)
+		{
+			if(!parse_num(pc_text, &pc) || (pc < 0) || (pc > 0xFFFF))
+			{
+				return fail("pc must be an address");
+			}
+			if((id = pnes_debug_watch_add_bank((u16)pc, (u16)pc, PNES_DEBUG_EXEC, (int)bank)) < 0)
+			{
+				return fail("no free watch for the breakpoint");
+			}
+		}
+		else
+		{
+			u16 a, b;
+			u8 k;
+			bool any = false;
+			for(int i = 0; i < PNES_DEBUG_MAX_WATCHES; ++i)
+			{
+				any = any || pnes_debug_watch_get(i, &a, &b, &k);
+			}
+			if(!any)
+			{
+				return fail("no watches are set (watch_add first)");
+			}
+		}
+
+		memset(&r, 0, sizeof(r));
+		while((frames < limit) && !found)
+		{
+			tas_step(&g.t, ~(u64)0, false, &r);
+			steps += r.steps;
+			frames += r.frame_ended;
+			found = (pnes_debug_stop_watch == r.reason);
+		}
+		if(id >= 0)
+		{
+			pnes_debug_watch_remove(id);
+		}
+
+		jb("{\"ok\":true,\"found\":%s,\"frames_run\":%lld,\"steps\":%llu,\"hits\":", found ? "true" : "false", (long long)frames, (unsigned long long)steps);
+		if(!found)
+		{
+			r.num_hits = 0;
+		}
+		jb_hits(&r);
+		jb_cpu();
+		jb_where();
+		return true;
+	}
+
+	return fail("until needs expr, pc or watch");
+}
+
+// ---------------------------------------------------------------------------------------
+// Commands: looking
+// ---------------------------------------------------------------------------------------
+
+static u8 peek(u32 addr)
+{
+	addr &= 0xFFFF;
+	if(addr < 0x2000)
+	{
+		return pnes->ram[addr & 0x7FF];
+	}
+	if((addr >= 0x6000) && (addr < 0x8000))
+	{
+		return pnes->ex_ram[addr - 0x6000];
+	}
+	if(addr >= 0x8000)
+	{
+		return pnes_read_u8((u16)addr);
+	}
+	return 0; // registers: reading them would change them
+}
+
+static bool cmd_ram(void)
+{
+	s64 addr, n;
+	if(!need_loaded() || !num("addr", 0, 0, 0xFFFF, &addr) || !num("n", 256, 1, 0x10000, &n))
+	{
+		return false;
+	}
+	jb("{\"ok\":true,\"addr\":%lld,\"data\":\"", (long long)addr);
+	for(s64 i = 0; i < n; ++i)
+	{
+		jb("%02x", peek((u32)(addr + i)));
+	}
+	jb("\"");
+	jb_where();
+	return true;
+}
+
+static bool cmd_state(void)
+{
+	u16 v, t;
+	if(!need_loaded())
+	{
+		return false;
+	}
+	memcpy(&v, &pnes->ppu.v, sizeof(v));
+	memcpy(&t, &pnes->ppu.t, sizeof(t));
+	jb("{\"ok\":true");
+	jb_cpu();
+	// The 16K PRG banks mapped at $8000 and $C000.
+	jb(",\"mapper\":%u,\"prg_banks\":%u,\"prg\":[%u,%u]", (unsigned)pnes->mapper_id, (unsigned)pnes->num_prg_banks,
+		(unsigned)pnes_debug_bank(0x8000), (unsigned)pnes_debug_bank(0xC000));
+	jb(",\"cpuclk\":%llu,\"ppu\":{\"ctrl\":%u,\"mask\":%u,\"status\":%u,\"oam_addr\":%u,\"v\":%u,\"t\":%u,\"x\":%u,\"oam\":",
+		(unsigned long long)pnes->cpuclk, pnes->ppu.ctrl, pnes->ppu.mask, pnes->ppu.status, pnes->ppu.oam_addr, v, t, (unsigned)pnes->ppu.x);
+	jb_hex((const u8 *)pnes->ppu.oam, 256);
+	jb(",\"palette\":");
+	jb_hex((const u8 *)pnes->ppu.palette, 32);
+	jb("}");
+	jb_where();
+	return true;
+}
+
+static bool cmd_disasm(void)
+{
+	s64 addr, n;
+	if(!need_loaded() || !num("addr", pnes->pc, 0, 0xFFFF, &addr) || !num("n", 16, 1, 512, &n))
+	{
+		return false;
+	}
+	jb("{\"ok\":true,\"lines\":[");
+	for(s64 i = 0; (i < n) && (addr <= 0xFFFF); ++i)
+	{
+		u32 size;
+		jb("%s", i ? "," : "");
+		jb_disasm_line((u16)addr, &size);
+		addr += size;
+	}
+	jb("]");
+	jb_where();
+	return true;
+}
+
+static bool cmd_inputs(void)
+{
+	s64 from, n, b;
+	if(!need_loaded() || !num("from", g.t.frame, 0, 100000000, &from) || !num("n", 60, 1, 100000, &n) || !num("branch", g.t.cur, 0, TAS_MAX_BRANCHES - 1, &b))
+	{
+		return false;
+	}
+	if(!g.t.br[b].used)
+	{
+		return fail("no such branch");
+	}
+	jb("{\"ok\":true,\"from\":%lld,\"of_branch\":%lld,\"length\":%u", (long long)from, (long long)b, g.t.br[b].num_frames);
+	for(int what = 0; what < 3; ++what)
+	{
+		jb(",\"%s\":\"", (0 == what) ? "pad1" : ((1 == what) ? "pad2" : "cmd"));
+		for(s64 i = 0; i < n; ++i)
+		{
+			jb("%02x", tas_branch_get(&g.t, (int)b, (u32)(from + i), what));
+		}
+		jb("\"");
+	}
+	jb_where();
+	return true;
+}
+
+static bool cmd_watch_add(void)
+{
+	s64 first, last, bank;
+	const char *kinds_text = arg("kinds");
+	u8 kinds = 0;
+
+	if(!need_loaded() || !num("first", -1, 0, 0xFFFF, &first) || !num("last", -1, 0, 0xFFFF, &last)
+		|| !num("bank", -1, -1, MAX_BANKS - 1, &bank))
+	{
+		return false;
+	}
+	if(first < 0)
+	{
+		return fail("first is required");
+	}
+	if(last < 0)
+	{
+		last = first;
+	}
+	for(const char *k = kinds_text ? kinds_text : "w"; *k; ++k)
+	{
+		if('r' == *k)		kinds |= PNES_DEBUG_READ;
+		else if('w' == *k)	kinds |= PNES_DEBUG_WRITE;
+		else if('x' == *k)	kinds |= PNES_DEBUG_EXEC;
+		else				return fail("kinds is a combination of r, w and x");
+	}
+	const int id = pnes_debug_watch_add_bank((u16)first, (u16)last, kinds, (int)bank);
+	if(id < 0)
+	{
+		return fail("bad range, or all %d watches are in use", PNES_DEBUG_MAX_WATCHES);
+	}
+	jb("{\"ok\":true,\"id\":%d", id);
+	return true;
+}
+
+static bool cmd_watch_remove(void)
+{
+	s64 id;
+	if(!num("id", -1, -1, PNES_DEBUG_MAX_WATCHES - 1, &id))
+	{
+		return false;
+	}
+	if(id < 0)
+	{
+		pnes_debug_watch_clear();
+	}
+	else if(!pnes_debug_watch_remove((int)id))
+	{
+		return fail("no such watch");
+	}
+	jb("{\"ok\":true");
+	return true;
+}
+
+static bool cmd_watch_list(void)
+{
+	bool first_out = true;
+	jb("{\"ok\":true,\"watches\":[");
+	for(int i = 0; i < PNES_DEBUG_MAX_WATCHES; ++i)
+	{
+		u16 a, b;
+		u8 k;
+		if(pnes_debug_watch_get(i, &a, &b, &k))
+		{
+			jb("%s{\"id\":%d,\"first\":%u,\"last\":%u,\"kinds\":\"%s%s%s\",\"bank\":%d}", first_out ? "" : ",", i, a, b,
+				(k & PNES_DEBUG_READ) ? "r" : "", (k & PNES_DEBUG_WRITE) ? "w" : "", (k & PNES_DEBUG_EXEC) ? "x" : "",
+				pnes_debug_watch_bank(i));
+			first_out = false;
+		}
+	}
+	jb("]");
+	return true;
+}
+
+// ---------------------------------------------------------------------------------------
+// Commands: branches
+// ---------------------------------------------------------------------------------------
+
+static bool branch_arg(const char *key, s64 def, s64 *b)
+{
+	if(!num(key, def, 0, TAS_MAX_BRANCHES - 1, b))
+	{
+		return false;
+	}
+	return g.t.br[*b].used ? true : fail("no such branch");
+}
+
+static bool cmd_branch_new(void)
+{
+	s64 from;
+	if(!need_loaded() || !branch_arg("from", g.t.cur, &from))
+	{
+		return false;
+	}
+	const int b = tas_branch_new(&g.t, (int)from);
+	if(b < 0)
+	{
+		return fail("all %d branches are in use", TAS_MAX_BRANCHES);
+	}
+	jb("{\"ok\":true,\"new_branch\":%d", b);
+	jb_where();
+	return true;
+}
+
+static bool cmd_branch_select(void)
+{
+	s64 b, frame;
+	if(!need_loaded() || !branch_arg("b", g.t.cur, &b) || !num("frame", g.t.frame, 0, 100000000, &frame))
+	{
+		return false;
+	}
+	tas_branch_select(&g.t, (int)b);
+	tas_seek(&g.t, (u32)frame, tas_engine_emu);
+	jb("{\"ok\":true");
+	jb_where();
+	return true;
+}
+
+static bool cmd_branch_set(void)
+{
+	s64 b, frame, pad;
+	const char *data = arg("data");
+
+	if(!need_loaded() || !branch_arg("b", g.t.cur, &b) || !num("frame", -1, 0, 100000000, &frame) || !num("pad", 0, 0, 1, &pad))
+	{
+		return false;
+	}
+	if(0 == b)
+	{
+		return fail("branch 0 is the movie as loaded and cannot be edited: make a branch first");
+	}
+	const size_t len = data ? strlen(data) : 0;
+	if((frame < 0) || (0 == len) || (len & 1) || (len > 200000))
+	{
+		return fail("frame and data (two hex digits per frame) are required");
+	}
+	for(size_t i = 0; i < len; ++i)
+	{
+		if(hexval(data[i]) < 0)
+		{
+			return fail("data is not hex");
+		}
+	}
+	for(size_t i = 0; i < (len / 2); ++i)
+	{
+		if(!tas_branch_set(&g.t, (int)b, (u32)frame + (u32)i, (int)pad, (u8)((hexval(data[i * 2]) << 4) | hexval(data[(i * 2) + 1]))))
+		{
+			return fail("unable to set frame %u", (u32)frame + (u32)i);
+		}
+	}
+	jb("{\"ok\":true,\"set\":%u", (u32)(len / 2));
+	jb_where();
+	return true;
+}
+
+static bool cmd_branch_list(void)
+{
+	bool first_out = true;
+	if(!need_loaded())
+	{
+		return false;
+	}
+	jb("{\"ok\":true,\"branches\":[");
+	for(int b = 0; b < TAS_MAX_BRANCHES; ++b)
+	{
+		const tas_branch_t *br = &g.t.br[b];
+		if(!br->used)
+		{
+			continue;
+		}
+		// Where it first differs from the movie as loaded.
+		s64 differs = -1;
+		const u32 n = (br->num_frames > g.t.br[0].num_frames) ? br->num_frames : g.t.br[0].num_frames;
+		for(u32 f = 0; b && (f < n) && (differs < 0); ++f)
+		{
+			if((tas_branch_get(&g.t, b, f, 0) != tas_branch_get(&g.t, 0, f, 0))
+				|| (tas_branch_get(&g.t, b, f, 1) != tas_branch_get(&g.t, 0, f, 1))
+				|| (tas_branch_get(&g.t, b, f, 2) != tas_branch_get(&g.t, 0, f, 2)))
+			{
+				differs = f;
+			}
+		}
+		jb("%s{\"branch\":%d,\"length\":%u,\"first_difference\":%lld}", first_out ? "" : ",", b, br->num_frames, (long long)differs);
+		first_out = false;
+	}
+	jb("]");
+	jb_where();
+	return true;
+}
+
+static bool cmd_branch_delete(void)
+{
+	s64 b;
+	if(!need_loaded() || !branch_arg("b", -1, &b))
+	{
+		return false;
+	}
+	if((0 == b) || (b == g.t.cur))
+	{
+		return fail("cannot delete branch 0 or the selected branch");
+	}
+	if(!tas_branch_delete(&g.t, (int)b))
+	{
+		return fail("unable to delete the branch");
+	}
+	jb("{\"ok\":true");
+	jb_where();
+	return true;
+}
+
+static bool cmd_export(void)
+{
+	s64 b;
+	const char *path = arg("path");
+	if(!need_loaded() || !branch_arg("b", g.t.cur, &b))
+	{
+		return false;
+	}
+	if(!path || !tas_export_fm2(&g.t, (int)b, path))
+	{
+		return fail("unable to write %s", path ? path : "(no path)");
+	}
+	jb("{\"ok\":true,\"length\":%u", g.t.br[b].num_frames);
+	return true;
+}
+
+// ---------------------------------------------------------------------------------------
+// Commands: series, screenshot
+// ---------------------------------------------------------------------------------------
+
+#define SERIES_MAX_EXPRS 8
+
+static bool cmd_series(void)
+{
+	static expr_t e[SERIES_MAX_EXPRS];
+	u32 cnt = 0;
+	s64 from, to, step, fast;
+
+	if(!need_loaded() || !num("from", g.t.frame, 0, 100000000, &from) || !num("to", -1, 0, 100000000, &to)
+		|| !num("step", 1, 1, 1000000, &step) || !num("fast", 0, 0, 1, &fast))
+	{
+		return false;
+	}
+	if(to < from)
+	{
+		return fail("to is required and must not be before from");
+	}
+	if(((to - from) / step) >= 20000)
+	{
+		return fail("more than 20000 points: use a larger step");
+	}
+	for(; (cnt < SERIES_MAX_EXPRS) && arg_i("expr", cnt); ++cnt)
+	{
+		if(!parse_arg_expr(e + cnt, "expr", arg_i("expr", cnt)))
+		{
+			return false;
+		}
+	}
+	if(0 == cnt)
+	{
+		return fail("expr0 is required");
+	}
+
+	const pos_t pos = pos_save();
+	const tas_engine_t engine = fast ? tas_engine_jit : tas_engine_emu;
+	static s64 *values;
+	const size_t points = (size_t)((to - from) / step) + 1;
+	values = realloc(values, points * cnt * sizeof(s64));
+
+	tas_seek(&g.t, (u32)from, tas_engine_emu);
+	pnes_snapshot_save(g.scratch);
+	size_t p = 0;
+	for(s64 f = from; f <= to; f += step, ++p)
+	{
+		while((s64)g.t.frame < f)
+		{
+			if(((s64)g.t.frame + 1) == f)
+			{
+				pnes_snapshot_save(g.scratch); // prev() is the frame before the sample
+			}
+			tas_run_frame(&g.t, engine);
+		}
+		expr_ctx_t ctx;
+		tas_expr_ctx(&g.t, &ctx, g.scratch);
+		for(u32 i = 0; i < cnt; ++i)
+		{
+			values[(p * cnt) + i] = expr_eval(e + i, &ctx);
+		}
+	}
+	pos_restore(pos);
+
+	jb("{\"ok\":true,\"from\":%lld,\"step\":%lld,\"points\":%zu,\"values\":[", (long long)from, (long long)step, points);
+	for(u32 i = 0; i < cnt; ++i)
+	{
+		jb("%s[", i ? "," : "");
+		for(size_t k = 0; k < points; ++k)
+		{
+			jb("%s%lld", k ? "," : "", (long long)values[(k * cnt) + i]);
+		}
+		jb("]");
+	}
+	jb("]");
+	jb_where();
+	return true;
+}
+
+static bool cmd_screenshot(void)
+{
+	s64 frame;
+	const char *path = arg("path");
+	if(!need_loaded() || !num("frame", g.t.frame, 0, 100000000, &frame))
+	{
+		return false;
+	}
+	if(!path)
+	{
+		return fail("path is required");
+	}
+
+	// What is on screen at the start of frame F is what frame F - 1 drew.
+	const pos_t pos = pos_save();
+	const bool was_mid = g.t.mid;
+	memset(g.pixels, 0, sizeof(g.pixels));
+	if(frame > 0)
+	{
+		tas_seek(&g.t, (u32)frame - 1, tas_engine_emu);
+		g.shot = true;
+		tas_run_frame(&g.t, tas_engine_emu);
+		g.shot = false;
+	}
+	if(was_mid || (pos.frame != (u32)frame))
+	{
+		pos_restore(pos);
+	}
+
+	FILE *f = fopen(path, "wb");
+	if(!f || (1 != fwrite(g.pixels, sizeof(g.pixels), 1, f)))
+	{
+		if(f)
+		{
+			fclose(f);
+		}
+		return fail("unable to write %s", path);
+	}
+	fclose(f);
+	jb("{\"ok\":true,\"width\":%d,\"height\":%d,\"of_frame\":%lld", SCREEN_W, SCREEN_H, (long long)frame);
+	jb_where();
+	return true;
+}
+
+// ---------------------------------------------------------------------------------------
+// Commands: search
+// ---------------------------------------------------------------------------------------
+
+// seg<i> = frames:hh,hh,... ; fills g.spec from the arguments and the session.
+static bool build_spec(void)
+{
+	search_spec_t *s = &g.spec;
+	s64 frame, tail, any, minimize, max;
+	const char *text;
+	u32 depth = 0;
+
+	memset(s, 0, sizeof(*s));
+	g.have_search = false;
+
+	if(!num("frame", g.t.frame, 0, 100000000, &frame) || !num("tail", 0, 0, SEARCH_MAX_TAIL, &tail) || !num("any", 0, 0, 1, &any)
+		|| !num("minimize", 0, 0, 1, &minimize) || !num("max", 0, 0, (s64)1 << 62, &max))
+	{
+		return false;
+	}
+
+	for(u32 i = 0; NULL != (text = arg_i("seg", i)); ++i)
+	{
+		if(i == SEARCH_MAX_SEGMENTS)
+		{
+			return fail("at most %d segments", SEARCH_MAX_SEGMENTS);
+		}
+		search_segment_t *seg = s->seg + i;
+		char *end = NULL;
+		const unsigned long frames = strtoul(text, &end, 10);
+		if((end == text) || (':' != *end) || (0 == frames) || (frames > SEARCH_MAX_DEPTH))
+		{
+			return fail("seg%u must be frames:hex,hex,...", i);
+		}
+		seg->frames = (u32)frames;
+		for(const char *p = end + 1; *p; )
+		{
+			if((hexval(p[0]) < 0) || (hexval(p[1]) < 0) || (p[2] && (',' != p[2])) || (seg->num_inputs == 256))
+			{
+				return fail("seg%u must be frames:hex,hex,...", i);
+			}
+			seg->inputs[seg->num_inputs++] = (u8)((hexval(p[0]) << 4) | hexval(p[1]));
+			p += p[2] ? 3 : 2;
+		}
+		depth += seg->frames;
+		s->num_segments = i + 1;
+	}
+
+	char err[160];
+	s->tail_frames = (u32)tail;
+	if(0 == search_total(s, err, sizeof(err)))
+	{
+		return fail("%s", err);
+	}
+
+	// Controller 2 keeps doing what the movie says; so does controller 1 in the tail, unless told.
+	text = arg("tail_input");
+	s64 fixed = 0;
+	g.tail_fixed = text && (0 != strcmp(text, "movie"));
+	if(g.tail_fixed && (!parse_num(text, &fixed) || (fixed < 0) || (fixed > 255)))
+	{
+		return fail("tail_input is 'movie' or an input byte");
+	}
+	for(u32 f = 0; f < (depth + s->tail_frames); ++f)
+	{
+		s->pad1[f] = tas_branch_get(&g.t, g.t.cur, (u32)frame + f, 1);
+		if(f >= depth)
+		{
+			s->tail_pad0[f - depth] = g.tail_fixed ? (u8)fixed : tas_branch_get(&g.t, g.t.cur, (u32)frame + f, 0);
+		}
+	}
+
+	if(NULL == (text = arg("cond")))
+	{
+		return fail("cond is required");
+	}
+	if(!parse_arg_expr(&s->cond, "cond", text))
+	{
+		return false;
+	}
+	s->any = (0 != any);
+	if(NULL != (text = arg("prune")))
+	{
+		s->has_prune = true;
+		if(!parse_arg_expr(&s->prune, "prune", text)) return false;
+	}
+	if(NULL != (text = arg("objective")))
+	{
+		s->has_objective = true;
+		s->minimize = (0 != minimize);
+		if(!parse_arg_expr(&s->objective, "objective", text)) return false;
+	}
+	if(NULL != (text = arg("key")))
+	{
+		s->has_key = true;
+		if(!parse_arg_expr(&s->key, "key", text)) return false;
+	}
+	for(u32 i = 0; NULL != (text = arg_i("value", i)); ++i)
+	{
+		if(i == SEARCH_MAX_VALUES)
+		{
+			return fail("at most %d values", SEARCH_MAX_VALUES);
+		}
+		if(!parse_arg_expr(&s->value[i].expr, "value", text)) return false;
+		if(NULL != (text = arg_i("when", i)))
+		{
+			s->value[i].has_when = true;
+			if(!parse_arg_expr(&s->value[i].when, "when", text)) return false;
+		}
+		s->num_values = i + 1;
+	}
+	s->max_sequences = (u64)max;
+
+	// The start state, from the interpreter.
+	const pos_t pos = pos_save();
+	const bool moved = g.t.mid || (g.t.frame != (u32)frame) || !g.t.pure;
+	if(moved)
+	{
+		g.t.pure = false;
+		tas_seek(&g.t, (u32)frame, tas_engine_emu);
+	}
+	pnes_snapshot_save(g.start);
+	s->start = g.start;
+	s->start_lag = pnes->lag_frames;
+	s->start_frame = (u32)frame;
+	if(pos.frame != (u32)frame)
+	{
+		pos_restore(pos);
+	}
+
+	g.search_branch = g.t.cur;
+	g.search_depth = depth;
+	return true;
+}
+
+// Frames a full search emulates when nothing is pruned or cut short.
+static double spec_frames(const search_spec_t *s)
+{
+	double frames = 0, prefix = 1;
+	for(u32 i = 0; i < s->num_segments; ++i)
+	{
+		for(u32 f = 0; f < s->seg[i].frames; ++f)
+		{
+			prefix *= s->seg[i].num_inputs;
+			frames += prefix;
+		}
+	}
+	return frames + (prefix * s->tail_frames);
+}
+
+//
+// How long would it take: measured, not guessed. The search itself is run for a moment
+// (every thread on the start of its own share, with the real condition, pruning and tail)
+// and the rest is extrapolated from how far it got. A search that fits in the sample is
+// simply done; its results are not kept. Whatever an earlier search found is dropped.
+//
+#define ESTIMATE_SAMPLE_MS 250
+
+static bool cmd_search_estimate(void)
+{
+	s64 threads, sample_ms;
+	char err[160];
+	search_status_t st;
+
+	if(!need_loaded() || !num("threads", 0, 0, SEARCH_MAX_THREADS, &threads) || !num("sample_ms", ESTIMATE_SAMPLE_MS, 10, 5000, &sample_ms))
+	{
+		return false;
+	}
+	search_status(&st);
+	if(st.running)
+	{
+		return fail("a search is running (search_cancel it first)");
+	}
+	if(!build_spec())
+	{
+		return false;
+	}
+	const double frames = spec_frames(&g.spec);
+	if(!search_start(&g.spec, (u32)threads, err, sizeof(err)))
+	{
+		return fail("%s", err);
+	}
+	g.have_search = false;
+	for(;;)
+	{
+		search_status(&st);
+		if(!st.running || ((st.seconds * 1000.0) >= (double)sample_ms))
+		{
+			break;
+		}
+		usleep(2000);
+	}
+	const bool finished = !st.running && !st.cancelled;
+	search_cancel();
+	search_wait();
+	search_status(&st);
+
+	const double rate = ((st.seconds > 0.0) && st.done) ? ((double)st.done / st.seconds) : 0.0;
+	const double total = (double)st.total;
+	const double seconds = finished ? st.seconds : ((rate > 0.0) ? (total / rate) : -1.0);
+	jb("{\"ok\":true,\"sequences\":%llu,\"frames\":%.0f,\"threads\":%u,\"finished\":%s,\"sampled\":%llu,\"sample_seconds\":%.3f,"
+		"\"sample_frames\":%llu,\"sample_hits\":%llu,\"sequences_per_second\":%.0f,\"seconds\":%.3f",
+		(unsigned long long)st.total, frames, st.threads, finished ? "true" : "false", (unsigned long long)st.done, st.seconds,
+		(unsigned long long)st.frames, (unsigned long long)st.hits, rate, seconds);
+	return true;
+}
+
+static bool cmd_search_start(void)
+{
+	s64 threads;
+	char err[160];
+	search_status_t st;
+
+	if(!need_loaded() || !num("threads", 0, 0, SEARCH_MAX_THREADS, &threads))
+	{
+		return false;
+	}
+	search_status(&st);
+	if(st.running)
+	{
+		return fail("a search is already running (search_cancel it first)");
+	}
+	if(!build_spec())
+	{
+		return false;
+	}
+	if(!search_start(&g.spec, (u32)threads, err, sizeof(err)))
+	{
+		return fail("%s", err);
+	}
+	g.have_search = true;
+	search_status(&st);
+	jb("{\"ok\":true,\"sequences\":%llu,\"threads\":%u,\"start_frame\":%u", (unsigned long long)st.total, st.threads, g.spec.start_frame);
+	return true;
+}
+
+static void jb_search_status(const search_status_t *st)
+{
+	jb("\"running\":%s,\"stopped_early\":%s,\"sequences\":%llu,\"done\":%llu,\"hits\":%llu,\"emulated\":%llu,\"seconds\":%.3f,\"threads\":%u",
+		st->running ? "true" : "false", st->cancelled ? "true" : "false", (unsigned long long)st->total,
+		(unsigned long long)st->done, (unsigned long long)st->hits, (unsigned long long)st->frames, st->seconds, st->threads);
+}
+
+static bool cmd_search_status(void)
+{
+	search_status_t st;
+	s64 wait_ms;
+	if(!num("wait_ms", 0, 0, 60000, &wait_ms))
+	{
+		return false;
+	}
+	if(!g.have_search)
+	{
+		return fail("no search has been started");
+	}
+	// Optionally give a running search a moment to finish before answering.
+	for(s64 waited = 0; ; waited += 10)
+	{
+		search_status(&st);
+		if(!st.running || (waited >= wait_ms))
+		{
+			break;
+		}
+		const struct timespec nap = { 0, 10 * 1000 * 1000 };
+		nanosleep(&nap, NULL);
+	}
+	jb("{\"ok\":true,");
+	jb_search_status(&st);
+	return true;
+}
+
+static bool cmd_search_cancel(void)
+{
+	search_status_t st;
+	if(!g.have_search)
+	{
+		return fail("no search has been started");
+	}
+	search_cancel();
+	search_wait();
+	search_status(&st);
+	jb("{\"ok\":true,");
+	jb_search_status(&st);
+	return true;
+}
+
+// A branch holding hit h on top of the branch the search started from, or -1.
+static int branch_for_hit(const search_hit_t *h)
+{
+	const search_spec_t *s = &g.spec;
+	if(!g.t.br[g.search_branch].used)
+	{
+		return -1;
+	}
+	const int b = tas_branch_new(&g.t, g.search_branch);
+	if(b < 0)
+	{
+		return -1;
+	}
+	for(u32 f = 0; f < h->depth; ++f)
+	{
+		tas_branch_set(&g.t, b, s->start_frame + f, 0, h->inputs[f]);
+	}
+	for(u32 f = 0; g.tail_fixed && (h->depth == g.search_depth) && (f < s->tail_frames) && ((g.search_depth + f) < h->hit_frame); ++f)
+	{
+		tas_branch_set(&g.t, b, s->start_frame + g.search_depth + f, 0, s->tail_pad0[f]);
+	}
+	return b;
+}
+
+typedef struct verdict
+{
+	bool ok;
+	bool cond;			// the condition held where the JIT said it did
+	s64 first_frame;	// any: frames until the condition first held on the interpreter (-1: never / pruned)
+	s64 values[SEARCH_MAX_VALUES];
+	s64 objective;
+}
+verdict_t;
+
+//
+// Replay a hit on the interpreter: the same condition, at the same frame, with the same
+// collected values. The JIT is not cycle exact (see MCPPLAN.md), so this is the last word.
+//
+static bool verify_hit(const search_hit_t *h, verdict_t *v)
+{
+	const search_spec_t *s = &g.spec;
+	u32 sampled = 0;
+	bool dead = false;
+
+	memset(v, 0, sizeof(*v));
+	v->first_frame = -1;
+
+	const int b = branch_for_hit(h);
+	if(b < 0)
+	{
+		return false;
+	}
+	tas_branch_select(&g.t, b);
+	tas_seek(&g.t, s->start_frame, tas_engine_emu);
+
+	expr_ctx_t ctx;
+	for(u32 f = 1; (f <= h->hit_frame) && !dead; ++f)
+	{
+		tas_run_frame(&g.t, tas_engine_emu);
+		tas_expr_ctx(&g.t, &ctx, g.start);
+		// Controller 2 and the tail come from the search, which may differ from the branch.
+		ctx.input[1] = s->pad1[f - 1];
+
+		for(u32 i = 0; i < s->num_values; ++i)
+		{
+			if(s->value[i].has_when && !(sampled & (1u << i)) && expr_eval(&s->value[i].when, &ctx))
+			{
+				v->values[i] = expr_eval(&s->value[i].expr, &ctx);
+				sampled |= 1u << i;
+			}
+		}
+
+		dead = s->has_prune && expr_eval(&s->prune, &ctx);
+		if(!dead && (s->any || (f == h->hit_frame)) && expr_eval(&s->cond, &ctx))
+		{
+			v->first_frame = f;
+			break;
+		}
+	}
+
+	v->cond = (v->first_frame == (s64)h->hit_frame);
+	if(!dead)
+	{
+		for(u32 i = 0; i < s->num_values; ++i)
+		{
+			if(!(sampled & (1u << i)))
+			{
+				v->values[i] = expr_eval(&s->value[i].expr, &ctx);
+			}
+		}
+		v->objective = s->has_objective ? expr_eval(&s->objective, &ctx) : 0;
+	}
+
+	v->ok = v->cond && (sampled == h->sampled) && (v->objective == h->objective)
+		&& (0 == memcmp(v->values, h->values, sizeof(s64) * s->num_values));
+
+	tas_branch_select(&g.t, g.search_branch);
+	tas_branch_delete(&g.t, b);
+	return true;
+}
+
+static search_hit_t g_hits[SEARCH_MAX_RESULTS];
+
+static bool search_done(search_status_t *st)
+{
+	if(!g.have_search)
+	{
+		return fail("no search has been started");
+	}
+	search_status(st);
+	if(st->running)
+	{
+		return fail("the search is still running");
+	}
+	return true;
+}
+
+static bool cmd_search_results(void)
+{
+	search_status_t st;
+	s64 n, verify;
+
+	if(!num("n", 20, 1, SEARCH_MAX_RESULTS, &n) || !num("verify", 1, 0, 1, &verify) || !search_done(&st))
+	{
+		return false;
+	}
+
+	const u32 count = search_results(g_hits, SEARCH_MAX_RESULTS);
+	const u32 shown = (count < (u32)n) ? count : (u32)n;
+	const pos_t pos = pos_save();
+	const bool was_mid = g.t.mid;
+	u32 verified = 0, differ = 0;
+
+	jb("{\"ok\":true,");
+	jb_search_status(&st);
+	jb(",\"start_frame\":%u,\"of_branch\":%d,\"distinct\":%u,\"results\":[", g.spec.start_frame, g.search_branch, count);
+	for(u32 i = 0; i < shown; ++i)
+	{
+		const search_hit_t *h = g_hits + i;
+		jb("%s{\"index\":%u,\"sequence\":%llu,\"hit_frame\":%u,\"presses\":%u,\"inputs\":", i ? "," : "", i,
+			(unsigned long long)h->sequence, g.spec.start_frame + h->hit_frame, h->presses);
+		jb_hex(h->inputs, h->depth);
+		if(g.spec.has_objective)
+		{
+			jb(",\"objective\":%lld", (long long)h->objective);
+		}
+		jb(",\"values\":[");
+		for(u32 k = 0; k < g.spec.num_values; ++k)
+		{
+			jb("%s%lld", k ? "," : "", (long long)h->values[k]);
+		}
+		jb("]");
+
+		verdict_t v;
+		if(verify && verify_hit(h, &v))
+		{
+			jb(",\"verified\":%s", v.ok ? "true" : "false");
+			verified += v.ok;
+			differ += !v.ok;
+			if(!v.ok)
+			{
+				jb(",\"interpreter\":{\"condition\":%s,\"values\":[", v.cond ? "true" : "false");
+				for(u32 k = 0; k < g.spec.num_values; ++k)
+				{
+					jb("%s%lld", k ? "," : "", (long long)v.values[k]);
+				}
+				jb("],\"objective\":%lld}", (long long)v.objective);
+			}
+		}
+		jb("}");
+	}
+	jb("],\"verified\":%u,\"differ\":%u", verified, differ);
+
+	if(verify && shown)
+	{
+		pos_restore(pos);
+	}
+	(void)was_mid;
+	jb_where();
+	return true;
+}
+
+static bool cmd_search_apply(void)
+{
+	search_status_t st;
+	s64 index;
+
+	if(!num("index", 0, 0, SEARCH_MAX_RESULTS - 1, &index) || !search_done(&st))
+	{
+		return false;
+	}
+	const u32 count = search_results(g_hits, SEARCH_MAX_RESULTS);
+	if((u32)index >= count)
+	{
+		return fail("there are only %u results", count);
+	}
+	const int b = branch_for_hit(g_hits + index);
+	if(b < 0)
+	{
+		return fail("no free branch, or the branch the search started from is gone");
+	}
+	jb("{\"ok\":true,\"new_branch\":%d,\"start_frame\":%u,\"hit_frame\":%u", b, g.spec.start_frame, g.spec.start_frame + g_hits[index].hit_frame);
+	jb_where();
+	return true;
+}
+
+// ---------------------------------------------------------------------------------------
+// Commands: poke, coverage
+// ---------------------------------------------------------------------------------------
+
+static bool cmd_poke(void)
+{
+	s64 addr, value;
+	if(!need_loaded() || !num("addr", -1, 0, 0xFFFF, &addr) || !num("value", -1, 0, 255, &value))
+	{
+		return false;
+	}
+	if((addr < 0) || (value < 0))
+	{
+		return fail("addr and value are required");
+	}
+	if(addr < 0x2000)
+	{
+		pnes->ram[addr & 0x7FF] = (u8)value;
+	}
+	else if((addr >= 0x6000) && (addr < 0x8000))
+	{
+		pnes->ex_ram[addr - 0x6000] = (u8)value;
+	}
+	else
+	{
+		return fail("only RAM ($0000-$1FFF, $6000-$7FFF) can be poked");
+	}
+	// The state is no longer what the movie produces: never keyframe it, drop it on the next seek.
+	g.t.pure = false;
+	jb("{\"ok\":true");
+	jb_where();
+	return true;
+}
+
+static u8 g_cov[2][PNES_DEBUG_COVERAGE_SIZE];
+
+static void run_coverage(int branch, u32 from, u32 to, u8 *map)
+{
+	memset(map, 0, PNES_DEBUG_COVERAGE_SIZE);
+	if(g.t.cur != branch)
+	{
+		tas_branch_select(&g.t, branch);
+	}
+	g.t.pure = false;
+	tas_seek(&g.t, from, tas_engine_emu);
+	pnes_debug_set_coverage(map);
+	while(g.t.frame < to)
+	{
+		pnes_debug_result_t r;
+		tas_step(&g.t, ~(u64)0, true, &r);
+	}
+	pnes_debug_set_coverage(NULL);
+}
+
+static bool cmd_coverage(void)
+{
+	s64 from, to, base_from, base_to, base_branch;
+	if(!need_loaded() || !num("from", -1, 0, 100000000, &from) || !num("to", -1, 0, 100000000, &to)
+		|| !num("base_from", -1, 0, 100000000, &base_from) || !num("base_to", -1, 0, 100000000, &base_to)
+		|| !branch_arg("base_branch", g.t.cur, &base_branch))
+	{
+		return false;
+	}
+	if((from < 0) || (to <= from) || ((to - from) > 200000))
+	{
+		return fail("from and to are required, to after from, at most 200000 frames");
+	}
+	const bool diff = (base_from >= 0);
+	if(diff && ((base_to <= base_from) || ((base_to - base_from) > 200000)))
+	{
+		return fail("base_to must be after base_from, at most 200000 frames");
+	}
+
+	const pos_t pos = pos_save();
+	run_coverage(pos.branch, (u32)from, (u32)to, g_cov[0]);
+	if(diff)
+	{
+		run_coverage((int)base_branch, (u32)base_from, (u32)base_to, g_cov[1]);
+	}
+	else
+	{
+		memset(g_cov[1], 0, sizeof(g_cov[1]));
+	}
+	pos_restore(pos);
+
+	//
+	// Instructions executed in [from, to) and not in the base range, as address ranges
+	// (consecutive instruction starts; gaps of operand bytes do not split a range). Code is
+	// kept apart by PRG bank: a range is [first, last, instructions, bank], bank -1 below ROM.
+	// A range never runs from one bank (or from RAM) into another.
+	//
+	const u32 size = PNES_DEBUG_COVERAGE_SIZE;
+	u32 count = 0, ranges = 0, executed = 0;
+	for(u32 a = 0; a < size; ++a)
+	{
+		executed += (0 != g_cov[0][a]);
+	}
+	jb("{\"ok\":true,\"ranges\":[");
+	for(u32 a = 0; a < size; )
+	{
+		if(!g_cov[0][a] || g_cov[1][a])
+		{
+			++a;
+			continue;
+		}
+		const u32 end = (a < 0x8000) ? 0x8000 : (0x8000 + ((((a - 0x8000) / 0x4000) + 1) * 0x4000));
+		u32 last = a, n = 0;
+		for(u32 b = a; (b < end) && (b <= (last + 3)); ++b)
+		{
+			if(g_cov[0][b] && !g_cov[1][b])
+			{
+				if(g_cov[0][b] != g_cov[0][a])
+				{
+					break; // the same bank, mapped at the other slot
+				}
+				last = b;
+				++n;
+			}
+			else if(g_cov[0][b])
+			{
+				break; // also executed in the base
+			}
+		}
+		if(ranges < 400)
+		{
+			const u8 bank = pnes_debug_coverage_bank(a);
+			jb("%s[%u,%u,%u,%d]", ranges ? "," : "", pnes_debug_coverage_addr(a, g_cov[0][a]), pnes_debug_coverage_addr(last, g_cov[0][last]), n,
+				(PNES_DEBUG_NO_BANK == bank) ? -1 : bank);
+		}
+		++ranges;
+		count += n;
+		a = last + 1;
+	}
+	jb("],\"num_ranges\":%u,\"instructions\":%u,\"executed\":%u", ranges, count, executed);
+	jb_where();
+	return true;
+}
+
+// ---------------------------------------------------------------------------------------
+// Commands: beam search (state space, breadth first with dedup)
+// ---------------------------------------------------------------------------------------
+
+#define BEAM_MAX_WIDTH	4096
+#define BEAM_MAX_DEPTH	3600
+#define BEAM_MAX_INPUTS	64
+#define BEAM_MAX_HITS	16
+#define BEAM_MAX_NODES	(4u << 20)
+
+typedef struct beam_cand
+{
+	u64 key;
+	s64 objective;
+	u32 parent;
+	u8 input;
+	u8 hit;
+	u8 dead;
+}
+beam_cand_t;
+
+static struct
+{
+	bool have;
+	int branch;
+	u32 start_frame;
+	u32 num_hits;
+	u32 len[BEAM_MAX_HITS];
+	s64 objective[BEAM_MAX_HITS];
+	u8 *path[BEAM_MAX_HITS];
+	expr_t cond, objective_expr;
+	bool has_cond, has_objective, minimize;
+}
+g_beam;
+
+static bool g_beam_minimize;
+
+static int cand_by_key(const void *pa, const void *pb)
+{
+	const beam_cand_t *a = pa, *b = pb;
+	if(a->key != b->key)
+	{
+		return (a->key < b->key) ? -1 : 1;
+	}
+	if(a->objective != b->objective)
+	{
+		return ((a->objective > b->objective) != g_beam_minimize) ? -1 : 1;
+	}
+	if(a->parent != b->parent)
+	{
+		return (a->parent < b->parent) ? -1 : 1;
+	}
+	return (int)a->input - (int)b->input;
+}
+
+static int cand_by_objective(const void *pa, const void *pb)
+{
+	const beam_cand_t *a = pa, *b = pb;
+	if(a->objective != b->objective)
+	{
+		return ((a->objective > b->objective) != g_beam_minimize) ? -1 : 1;
+	}
+	if(a->parent != b->parent)
+	{
+		return (a->parent < b->parent) ? -1 : 1;
+	}
+	return (int)a->input - (int)b->input;
+}
+
+//
+// One level of the beam search is two loops over independent items: try every kept state
+// with every input, then run the survivors again to keep their states. Both are shared out
+// over the search pool's threads (each has its own emulator). Every item has its own slot,
+// so the result does not depend on how many threads there are or who took what.
+//
+typedef struct beam_job
+{
+	bool survivors;				// which loop
+	pnes_snapshot_t **in;		// kept states
+	const u32 *lag_in;
+	pnes_snapshot_t **out;		// survivors: their states
+	u32 *lag_out;
+	u32 items;
+	const u8 *inputs;
+	u32 num_inputs;
+	u8 pad1;
+	beam_cand_t *cand;			// expand: slot state * num_inputs + input; survivors: who to run
+	u8 *pruned;
+	expr_ctx_t ctx;				// frame, prev and controller 2 are the same for all
+	const expr_t *prune, *key;
+	atomic_uint next;
+	atomic_ullong frames;
+}
+beam_job_t;
+
+static u64 ram_key(void);
+
+static void beam_work(void *arg, u32 thread, u32 threads)
+{
+	beam_job_t *j = arg;
+	expr_ctx_t ctx = j->ctx;
+	u64 frames = 0;
+
+	(void)thread;
+	(void)threads;
+	ctx.state = pnes;
+
+	for(;;)
+	{
+		const u32 first = atomic_fetch_add(&j->next, 16);
+		if(first >= j->items)
+		{
+			break;
+		}
+		const u32 end = ((first + 16) < j->items) ? (first + 16) : j->items;
+
+		for(u32 k = first; k < end; ++k)
+		{
+			beam_cand_t *c = j->cand + k;
+			const u32 parent = j->survivors ? c->parent : (k / j->num_inputs);
+			const u8 input = j->survivors ? c->input : j->inputs[k % j->num_inputs];
+
+			pnes_snapshot_load(j->in[parent]);
+			pnes->lag_frames = j->lag_in[parent];
+			pnes_set_input(0, input);
+			pnes_set_input(1, j->pad1);
+			pnes_jit_run_frame();
+			++frames;
+
+			if(j->survivors)
+			{
+				pnes_snapshot_save(j->out[k]);
+				j->lag_out[k] = pnes->lag_frames;
+				continue;
+			}
+
+			ctx.lag = pnes->lag_frames;
+			ctx.input[0] = input;
+			j->pruned[k] = (j->prune && expr_eval(j->prune, &ctx)) ? 1 : 0;
+			if(j->pruned[k])
+			{
+				continue;
+			}
+			c->parent = parent;
+			c->input = input;
+			c->dead = 0;
+			c->hit = g_beam.has_cond && (0 != expr_eval(&g_beam.cond, &ctx));
+			c->objective = g_beam.has_objective ? expr_eval(&g_beam.objective_expr, &ctx) : 0;
+			c->key = j->key ? (u64)expr_eval(j->key, &ctx) : ram_key();
+		}
+	}
+	atomic_fetch_add(&j->frames, frames);
+}
+
+// On the pool, or right here if there is none.
+static void beam_run(beam_job_t *j, u32 threads)
+{
+	atomic_store(&j->next, 0);
+	if(!search_pool_run(beam_work, j, threads))
+	{
+		beam_work(j, 0, 1);
+	}
+}
+
+static u64 ram_key(void)
+{
+	u64 h = 0xcbf29ce484222325ULL;
+	for(u32 i = 0; i < sizeof(pnes->ram); i += 8)
+	{
+		u64 v;
+		memcpy(&v, pnes->ram + i, 8);
+		h = (h ^ v) * 0x100000001b3ULL;
+		h ^= h >> 32;
+	}
+	return h;
+}
+
+//
+// Level by level: every kept state is tried with every input; states with the same key are
+// merged; the best `width` by objective go on. Finds the earliest frame at which cond can hold
+// (exactly, as long as no level had to drop states), or the best objective after `depth` frames.
+//
+static bool cmd_beam(void)
+{
+	static expr_t prune, key;
+	static pnes_snapshot_t **pool[2];
+	static u32 pool_size;
+	s64 frame, depth, width, minimize, budget, threads, seconds;
+	const char *text;
+	search_status_t running;
+	u8 inputs[BEAM_MAX_INPUTS];
+	u32 num_inputs = 0;
+	bool has_prune = false, has_key = false;
+
+	if(!need_loaded() || !num("frame", g.t.frame, 0, 100000000, &frame) || !num("depth", 60, 1, BEAM_MAX_DEPTH, &depth)
+		|| !num("width", 512, 1, BEAM_MAX_WIDTH, &width) || !num("minimize", 0, 0, 1, &minimize)
+		|| !num("budget", 3000000, 1000, 100000000, &budget) || !num("threads", 0, 0, SEARCH_MAX_THREADS, &threads)
+		|| !num("seconds", 120, 1, 3600, &seconds))
+	{
+		return false;
+	}
+	search_status(&running);
+	if(running.running)
+	{
+		return fail("a search is running (search_cancel it first): the beam search uses the same threads");
+	}
+	if(((u64)depth * (u64)width) > BEAM_MAX_NODES)
+	{
+		return fail("depth * width is limited to %u", BEAM_MAX_NODES);
+	}
+
+	text = arg("inputs");
+	for(const char *p = text ? text : ""; *p; )
+	{
+		if((hexval(p[0]) < 0) || (hexval(p[1]) < 0) || (p[2] && (',' != p[2])) || (num_inputs == BEAM_MAX_INPUTS))
+		{
+			return fail("inputs must be hex,hex,... (at most %d)", BEAM_MAX_INPUTS);
+		}
+		inputs[num_inputs++] = (u8)((hexval(p[0]) << 4) | hexval(p[1]));
+		p += p[2] ? 3 : 2;
+	}
+	if(0 == num_inputs)
+	{
+		return fail("inputs is required");
+	}
+
+	g_beam.have = false;
+	g_beam.has_cond = (NULL != (text = arg("cond")));
+	if(g_beam.has_cond && !parse_arg_expr(&g_beam.cond, "cond", text)) return false;
+	g_beam.has_objective = (NULL != (text = arg("objective")));
+	if(g_beam.has_objective && !parse_arg_expr(&g_beam.objective_expr, "objective", text)) return false;
+	if((NULL != (text = arg("prune"))) && !(has_prune = parse_arg_expr(&prune, "prune", text))) return false;
+	if((NULL != (text = arg("key"))) && !(has_key = parse_arg_expr(&key, "key", text))) return false;
+	if(!g_beam.has_cond && !g_beam.has_objective)
+	{
+		return fail("beam needs cond, objective or both");
+	}
+	g_beam.minimize = g_beam_minimize = (0 != minimize);
+
+	if(pool_size < (u32)width)
+	{
+		for(int k = 0; k < 2; ++k)
+		{
+			pool[k] = realloc(pool[k], sizeof(pnes_snapshot_t *) * (size_t)width);
+			for(u32 i = pool_size; i < (u32)width; ++i)
+			{
+				pool[k][i] = pnes_snapshot_create();
+			}
+		}
+		pool_size = (u32)width;
+	}
+
+	// Per level: who each kept state came from, and by which input.
+	u32 *parents = malloc(sizeof(u32) * (size_t)depth * (size_t)width);
+	u8 *via = malloc((size_t)depth * (size_t)width);
+	u32 *lag[2] = { malloc(sizeof(u32) * (size_t)width), malloc(sizeof(u32) * (size_t)width) };
+	beam_cand_t *cand = malloc(sizeof(beam_cand_t) * (size_t)width * num_inputs);
+	u8 *pruned = malloc((size_t)width * num_inputs);
+	struct timespec began, now;
+	clock_gettime(CLOCK_MONOTONIC, &began);
+
+	const pos_t pos = pos_save();
+	g.t.pure = false;
+	tas_seek(&g.t, (u32)frame, tas_engine_emu);
+	pnes_snapshot_save(g.start);
+	g.have_search = false; // g.start is shared with the brute force search
+
+	memcpy(pool[0][0], g.start, sizeof(u32) + g.start->size);
+	lag[0][0] = pnes->lag_frames;
+
+	u32 count = 1, level = 0, max_states = 1;
+	u64 frames = 0;
+	bool truncated = false, out_of_budget = false, out_of_time = false;
+	u32 num_hits = 0;
+	beam_cand_t hits[BEAM_MAX_HITS];
+	int cur = 0;
+	expr_ctx_t ctx;
+	ctx.state = pnes;
+	ctx.prev = g.start->data;
+
+	for(level = 0; (level < (u32)depth) && count && !num_hits; ++level)
+	{
+		const u8 pad1 = tas_branch_get(&g.t, pos.branch, (u32)frame + level, 1);
+		u32 n = 0;
+
+		if((frames + ((u64)count * num_inputs)) > (u64)budget)
+		{
+			out_of_budget = true;
+			break;
+		}
+
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		if(((double)(now.tv_sec - began.tv_sec) + ((double)(now.tv_nsec - began.tv_nsec) / 1e9)) > (double)seconds)
+		{
+			out_of_time = true;
+			break;
+		}
+
+		ctx.frame = frame + level + 1;
+		ctx.input[1] = pad1;
+
+		static beam_job_t job;
+		job.survivors = false;
+		job.in = pool[cur];
+		job.lag_in = lag[cur];
+		job.out = pool[cur ^ 1];
+		job.lag_out = lag[cur ^ 1];
+		job.items = count * num_inputs;
+		job.inputs = inputs;
+		job.num_inputs = num_inputs;
+		job.pad1 = pad1;
+		job.cand = cand;
+		job.pruned = pruned;
+		job.ctx = ctx;
+		job.prune = has_prune ? &prune : NULL;
+		job.key = has_key ? &key : NULL;
+		atomic_store(&job.frames, 0);
+		beam_run(&job, (u32)threads);
+
+		for(u32 k = 0; k < job.items; ++k)
+		{
+			if(!pruned[k])
+			{
+				cand[n++] = cand[k];
+			}
+		}
+
+		// One per key (the best), then the best `width`.
+		qsort(cand, n, sizeof(*cand), cand_by_key);
+		u32 uniq = 0;
+		for(u32 i = 0; i < n; ++i)
+		{
+			if((0 == i) || (cand[i].key != cand[i - 1].key))
+			{
+				cand[uniq++] = cand[i];
+			}
+		}
+		qsort(cand, uniq, sizeof(*cand), cand_by_objective);
+
+		for(u32 i = 0; (i < uniq) && (num_hits < BEAM_MAX_HITS); ++i)
+		{
+			if(cand[i].hit)
+			{
+				hits[num_hits++] = cand[i];
+			}
+		}
+
+		if(uniq > (u32)width)
+		{
+			truncated = true;
+			uniq = (u32)width;
+		}
+		max_states = (uniq > max_states) ? uniq : max_states;
+
+		// Run the survivors again to keep their states.
+		job.survivors = true;
+		job.items = uniq;
+		beam_run(&job, (u32)threads);
+		frames += atomic_load(&job.frames);
+		for(u32 i = 0; i < uniq; ++i)
+		{
+			parents[((size_t)level * (size_t)width) + i] = cand[i].parent;
+			via[((size_t)level * (size_t)width) + i] = cand[i].input;
+		}
+		count = uniq;
+		cur ^= 1;
+	}
+
+	// Without a condition the answer is the best states of the last level.
+	const bool final_states = !g_beam.has_cond && level && count;
+	if(final_states)
+	{
+		for(u32 i = 0; (i < count) && (num_hits < BEAM_MAX_HITS); ++i)
+		{
+			hits[num_hits].parent = parents[((size_t)(level - 1) * (size_t)width) + i];
+			hits[num_hits].input = via[((size_t)(level - 1) * (size_t)width) + i];
+			hits[num_hits].objective = cand[i].objective;
+			++num_hits;
+		}
+	}
+
+	// Paths: the hit's own input, then up through the parents.
+	g_beam.num_hits = num_hits;
+	g_beam.branch = pos.branch;
+	g_beam.start_frame = (u32)frame;
+	for(u32 h = 0; h < num_hits; ++h)
+	{
+		const u32 len = level;
+		u32 at = hits[h].parent;
+		g_beam.path[h] = realloc(g_beam.path[h], len ? len : 1);
+		g_beam.len[h] = len;
+		g_beam.objective[h] = hits[h].objective;
+		g_beam.path[h][len - 1] = hits[h].input;
+		for(s32 l = (s32)len - 2; l >= 0; --l)
+		{
+			g_beam.path[h][l] = via[((size_t)l * (size_t)width) + at];
+			at = parents[((size_t)l * (size_t)width) + at];
+		}
+	}
+	g_beam.have = true;
+
+	free(parents);
+	free(via);
+	free(lag[0]);
+	free(lag[1]);
+	free(cand);
+	free(pruned);
+
+	// Confirm each on the interpreter.
+	jb("{\"ok\":true,\"start_frame\":%lld,\"levels\":%u,\"emulated\":%llu,\"max_states\":%u,\"truncated\":%s,\"out_of_budget\":%s,\"out_of_time\":%s,\"threads\":%u,\"found\":%s,\"results\":[",
+		(long long)frame, level, (unsigned long long)frames, max_states, truncated ? "true" : "false", out_of_budget ? "true" : "false",
+		out_of_time ? "true" : "false", (search_pool_threads() && ((0 == threads) || ((u32)threads > search_pool_threads()))) ? search_pool_threads() : (threads ? (u32)threads : 1),
+		(num_hits && !final_states) ? "true" : "false");
+	for(u32 h = 0; h < num_hits; ++h)
+	{
+		const int b = tas_branch_new(&g.t, pos.branch);
+		bool ok = false;
+		s64 objective = 0;
+		if(b >= 0)
+		{
+			for(u32 f = 0; f < g_beam.len[h]; ++f)
+			{
+				tas_branch_set(&g.t, b, (u32)frame + f, 0, g_beam.path[h][f]);
+			}
+			tas_branch_select(&g.t, b);
+			tas_seek(&g.t, (u32)frame + g_beam.len[h], tas_engine_emu);
+			tas_expr_ctx(&g.t, &ctx, g.start);
+			objective = g_beam.has_objective ? expr_eval(&g_beam.objective_expr, &ctx) : 0;
+			ok = (!g_beam.has_cond || expr_eval(&g_beam.cond, &ctx)) && (objective == g_beam.objective[h]);
+			tas_branch_select(&g.t, pos.branch);
+			tas_branch_delete(&g.t, b);
+		}
+		jb("%s{\"index\":%u,\"frames\":%u,\"objective\":%lld,\"verified\":%s,\"interpreter_objective\":%lld,\"inputs\":", h ? "," : "", h,
+			g_beam.len[h], (long long)g_beam.objective[h], ok ? "true" : "false", (long long)objective);
+		jb_hex(g_beam.path[h], g_beam.len[h]);
+		jb("}");
+	}
+	jb("]");
+	pos_restore(pos);
+	jb_where();
+	return true;
+}
+
+static bool cmd_beam_apply(void)
+{
+	s64 index;
+	if(!num("index", 0, 0, BEAM_MAX_HITS - 1, &index))
+	{
+		return false;
+	}
+	if(!g_beam.have || ((u32)index >= g_beam.num_hits))
+	{
+		return fail("no such beam result");
+	}
+	if(!g.t.br[g_beam.branch].used)
+	{
+		return fail("the branch the beam search started from is gone");
+	}
+	const int b = tas_branch_new(&g.t, g_beam.branch);
+	if(b < 0)
+	{
+		return fail("no free branch");
+	}
+	for(u32 f = 0; f < g_beam.len[index]; ++f)
+	{
+		tas_branch_set(&g.t, b, g_beam.start_frame + f, 0, g_beam.path[index][f]);
+	}
+	jb("{\"ok\":true,\"new_branch\":%d,\"start_frame\":%u,\"hit_frame\":%u", b, g_beam.start_frame, g_beam.start_frame + g_beam.len[index]);
+	jb_where();
+	return true;
+}
+
+// ---------------------------------------------------------------------------------------
+// Commands: glitch hunting
+// ---------------------------------------------------------------------------------------
+
+#define GLITCH_KEEP 16
+
+typedef struct glitch_trial
+{
+	u64 seed;
+	u64 signature;
+	u32 score;
+	u32 novel;			// RAM addresses holding a value the baseline never had there
+	u32 first_frame;	// frames after the start of the first anomaly
+	bool odd_pc;		// stood somewhere at a frame boundary where the baseline never did
+	bool deep_stack;
+}
+glitch_trial_t;
+
+static struct
+{
+	u8 cov[PNES_DEBUG_COVERAGE_SIZE];
+	u8 pcs[0x10000];
+	u8 lo[0x800], hi[0x800];
+	u8 min_sp;
+}
+g_base;
+
+static u64 g_glitch_rng;
+
+static u32 glitch_rnd(void)
+{
+	g_glitch_rng ^= g_glitch_rng << 13;
+	g_glitch_rng ^= g_glitch_rng >> 7;
+	g_glitch_rng ^= g_glitch_rng << 17;
+	return (u32)(g_glitch_rng >> 16);
+}
+
+// The inputs of trial `seed`: random inputs, each held for 1 to `hold` frames.
+static void glitch_inputs(u64 seed, u8 *out, u32 frames, const u8 *alphabet, u32 num_inputs, u32 hold)
+{
+	g_glitch_rng = (seed * 0x9E3779B97F4A7C15ULL) | 1;
+	for(u32 i = 0; i < 4; ++i)
+	{
+		glitch_rnd();
+	}
+	for(u32 f = 0; f < frames; )
+	{
+		const u8 input = alphabet[glitch_rnd() % num_inputs];
+		const u32 n = 1 + (glitch_rnd() % hold);
+		for(u32 k = 0; (k < n) && (f < frames); ++k)
+		{
+			out[f++] = input;
+		}
+	}
+}
+
+static void base_observe(void)
+{
+	for(u32 a = 0; a < 0x800; ++a)
+	{
+		const u8 v = pnes->ram[a];
+		g_base.lo[a] = (v < g_base.lo[a]) ? v : g_base.lo[a];
+		g_base.hi[a] = (v > g_base.hi[a]) ? v : g_base.hi[a];
+	}
+	g_base.pcs[pnes->pc] = 1;
+	g_base.min_sp = (pnes->sp < g_base.min_sp) ? pnes->sp : g_base.min_sp;
+}
+
+// Marks the RAM addresses that hold a value outside the baseline's range (not the stack page).
+static pnes_inline u32 novel_ram(u8 *seen)
+{
+	u32 n = 0;
+	for(u32 a = 0; a < 0x800; ++a)
+	{
+		const u8 v = pnes->ram[a];
+		if(((v < g_base.lo[a]) || (v > g_base.hi[a])) && !seen[a] && ((a < 0x100) || (a >= 0x200)))
+		{
+			seen[a] = 1;
+			++n;
+		}
+	}
+	return n;
+}
+
+static int trial_better(const glitch_trial_t *a, const glitch_trial_t *b)
+{
+	if(a->score != b->score)
+	{
+		return a->score > b->score;
+	}
+	return a->seed < b->seed;
+}
+
+//
+// Throw random input at the game from a frame and look for behaviour the baseline (a stretch
+// of the branch, run on the interpreter) never shows: RAM values outside the range each
+// address ever had, a frame ending somewhere new, a deeper stack. The oddest trials are then
+// replayed on the interpreter with coverage: code the baseline never ran, execution outside ROM.
+//
+static bool cmd_glitch(void)
+{
+	static expr_t prune;
+	static u8 seen[0x800], cov[PNES_DEBUG_COVERAGE_SIZE];
+	s64 frame, frames, trials, hold, seed, base_from, base_to, budget;
+	u8 alphabet[BEAM_MAX_INPUTS];
+	u32 num_inputs = 0;
+	bool has_prune = false;
+	const char *text;
+
+	if(!need_loaded() || !num("frame", g.t.frame, 0, 100000000, &frame) || !num("frames", 120, 1, BEAM_MAX_DEPTH, &frames)
+		|| !num("trials", 2000, 1, 10000000, &trials) || !num("hold", 8, 1, 600, &hold) || !num("seed", 1, 0, (s64)1 << 40, &seed)
+		|| !num("base_from", -1, 0, 100000000, &base_from) || !num("base_to", -1, 0, 100000000, &base_to)
+		|| !num("budget", 3000000, 1000, 200000000, &budget))
+	{
+		return false;
+	}
+
+	text = arg("inputs");
+	for(const char *p = text ? text : ""; *p; )
+	{
+		if((hexval(p[0]) < 0) || (hexval(p[1]) < 0) || (p[2] && (',' != p[2])) || (num_inputs == BEAM_MAX_INPUTS))
+		{
+			return fail("inputs must be hex,hex,... (at most %d)", BEAM_MAX_INPUTS);
+		}
+		alphabet[num_inputs++] = (u8)((hexval(p[0]) << 4) | hexval(p[1]));
+		p += p[2] ? 3 : 2;
+	}
+	if(0 == num_inputs)
+	{
+		return fail("inputs is required");
+	}
+	if((NULL != (text = arg("prune"))) && !(has_prune = parse_arg_expr(&prune, "prune", text)))
+	{
+		return false;
+	}
+
+	const u32 length = g.t.br[g.t.cur].num_frames;
+	if(base_from < 0)
+	{
+		base_from = (frame > 3000) ? (frame - 3000) : 0;
+	}
+	if(base_to < 0)
+	{
+		base_to = frame + frames + 3000;
+		base_to = ((base_to > (s64)length) && ((s64)length > base_from)) ? (s64)length : base_to;
+	}
+	if((base_to <= base_from) || ((base_to - base_from) > 200000))
+	{
+		return fail("the baseline is base_from to base_to (not included), at most 200000 frames");
+	}
+
+	const pos_t pos = pos_save();
+	pnes_debug_result_t r;
+
+	// Baseline: what normal looks like.
+	memset(&g_base, 0, sizeof(g_base));
+	memset(g_base.lo, 0xFF, sizeof(g_base.lo));
+	g_base.min_sp = 0xFF;
+	g.t.pure = false;
+	tas_seek(&g.t, (u32)base_from, tas_engine_emu);
+	base_observe();
+	pnes_debug_set_coverage(g_base.cov);
+	while((s64)g.t.frame < base_to)
+	{
+		tas_step(&g.t, ~(u64)0, true, &r);
+		if(r.frame_ended)
+		{
+			base_observe();
+		}
+	}
+	pnes_debug_set_coverage(NULL);
+
+	tas_seek(&g.t, (u32)frame, tas_engine_emu);
+	pnes_snapshot_save(g.start);
+	g.have_search = false;
+	const u32 start_lag = pnes->lag_frames;
+
+	// Trials on the JIT.
+	glitch_trial_t keep[GLITCH_KEEP];
+	u32 num_keep = 0;
+	u64 emulated = 0, odd = 0;
+	s64 done = 0;
+	u8 *path = malloc((size_t)frames);
+	expr_ctx_t ctx;
+	ctx.state = pnes;
+	ctx.prev = g.start->data;
+
+	for(; (done < trials) && ((emulated + (u64)frames) <= (u64)budget); ++done)
+	{
+		glitch_trial_t t;
+		memset(&t, 0, sizeof(t));
+		t.seed = (u64)seed + (u64)done;
+		t.signature = 0xcbf29ce484222325ULL;
+		glitch_inputs(t.seed, path, (u32)frames, alphabet, num_inputs, (u32)hold);
+
+		memset(seen, 0, sizeof(seen));
+		pnes_snapshot_load(g.start);
+		pnes->lag_frames = start_lag;
+
+		for(u32 f = 0; f < (u32)frames; ++f)
+		{
+			const u8 pad1 = tas_branch_get(&g.t, pos.branch, (u32)frame + f, 1);
+			pnes_set_input(0, path[f]);
+			pnes_set_input(1, pad1);
+			pnes_jit_run_frame();
+			++emulated;
+
+			if(has_prune)
+			{
+				ctx.frame = frame + f + 1;
+				ctx.lag = pnes->lag_frames;
+				ctx.input[0] = path[f];
+				ctx.input[1] = pad1;
+				if(expr_eval(&prune, &ctx))
+				{
+					break;
+				}
+			}
+
+			const u32 n = novel_ram(seen);
+			const bool odd_pc = !g_base.pcs[pnes->pc];
+			const bool deep = (pnes->sp < g_base.min_sp);
+			if((n || odd_pc || deep) && !t.score)
+			{
+				t.first_frame = f + 1;
+			}
+			t.novel += n;
+			t.odd_pc = t.odd_pc || odd_pc;
+			t.deep_stack = t.deep_stack || deep;
+			t.score = t.novel + (t.odd_pc ? 1000 : 0) + (t.deep_stack ? 100 : 0);
+		}
+
+		if(0 == t.score)
+		{
+			continue;
+		}
+		++odd;
+		for(u32 a = 0; a < 0x800; ++a)
+		{
+			if(seen[a])
+			{
+				t.signature = (t.signature ^ a) * 0x100000001b3ULL;
+			}
+		}
+		t.signature ^= (t.odd_pc ? 1 : 0) | (t.deep_stack ? 2 : 0);
+
+		// One per kind of anomaly, the highest scores.
+		bool dup = false;
+		u32 worst = 0;
+		for(u32 i = 0; i < num_keep; ++i)
+		{
+			if(keep[i].signature == t.signature)
+			{
+				dup = true;
+				if(trial_better(&t, keep + i) || (t.first_frame < keep[i].first_frame))
+				{
+					keep[i] = t;
+				}
+				break;
+			}
+			if(trial_better(keep + worst, keep + i))
+			{
+				worst = i;
+			}
+		}
+		if(!dup)
+		{
+			if(num_keep < GLITCH_KEEP)
+			{
+				keep[num_keep++] = t;
+			}
+			else if(trial_better(&t, keep + worst))
+			{
+				keep[worst] = t;
+			}
+		}
+	}
+
+	// Replay the keepers on the interpreter with coverage.
+	typedef struct confirmed
+	{
+		glitch_trial_t t;
+		u32 new_code, ram_exec, novel;
+		u16 first_new;
+		int first_new_bank;
+		u16 novel_addr[8];
+		u8 novel_val[8];
+	}
+	confirmed_t;
+	confirmed_t conf[GLITCH_KEEP];
+
+	for(u32 i = 0; i < num_keep; ++i)
+	{
+		confirmed_t *c = conf + i;
+		memset(c, 0, sizeof(*c));
+		c->t = keep[i];
+		glitch_inputs(c->t.seed, path, (u32)frames, alphabet, num_inputs, (u32)hold);
+
+		const int b = tas_branch_new(&g.t, pos.branch);
+		if(b < 0)
+		{
+			continue;
+		}
+		for(u32 f = 0; f < (u32)frames; ++f)
+		{
+			tas_branch_set(&g.t, b, (u32)frame + f, 0, path[f]);
+		}
+		tas_branch_select(&g.t, b);
+		tas_seek(&g.t, (u32)frame, tas_engine_emu);
+
+		memset(cov, 0, sizeof(cov));
+		memset(seen, 0, sizeof(seen));
+		pnes_debug_set_coverage(cov);
+		while(g.t.frame < ((u32)frame + (u32)frames))
+		{
+			tas_step(&g.t, ~(u64)0, true, &r);
+			if(!r.frame_ended)
+			{
+				continue;
+			}
+			for(u32 a = 0; a < 0x800; ++a)
+			{
+				const u8 v = pnes->ram[a];
+				if(((v < g_base.lo[a]) || (v > g_base.hi[a])) && !seen[a] && ((a < 0x100) || (a >= 0x200)))
+				{
+					seen[a] = 1;
+					if(c->novel < 8)
+					{
+						c->novel_addr[c->novel] = (u16)a;
+						c->novel_val[c->novel] = v;
+					}
+					++c->novel;
+				}
+			}
+		}
+		pnes_debug_set_coverage(NULL);
+
+		for(u32 a = 0; a < PNES_DEBUG_COVERAGE_SIZE; ++a)
+		{
+			if(cov[a] && !g_base.cov[a])
+			{
+				if(!c->new_code)
+				{
+					const u8 bank = pnes_debug_coverage_bank(a);
+					c->first_new = pnes_debug_coverage_addr(a, cov[a]);
+					c->first_new_bank = (PNES_DEBUG_NO_BANK == bank) ? -1 : bank;
+				}
+				++c->new_code;
+				c->ram_exec += (a < ROM_BASE);
+			}
+		}
+
+		tas_branch_select(&g.t, pos.branch);
+		tas_branch_delete(&g.t, b);
+	}
+
+	// Most interesting first: running outside ROM, then new code, then odd values.
+	for(u32 i = 1; i < num_keep; ++i)
+	{
+		const confirmed_t c = conf[i];
+		u32 j = i;
+		#define RANK(x) (((u64)((x).ram_exec ? 1 : 0) << 60) | ((u64)(x).new_code << 24) | (x).novel)
+		for(; (j > 0) && ((RANK(c) > RANK(conf[j - 1])) || ((RANK(c) == RANK(conf[j - 1])) && (c.t.seed < conf[j - 1].t.seed))); --j)
+		{
+			conf[j] = conf[j - 1];
+		}
+		#undef RANK
+		conf[j] = c;
+	}
+
+	// Results share the beam search's slots, so beam_apply applies them.
+	g_beam.have = true;
+	g_beam.num_hits = num_keep;
+	g_beam.branch = pos.branch;
+	g_beam.start_frame = (u32)frame;
+
+	jb("{\"ok\":true,\"start_frame\":%lld,\"trial_frames\":%lld,\"trials\":%lld,\"odd_trials\":%llu,\"emulated\":%llu,\"base_from\":%lld,\"base_to\":%lld,\"results\":[",
+		(long long)frame, (long long)frames, (long long)done, (unsigned long long)odd, (unsigned long long)emulated, (long long)base_from, (long long)base_to);
+	for(u32 i = 0; i < num_keep; ++i)
+	{
+		const confirmed_t *c = conf + i;
+		g_beam.path[i] = realloc(g_beam.path[i], (size_t)frames);
+		g_beam.len[i] = (u32)frames;
+		g_beam.objective[i] = 0;
+		glitch_inputs(c->t.seed, g_beam.path[i], (u32)frames, alphabet, num_inputs, (u32)hold);
+
+		jb("%s{\"index\":%u,\"seed\":%llu,\"first_frame\":%lld,\"jit_novel\":%u,\"odd_pc\":%s,\"deep_stack\":%s,\"novel\":%u,\"new_code\":%u,\"first_new\":%u,\"first_new_bank\":%d,\"ram_exec\":%u,\"confirmed\":%s,\"addrs\":[",
+			i ? "," : "", i, (unsigned long long)c->t.seed, (long long)(frame + c->t.first_frame), c->t.novel,
+			c->t.odd_pc ? "true" : "false", c->t.deep_stack ? "true" : "false", c->novel, c->new_code, c->first_new, c->first_new_bank, c->ram_exec,
+			(c->novel || c->new_code) ? "true" : "false");
+		for(u32 k = 0; (k < c->novel) && (k < 8); ++k)
+		{
+			jb("%s[%u,%u,%u,%u]", k ? "," : "", c->novel_addr[k], c->novel_val[k], g_base.lo[c->novel_addr[k]], g_base.hi[c->novel_addr[k]]);
+		}
+		jb("],\"inputs\":");
+		jb_hex(g_beam.path[i], (size_t)frames);
+		jb("}");
+	}
+	jb("]");
+
+	free(path);
+	pos_restore(pos);
+	jb_where();
+	return true;
+}
+
+// ---------------------------------------------------------------------------------------
+
+static const struct
+{
+	const char *name;
+	bool (*fn)(void);
+}
+g_commands[] =
+{
+	{ "load", cmd_load }, { "status", cmd_status }, { "seek", cmd_seek }, { "run", cmd_run },
+	{ "step", cmd_step }, { "until", cmd_until }, { "ram", cmd_ram }, { "state", cmd_state },
+	{ "disasm", cmd_disasm }, { "inputs", cmd_inputs },
+	{ "watch_add", cmd_watch_add }, { "watch_remove", cmd_watch_remove }, { "watch_list", cmd_watch_list },
+	{ "branch_new", cmd_branch_new }, { "branch_select", cmd_branch_select }, { "branch_set", cmd_branch_set },
+	{ "branch_list", cmd_branch_list }, { "branch_delete", cmd_branch_delete }, { "export", cmd_export },
+	{ "series", cmd_series }, { "screenshot", cmd_screenshot },
+	{ "search_estimate", cmd_search_estimate }, { "search_start", cmd_search_start }, { "search_status", cmd_search_status },
+	{ "search_cancel", cmd_search_cancel }, { "search_results", cmd_search_results }, { "search_apply", cmd_search_apply },
+	{ "poke", cmd_poke }, { "coverage", cmd_coverage }, { "beam", cmd_beam }, { "beam_apply", cmd_beam_apply }, { "glitch", cmd_glitch },
+};
+
+int main(void)
+{
+	char *line = NULL;
+	size_t cap = 0;
+
+	// Keep stdout for replies only: anything the library prints goes to stderr.
+	const int out_fd = dup(STDOUT_FILENO);
+	if((out_fd < 0) || (dup2(STDERR_FILENO, STDOUT_FILENO) < 0) || (NULL == (g.out = fdopen(out_fd, "w"))))
+	{
+		return 1;
+	}
+
+	if(!pnes_initialize(NULL, NULL))
+	{
+		fprintf(stderr, "pnes_initialize failed.\n");
+		return 1;
+	}
+	pnes_set_end_of_frame_callback(on_end_of_frame, NULL);
+	g.start = pnes_snapshot_create();
+	g.scratch = pnes_snapshot_create();
+
+	while(getline(&line, &cap, stdin) > 0)
+	{
+		const char *cmd = parse_line(line);
+		bool known = false;
+
+		g_len = 0;
+		if(!cmd)
+		{
+			fail("malformed request");
+		}
+		else if(0 == strcmp(cmd, "quit"))
+		{
+			break;
+		}
+		else
+		{
+			for(u32 i = 0; i < pnes_countof(g_commands); ++i)
+			{
+				if(0 == strcmp(cmd, g_commands[i].name))
+				{
+					known = true;
+					g_commands[i].fn();
+					break;
+				}
+			}
+			if(!known)
+			{
+				fail("unknown command '%s'", cmd);
+			}
+		}
+
+		jb("}");
+		fprintf(g.out, "%s\n", g_buf);
+		fflush(g.out);
+	}
+
+	search_pool_stop();
+	free(line);
+	return 0;
+}

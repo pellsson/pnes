@@ -7,5 +7,5 @@ bin
 *.d
 obj/
 .claude/settings.local.json
-smb.nes
+*.nes
 /pnes-v*.exe

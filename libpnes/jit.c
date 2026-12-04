@@ -179,14 +179,77 @@ static void set_dirty_cv(il_cpustate_t *cs)
 
 #define DEFAULT_NUM_INSTR 8 
 
+static void insert_instruction(block_t **block, u32 index, il_op_t op,
+	il_oper_type_t dst_type, u32 dst, il_oper_type_t src_type, u32 src,
+	u16 org_addr, const il_cpustate_t *cs);
+
 static block_t *create_block(u16 addr)
 {
 	block_t *b = malloc(sizeof(*b) + sizeof(b->instr[0]) * DEFAULT_NUM_INSTR);
 	memset(b, 0, sizeof(*b));
 	b->alloc_instr = DEFAULT_NUM_INSTR;
-	b->bank_id = pnes->addr_to_bank_id[addr >> PAGE_SHIFT];
+	b->bank_id = JIT_FIXED_BANK;
 	b->addr = addr;
 	return b;
+}
+
+//
+// Bank dependence while decoding. Touching a switchable page (code bytes, a baked read
+// operand, a vector) makes the block a variant for the bank mapped there now. A pure block
+// that has written a mapper register may not touch one after it (the bank may have changed):
+// the touch is refused and the block is cut in front of the instruction.
+//
+static bool block_touch(block_t *b, u16 addr)
+{
+	if(!pnes_addr_is_banked(addr))
+	{
+		return true;
+	}
+	if(b->switched)
+	{
+		return false;
+	}
+	b->bank_dep = 1;
+	return true;
+}
+
+// Decoding may go on at addr (inlined JMP/JSR, folded or forward Bcc): the touch happens there.
+static bool block_can_follow(const block_t *b, u16 addr)
+{
+	return pnes_addr_is_jit_rom(addr) && !(b->switched && pnes_addr_is_banked(addr));
+}
+
+// Pages a read operand bakes: the base and, indexed, the one at base + $FF.
+static bool block_touch_operand(block_t *b, const decode_t *d)
+{
+	const u32 last = (u32)d->operand.as_u16 + 0xFF;
+	switch(d->op->oper)
+	{
+		case oper_abs:
+			return block_touch(b, d->operand.as_u16);
+		case oper_abs_x:
+		case oper_abs_y:
+			return block_touch(b, d->operand.as_u16) && ((last > 0xFFFF) || block_touch(b, (u16)last));
+		default:
+			return true;
+	}
+}
+
+static bool is_store(mnem_t m)
+{
+	return (mnem_sta == m) || (mnem_stx == m) || (mnem_sty == m);
+}
+
+static bool is_rmw(mnem_t m)
+{
+	return (mnem_inc == m) || (mnem_dec == m) || (mnem_asl == m) || (mnem_lsr == m) || (mnem_rol == m) || (mnem_ror == m);
+}
+
+// Ends the block with a dispatch to target that is never chained (the bank decides what runs there).
+static void add_unchained_end(block_t **b, u16 target, u16 org_addr, const il_cpustate_t *cs)
+{
+	insert_instruction(b, (*b)->num_instr, op_jmpend, il_oper_jmp, target, il_oper_none, 0, org_addr, cs);
+	(*b)->instr[(*b)->num_instr - 1].flags |= JIT_IFLAG_NO_CHAIN | JIT_IFLAG_COMPOSITE;
 }
 
 static block_t *ensure_free_instruction(block_t **block)
@@ -554,9 +617,16 @@ static void add_shift_instruction(block_t **b, il_cpustate_t *cs, const decode_t
 			pnes_fatal("shift instruction broken to shit\n");
 	}
 
-	if((oper_acc == d->op->oper)
-	&& (il_regstate_const == a->state)
-	&& (il_regstate_const == c->state))
+	//
+	// Shifting a known accumulator. ASL/LSR do not read the carry, so the result is known
+	// either way; ROL/ROR need a known carry too. In every other case the accumulator is
+	// no longer the constant it was.
+	//
+	const bool acc = (oper_acc == d->op->oper);
+	const bool a_known = acc && (il_regstate_const == a->state);
+	const bool reads_c = (op_rol == opcode) || (op_ror == opcode);
+
+	if(a_known && (!reads_c || (il_regstate_const == c->state)))
 	{
 		if(op_asl == opcode)
 		{
@@ -580,10 +650,15 @@ static void add_shift_instruction(block_t **b, il_cpustate_t *cs, const decode_t
 			c->value = a->value & 0x01;
 			a->value = (a->value >> 1) | (c_old << 7);
 		}
+		c->state = il_regstate_const;
 		set_const_nz(cs, a->value);
 	}
 	else
 	{
+		if(acc)
+		{
+			a->state = il_regstate_dirty;
+		}
 		set_dirty_nz(cs);
 		c->state = il_regstate_dirty;
 	}
@@ -612,15 +687,19 @@ static bool add_jmp_instruction(block_t **b, u16 *inline_addr, il_cpustate_t *cs
 		return true;
 	}
 
-	if(PAGE_FLAG_FIXED == (pnes_page(d->operand.as_u16).flags & (PAGE_FLAG_FIXED | PAGE_FLAG_IO_READ | PAGE_FLAG_VOLATILE)))
+	if(block_can_follow(*b, target))
 	{
 		pnes_logf("Inline'ing JMP\n");
-		*inline_addr = d->operand.as_u16;
+		*inline_addr = target;
 		return false;
 	}
 
 	pnes_logf("Cant inline JMP - Target flags are too volatile...\n");
-	add_instruction(b, op_jmpend, il_oper_jmp, d->operand.as_u16, il_oper_none, 0, d, cs);
+	add_instruction(b, op_jmpend, il_oper_jmp, target, il_oper_none, 0, d, cs);
+	if(pnes_addr_is_banked(target))
+	{
+		(*b)->instr[(*b)->num_instr - 1].flags |= JIT_IFLAG_NO_CHAIN; // what is there depends on the bank
+	}
 	return true;
 }
 
@@ -846,7 +925,9 @@ static void optimize_block(block_t *b, const graph_t *g, u16 gctx)
 		}
 	}
 
-	const u8 live_out = block_live_out(b, g, gctx);
+	// Exact timing: every flag is stored where the code can be left, so that the state is the
+	// interpreter's bit for bit (dead flags too: an NMI pushes them).
+	const u8 live_out = pnes->jit_exact_timing ? FLAGS_NVZC : block_live_out(b, g, gctx);
 
 	bool changed;
 	do
@@ -888,6 +969,11 @@ static void optimize_block(block_t *b, const graph_t *g, u16 gctx)
 			if(it->flags & JIT_IFLAG_LOOP_HEAD)
 			{
 				need |= live;
+			}
+			if(pnes->jit_exact_timing && (op_ccycles == it->operation))
+			{
+				live |= FLAGS_NVZC;
+				need |= FLAGS_NVZC;
 			}
 
 			if((live_in[i] != live) || (need_in[i] != need))
@@ -967,15 +1053,49 @@ static bool has_internal_branches(const block_t *b)
 	return false;
 }
 
+//
+// Exact timing: does the instruction touch an IO register (absolute or indexed absolute)?
+// Its handler may read the clock or move it ($2002 sprite 0 fast-forward, $4014 DMA), so the
+// segment ends after it and the next one checks the budget again.
+//
+static bool touches_io(const instruction_t *p)
+{
+	if(!p->org_op)
+	{
+		return false;
+	}
+	switch(p->org_op->oper)
+	{
+		case oper_abs: case oper_abs_x: case oper_abs_y: break;
+		default: return false;
+	}
+	const u16 addr = pnes_read_u16((u16)(p->org_addr + 1));
+	return (addr >= 0x1F00) && (addr < 0x4020);
+}
+
+static bool exact_segment_start(const block_t *b, u32 n)
+{
+	if(!pnes->jit_exact_timing || (0 == n) || (b->instr[n].flags & JIT_IFLAG_COMPOSITE))
+	{
+		return false;
+	}
+	const instruction_t *prev = b->instr + (n - 1);
+	return ((prev->org_addr != b->instr[n].org_addr) || (prev->ctx != b->instr[n].ctx)) && touches_io(prev);
+}
+
 static u32 add_next_cycles_op(block_t **block, u32 index)
 {
 	il_cpustate_t cs;
 	block_t *b = *block;
 	const instruction_t *org = (b->instr + index);
-	u32 cycles = org->org_op->cycles;
+	u32 cycles = (org->flags & JIT_IFLAG_COMPOSITE) ? 0 : (org->org_op->cycles + jit_branch_penalty(org));
+	// Exact timing: the most the segment can cost on top of what it is charged (page crossings).
+	u32 slack = jit_page_cross_site(org) ? 1 : 0;
 
-	// Block entries and loop heads check the budget, forward branch targets only start a new segment.
-	il_op_t op = ((0 == index) || (org->flags & JIT_IFLAG_LOOP_HEAD))
+	// Block entries and loop heads check the budget, forward branch targets only start a new
+	// segment. With exact timing every segment checks: the frame must end on the instruction
+	// the interpreter ends it on.
+	il_op_t op = ((0 == index) || (org->flags & JIT_IFLAG_LOOP_HEAD) || pnes->jit_exact_timing)
 		? op_ccycles
 		: op_cycles;
 
@@ -990,6 +1110,15 @@ static u32 add_next_cycles_op(block_t **block, u32 index)
 		set_dirty_cv(&cs);
 	}
 
+	// A segment that starts with a branch is that branch alone: what follows it is not run
+	// when it is taken.
+	if(op_jcc == org->operation)
+	{
+		insert_instruction(block, index, op, il_oper_clocks,
+			cycles, il_oper_none, slack, org->org_addr, &cs);
+		return (index + 2); // skip inserted, skip jcc.
+	}
+
 	for(u32 n = (index + 1); n < b->num_instr; ++n)
 	{
 		const instruction_t *next = (b->instr + n);
@@ -999,25 +1128,26 @@ static u32 add_next_cycles_op(block_t **block, u32 index)
 			continue;
 		}
 
-		if(next->flags & JIT_IFLAG_BRANCH_TARGET)
+		if((next->flags & JIT_IFLAG_BRANCH_TARGET) || exact_segment_start(b, n))
 		{
 			insert_instruction(block, index, op, il_oper_clocks,
-				cycles, il_oper_none, 0, org->org_addr, &cs);
+				cycles, il_oper_none, slack, org->org_addr, &cs);
 			return (n + 1);
 		}
 
-		cycles += next->org_op->cycles;
+		cycles += next->org_op->cycles + jit_branch_penalty(next);
+		slack += jit_page_cross_site(next) ? 1 : 0;
 
 		if(op_jcc == next->operation)
 		{
 			insert_instruction(block, index, op, il_oper_clocks,
-				cycles, il_oper_none, 0, org->org_addr, &cs);
+				cycles, il_oper_none, slack, org->org_addr, &cs);
 			return (n + 2); // skip inserted, skip jcc.
 		}
 	}
 
 	insert_instruction(block, index, op, il_oper_clocks,
-		cycles, il_oper_none, 0, org->org_addr, &cs); // cs fucked.
+		cycles, il_oper_none, slack, org->org_addr, &cs); // cs fucked.
 	return 0;
 }
 
@@ -1033,7 +1163,7 @@ static void insert_cycle_counts(block_t **block)
 		//
 		// Does the block branch internally? If not, just subtract everything at the top.
 		//
-		if(!has_internal_branches(b))
+		if(!has_internal_branches(b) && !pnes->jit_exact_timing)
 		{
 			u32 cycles = 0;
 			il_cpustate_t cs;
@@ -1045,7 +1175,7 @@ static void insert_cycle_counts(block_t **block)
 				{
 					continue;
 				}
-				cycles += b->instr[i].org_op->cycles;
+				cycles += b->instr[i].org_op->cycles + jit_branch_penalty(b->instr + i);
 			}
 
 			insert_instruction(block, 0, op_ccycles, il_oper_clocks, cycles, il_oper_none, 0,
@@ -1062,6 +1192,60 @@ static void insert_cycle_counts(block_t **block)
 			break;
 		}
 	}
+
+	//
+	// Exact timing: the segments were charged for every in-block branch being taken. Give the
+	// penalty back on the fall-through path, right after the branch (under the branch's own
+	// address, so that jumps to the next instruction still land on that instruction).
+	//
+	for(u32 i = 0; i < (*block)->num_instr; ++i)
+	{
+		const instruction_t *p = (*block)->instr + i;
+		const u32 penalty = (op_jcc == p->operation) ? jit_branch_penalty(p) : 0;
+
+		if(penalty)
+		{
+			const u16 addr = p->org_addr;
+			const u16 ctx = p->ctx;
+			il_cpustate_t cs;
+			memcpy(&cs, &p->state, sizeof(cs));
+			insert_instruction(block, i + 1, op_cycles, il_oper_clocks, (u32)(0 - penalty), il_oper_none, 0, addr, &cs);
+			(*block)->instr[i + 1].ctx = ctx;
+			++i;
+		}
+	}
+
+	//
+	// Exact timing: what each instruction's segment was charged for it and what follows it.
+	// An IO handler called from the instruction gets the clock without that (begin_call).
+	//
+	s32 rem = 0;
+	for(u32 i = 0; i < (*block)->num_instr; ++i)
+	{
+		instruction_t *p = (*block)->instr + i;
+
+		p->pending = 0;
+		if(!pnes->jit_exact_timing)
+		{
+			continue;
+		}
+		if((op_ccycles == p->operation) || (op_cycles == p->operation))
+		{
+			if((s32)p->operand[0].value > 0)
+			{
+				pnes_trap_assert(0 == rem, "Segment charged more than it holds\n");
+				rem = (s32)p->operand[0].value;
+			}
+			continue;
+		}
+		p->pending = (u16)rem;
+		if(p->org_op && !(p->flags & JIT_IFLAG_COMPOSITE))
+		{
+			rem -= (s32)(p->org_op->cycles + jit_branch_penalty(p));
+			pnes_trap_assert(rem >= 0, "Segment charged less than it holds\n");
+		}
+	}
+	pnes_trap_assert(0 == rem, "Last segment charged more than it holds\n");
 }
 
 // A JSR the decoder inlined (decoding went on in the callee).
@@ -1096,17 +1280,21 @@ static u8 call_verdict(const graph_t *g, u16 gctx, u16 jsr, u16 *callee_gctx)
 
 static jit_page_t *translate_at(u16 addr)
 {
-	u16 start = addr;
-
+	const u16 start = addr;
 	jit_page_t *page = NULL;
+	bool follow_banked = true;
 
-	block_t *b = create_block(addr);
-
+	block_t *b;
+	graph_t *g;
 	il_cpustate_t cs;
+
+restart:
+	addr = start;
+	b = create_block(addr);
 	memset(&cs, 0, sizeof(cs));
 
 	// Region graph of the entry: which inlined calls collapse, and the flags live at the exits.
-	graph_t *g = graph_build(start, NULL);
+	g = graph_build_ex(start, NULL, follow_banked);
 
 	// Inlined JSRs the decoder is inside of, innermost last.
 	inline_call_t calls[JIT_MAX_INLINE_DEPTH];
@@ -1148,9 +1336,15 @@ static jit_page_t *translate_at(u16 addr)
 		}
 
 		//
-		// TODO XXX : Make sure the instruction starts and end in the same bank
+		// Switchable pages the instruction bakes: its own bytes and a read operand. Refused
+		// (fixed code after a mapper write): the block is cut in front of it.
 		//
-		// printf("%04X: %s\n", d.addr.addr, decode_get_disasm(&d));
+		const bool reads_operand = !is_store(d.op->mnem) && (mnem_jmp != d.op->mnem) && (mnem_jsr != d.op->mnem);
+		if(!block_touch(b, addr) || !block_touch(b, (u16)(addr + d.size - 1))
+		|| (reads_operand && !block_touch_operand(b, &d)))
+		{
+			goto cut_before;
+		}
 
 		switch(d.op->mnem)
 		{
@@ -1224,11 +1418,16 @@ static jit_page_t *translate_at(u16 addr)
 					else if(!add_jmp_instruction(&b, &addr, &cs, &d))
 					{
 						pnes_logf("Inlining unconditional jump => 0x%08X\n", addr);
+						add_nop_instruction(&b, &cs, &d); // no code, but the jump takes its 3 cycles
 						continue;
 					}
 				}
 				else if(oper_ind == d.op->oper)
 				{
+					if(!block_touch(b, d.operand.as_u16) || !block_touch(b, (u16)(d.operand.as_u16 + 1)))
+					{
+						goto cut_before;
+					}
 					add_instruction(&b, op_jmpend, il_oper_jmp_ind, d.operand.as_u16, il_oper_none, 0, &d, &cs);
 				}
 				else
@@ -1258,6 +1457,10 @@ static jit_page_t *translate_at(u16 addr)
 				if((num_calls >= JIT_MAX_INLINE_DEPTH) || (b->num_instr >= JIT_MAX_INLINE_INSTRS))
 				{
 					add_instruction(&b, op_jmpend, il_oper_jmp, d.operand.as_u16, il_oper_none, 0, &d, &cs);
+					if(pnes_addr_is_banked(d.operand.as_u16))
+					{
+						set_flags_on_last(b, JIT_IFLAG_NO_CHAIN);
+					}
 				}
 				else if(!add_jmp_instruction(&b, &addr, &cs, &d))
 				{
@@ -1296,12 +1499,15 @@ static jit_page_t *translate_at(u16 addr)
 			case mnem_brk:
 			{
 				u16 brk_addr;
-				if(!pnes_page_is_simple_r(addr))
+				if(pnes_page(0xFFFE).flags & PAGE_FLAG_IO_READ)
 				{
 					pnes_fatal("Solve. Emulate only????");
 				}
-
-				pnes_logf("BRK is BRKen. Needs to honor banking. It doesnt.");
+				// The vector is baked: in a switchable page it makes the block that bank's.
+				if(!block_touch(b, 0xFFFE) || !block_touch(b, 0xFFFF))
+				{
+					goto cut_before;
+				}
 				brk_addr = pnes_read_u16(0xFFFE);
 				// BRK actually increments by 2.
 				add_instruction(&b, op_push, il_oper_none, 0, il_oper_imm, (addr + 2) >> 8, &d, &cs);
@@ -1359,11 +1565,11 @@ static jit_page_t *translate_at(u16 addr)
 						add_instruction_with_flags(&b, op_nop, il_oper_none, 0, il_oper_none, 0, &d, &cs, JIT_IFLAG_FOLDED);
 						break;
 					}
-					if((1 == outcome)
-					&& (PAGE_FLAG_FIXED == (pnes_page(target).flags & (PAGE_FLAG_FIXED | PAGE_FLAG_IO_READ | PAGE_FLAG_VOLATILE))))
+					if((1 == outcome) && block_can_follow(b, target))
 					{
 						pnes_logf("Folding always taken Bcc at $%04X -> $%04X\n", d.addr.addr, target);
-						add_instruction_with_flags(&b, op_nop, il_oper_none, 0, il_oper_none, 0, &d, &cs, JIT_IFLAG_FOLDED);
+						// The target stays in operand 0: jit_branch_penalty charges the taken branch.
+						add_instruction_with_flags(&b, op_nop, il_oper_jmp, target, il_oper_none, 0, &d, &cs, JIT_IFLAG_FOLDED);
 						addr = target;
 						continue;
 					}
@@ -1372,7 +1578,7 @@ static jit_page_t *translate_at(u16 addr)
 				// Forward branch: keep decoding the fall-through, the target becomes a merge point.
 				// If it is never reached the block is cut back to end here (end_of_block).
 				//
-				if(!to && (target > d.addr.addr) && (num_fwd < JIT_MAX_FWD_BRANCHES) && pnes_addr_is_jit_rom(target))
+				if(!to && (target > d.addr.addr) && (num_fwd < JIT_MAX_FWD_BRANCHES) && block_can_follow(b, target))
 				{
 					fwd_pending[num_fwd].addr = target;
 					fwd_pending[num_fwd].ctx = b->cur_ctx;
@@ -1391,9 +1597,48 @@ static jit_page_t *translate_at(u16 addr)
 				exit(123);
 		}
 
+		//
+		// Mapper write (store / RMW into ROM). A bank variant must not go on, the bank may
+		// have changed: it ends after the write, unchained. Pure code goes on, but may not
+		// touch a switchable page after it (block_touch).
+		//
+		if((is_store(d.op->mnem) || is_rmw(d.op->mnem))
+		&& ((oper_abs == d.op->oper) || (oper_abs_x == d.op->oper) || (oper_abs_y == d.op->oper))
+		&& (d.operand.as_u16 >= ROM_BASE))
+		{
+			if(b->bank_dep)
+			{
+				add_unchained_end(&b, (u16)(addr + d.size), d.addr.addr, &cs);
+				goto end_of_block;
+			}
+			b->switched = 1;
+		}
+
 		addr += (u16)d.size;
+		continue;
+
+cut_before:
+		pnes_trap_assert(b->num_instr > 0, "Cut an empty block?\n");
+		pnes_logf("Cut before banked access at $%04X\n", addr);
+		add_unchained_end(&b, addr, addr, &cs);
+		break;
 	}
 end_of_block:
+
+	//
+	// Pure code whose graph ran through a switchable bank: what it inlined and what it commits
+	// at its exits hold for this bank only. Redo it over a graph that stops at banked code so
+	// the block is valid under any bank.
+	//
+	if(!b->bank_dep && g->bank_dep && follow_banked)
+	{
+		pnes_logf("Retranslating $%04X with a bank agnostic graph\n", start);
+		follow_banked = false;
+		graph_free(g);
+		free(b);
+		goto restart;
+	}
+	b->bank_id = b->bank_dep ? jit_cur_bank() : JIT_FIXED_BANK;
 
 	//
 	// Forward branches whose target was never reached: the block ends at the first one, as a
@@ -1464,10 +1709,96 @@ cleanup:
 	return page;
 }
 
-pnes_inline static jit_page_t *get_curr_jit_page(u16 addr)
+u8 jit_cur_bank(void)
 {
-	pnes_trap_assert(addr >= ROM_BASE, "wat?");
-	return pnes->jit_pages + JIT_INDEX(addr);
+	return pnes->prg_switch_page ? pnes->addr_to_bank_id[pnes->prg_switch_page] : JIT_FIXED_BANK;
+}
+
+jit_page_t *jit_slot(u8 bank, u16 addr)
+{
+	pnes_trap_assert((addr >= ROM_BASE) && (bank < MAX_BANKS), "wat?");
+	return pnes->jit_pages + JIT_INDEX(bank, addr);
+}
+
+jit_page_t *jit_find_block(u16 addr)
+{
+	const u8 cur = jit_cur_bank();
+	jit_page_t *page;
+
+	if((JIT_FIXED_BANK != cur) && (page = jit_slot(cur, addr))->allocation)
+	{
+		return page;
+	}
+	page = jit_slot(JIT_FIXED_BANK, addr);
+	return page->allocation ? page : NULL;
+}
+
+static jit_bank_table_t *get_bank_table(void)
+{
+	if(pnes_unlikely(!pnes->jit_bank_table))
+	{
+		pnes->jit_bank_table = calloc(1, sizeof(jit_bank_table_t));
+		if(!pnes->jit_bank_table)
+		{
+			pnes_fatal("Out of mem (bank table)\n");
+		}
+	}
+	return (jit_bank_table_t *)pnes->jit_bank_table;
+}
+
+void jit_note_bank_block(u8 bank, u16 addr)
+{
+	jit_bank_list_t *l = get_bank_table()->banks + bank;
+	if(l->count == l->capacity)
+	{
+		l->capacity = l->capacity ? l->capacity * 2 : 256;
+		l->addrs = realloc(l->addrs, l->capacity * sizeof(*l->addrs));
+		if(!l->addrs)
+		{
+			pnes_fatal("Out of mem (bank list)\n");
+		}
+	}
+	l->addrs[l->count++] = addr;
+}
+
+extern void jit_not_translated(void);
+
+//
+// The bank switch, from the mapper. jit_entry[a] is the pure block at a, replaced by the
+// current bank's variant where there is one: unmap the variants of the bank that was
+// mapped, map the ones of the bank that is. Nothing is freed or retranslated.
+//
+void jit_sync_entries(void)
+{
+	const u8 cur = jit_cur_bank();
+	const u8 old = pnes->jit_entry_bank;
+
+	if(cur == old)
+	{
+		return;
+	}
+
+	jit_bank_table_t *t = get_bank_table();
+	if(old < MAX_BANKS)
+	{
+		const jit_bank_list_t *l = t->banks + old;
+		for(u32 i = 0; i < l->count; ++i)
+		{
+			const u16 a = l->addrs[i];
+			const jit_page_t *p = jit_slot(JIT_FIXED_BANK, a);
+			pnes->jit_entry[a] = p->allocation ? (void *)p->entrypoint : (void *)jit_not_translated;
+		}
+	}
+	if(JIT_FIXED_BANK != cur)
+	{
+		const jit_bank_list_t *l = t->banks + cur;
+		for(u32 i = 0; i < l->count; ++i)
+		{
+			const u16 a = l->addrs[i];
+			pnes->jit_entry[a] = jit_slot(cur, a)->entrypoint;
+		}
+	}
+	pnes->jit_entry_bank = cur;
 }
 
 typedef u32 (*jit_code_proto)(pnes_state_t *state);
@@ -1480,29 +1811,30 @@ jit_page_t *get_next_jit_page(void)
 	const page_info_t *pg = pnes->page_table + pnes_page_idx(pnes->pc);
 	if(pg->flags & (PAGE_FLAG_IO_READ | PAGE_FLAG_VOLATILE))
 	{
+		// Exact timing: code in RAM is charged like any other, the frame can end inside it.
+		const bool exact = pnes->jit_exact_timing;
 		emu_sync_to_status();
-		do
+		while((pg->flags & (PAGE_FLAG_IO_READ | PAGE_FLAG_VOLATILE)) && !(exact && (pnes->intclk <= 0)))
 		{
 			emu_step();
 			PNES_STAT(pnes_stats->interp_steps++);
 			pg = pnes->page_table + pnes_page_idx(pnes->pc);
 		}
-		while(pg->flags & (PAGE_FLAG_IO_READ | PAGE_FLAG_VOLATILE));
 		emu_sync_from_status();
+		if(pg->flags & (PAGE_FLAG_IO_READ | PAGE_FLAG_VOLATILE))
+		{
+			return NULL; // the frame is over
+		}
 	}
 
-	page = get_curr_jit_page(pnes->pc);
-	if(page->allocation)
+	if((page = jit_find_block(pnes->pc)))
 	{
 		return page;
 	}
 	return translate_at(pnes->pc);
 }
 
-extern void jit_not_translated(void);
-
-// Drop every translation and the code backing it. Called on ROM load, not on snapshot load.
-void jit_clear_all(void)
+static void reset_exec_heap(void)
 {
 	if(pnes->exec)
 	{
@@ -1515,21 +1847,48 @@ void jit_clear_all(void)
 	{
 		pnes_fatal("Unable to recreate exec heap while clearing translations.\n");
 	}
+	memset(&pnes->emitter, 0, sizeof(pnes->emitter));
+}
 
+//
+// Drop every translation. On ROM load, and from a mapper when a PRG slot changes fixedness.
+// The latter happens inside JIT code (an IO handler): the entries and slots go now, so the
+// running block exits to C at its next dispatch, and the code backing it is freed there.
+//
+void jit_clear_all(void)
+{
 	memset(pnes->jit_pages, 0, sizeof(pnes->jit_pages));
 
 	for(u32 i = 0; i < pnes_countof(pnes->jit_entry); ++i)
 	{
 		pnes->jit_entry[i] = (void *)jit_not_translated;
 	}
+	pnes->jit_entry_bank = 0xFF;
 
 	if(pnes->jit_patch_table)
 	{
+		free(((jit_patch_list_t *)pnes->jit_patch_table)->entries);
 		free(pnes->jit_patch_table);
 		pnes->jit_patch_table = NULL;
 	}
 
-	memset(&pnes->emitter, 0, sizeof(pnes->emitter));
+	if(pnes->jit_bank_table)
+	{
+		jit_bank_table_t *t = pnes->jit_bank_table;
+		for(u32 i = 0; i < pnes_countof(t->banks); ++i)
+		{
+			free(t->banks[i].addrs);
+		}
+		free(t);
+		pnes->jit_bank_table = NULL;
+	}
+
+	if(pnes->jit_active)
+	{
+		pnes->jit_pending_reset = 1;
+		return;
+	}
+	reset_exec_heap();
 }
 
 u32 jit_exec(void)
@@ -1539,6 +1898,10 @@ u32 jit_exec(void)
 
 	if(NULL == (jit_page = get_next_jit_page()))
 	{
+		if(pnes->jit_exact_timing && (pnes->intclk <= 0))
+		{
+			return JIT_EXIT_INTERRUPT;
+		}
 		pnes_fatal("Unable to progress.");
 	}
 
@@ -1559,12 +1922,21 @@ u32 jit_exec(void)
 		reason = jit_enter(pnes, (jit_code_proto)jit_page->entrypoint);
 		pnes->jit_active = 0;
 		pnes_sync_clocks_from(pnes);
+		if(pnes_unlikely(pnes->jit_pending_reset))
+		{
+			pnes->jit_pending_reset = 0;
+			reset_exec_heap();
+		}
 		PNES_STAT(pnes_stats->exits[reason & 7]++);
 		// pnes_logf("Exit reason: %d (0x%04X)\n", reason, pnes->pc);
 		if(JIT_EXIT_NOT_TRANSLATED == reason)
 		{
 			if(NULL == (jit_page = get_next_jit_page()))
 			{
+				if(pnes->jit_exact_timing && (pnes->intclk <= 0))
+				{
+					return JIT_EXIT_INTERRUPT;
+				}
 				break;
 			}
 		}

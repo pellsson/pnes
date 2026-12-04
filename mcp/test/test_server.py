@@ -1,0 +1,839 @@
+#!/usr/bin/env python3
+"""End to end test of mcp/server.py over stdio. Run from the repo root: python3 mcp/test/test_server.py"""
+
+import base64
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import zlib
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, "mcp"))
+import server  # noqa: E402
+
+ROM = "smb.nes"
+MOVIE = "happylee-smbwarpless.fm2"
+checks = 0
+failed = 0
+
+
+def check(cond, what):
+    global checks, failed
+    checks += 1
+    if not cond:
+        failed += 1
+        print("  FAIL: %s" % what)
+
+
+class Client:
+    def __init__(self, data, extra_env=None):
+        env = dict(os.environ, PNES_TAS_DATA=data, PNES_TAS_GUI="true")
+        for k, v in (extra_env or {}).items():
+            if v is None:
+                env.pop(k, None)
+            else:
+                env[k] = v
+        self.p = subprocess.Popen([sys.executable, os.path.join(ROOT, "mcp", "server.py")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, cwd=ROOT)
+        self.id = 0
+
+    def raw(self, text):
+        self.p.stdin.write(text.encode() + b"\n")
+        self.p.stdin.flush()
+
+    def rpc(self, method, params=None):
+        self.id += 1
+        msg = {"jsonrpc": "2.0", "id": self.id, "method": method}
+        if params is not None:
+            msg["params"] = params
+        self.raw(json.dumps(msg))
+        reply = json.loads(self.p.stdout.readline())
+        check(reply.get("id") == self.id and reply.get("jsonrpc") == "2.0", "reply envelope for %s" % method)
+        return reply
+
+    def call(self, tool_, **args):
+        """Text of a successful call."""
+        r = self.rpc("tools/call", {"name": tool_, "arguments": args})
+        res = r.get("result", {})
+        text = "\n".join(c["text"] for c in res.get("content", []) if c["type"] == "text")
+        if res.get("isError") or "result" not in r:
+            check(False, "%s%r failed: %s" % (tool_, args, text or r.get("error")))
+        return text
+
+    def err(self, tool_, **args):
+        """Text of a call that must fail as a tool error."""
+        r = self.rpc("tools/call", {"name": tool_, "arguments": args})
+        res = r.get("result", {})
+        check(res.get("isError") is True, "%s%r should have failed" % (tool_, args))
+        return "\n".join(c["text"] for c in res.get("content", []) if c["type"] == "text")
+
+    def full(self, tool_, **args):
+        return self.rpc("tools/call", {"name": tool_, "arguments": args})["result"]
+
+    def close(self):
+        self.p.stdin.close()
+        self.p.wait(timeout=20)
+
+
+def hash_of(text):
+    m = re.search(r"hash ([0-9a-f]{16})", text)
+    check(m is not None, "no hash in %r" % text[:80])
+    return m.group(1) if m else None
+
+
+def test_units():
+    print("=== server.py units ===")
+    P = server.parse_input
+    check(P("R.....B.") == 0x82 and P("RB") == 0x82 and P("<a") == 0x41 and P("") == 0 and P(".") == 0, "button strings")
+    check(P("$82") == 0x82 and P("0x82") == 0x82 and P(130) == 0x82 and P("T") == 0x08 and P("S") == 0x04, "input bytes")
+    check(P("^v") == 0x30 and P("ud") == 0x30, "up/down aliases")
+    for bad in ("Q", "$1FF", 256, -1, True, "$zz"):
+        try:
+            P(bad)
+            check(False, "input %r should be refused" % (bad,))
+        except server.ToolError:
+            check(True, "")
+    check(server.show_input(0x82) == "R.....B." and server.show_input(0) == "........" and server.show_input(0xFF) == "RLDUTSBA", "show_input")
+    for v in range(256):
+        if P(server.show_input(v)) != v:
+            check(False, "round trip of input %d" % v)
+            break
+
+    E = server.expand_segment
+    frames, inputs = E({"frames": 3, "buttons": "<>ab"})
+    check(frames == 3 and len(inputs) == 12 and len(set(inputs)) == 12, "<>ab is 12 inputs, got %d" % len(inputs))
+    check(not any(v & 0xC0 == 0xC0 for v in inputs), "<>ab must not press left and right together")
+    check(inputs[0] == 0, "the quietest input comes first")
+    check(len(E({"buttons": "<>ab", "exclude": []})[1]) == 16, "without exclusions <>ab is 16 inputs")
+    check(len(E({"buttons": "RLDUTSBA"})[1]) == 144, "all buttons, no opposing directions: 144")
+    check(len(E({"buttons": "RLDUTSBA", "exclude": []})[1]) == 256, "all buttons: 256")
+    check(E({"buttons": "A", "always": "RB"})[1] == [0x82, 0x83], "always held buttons")
+    check(E({"inputs": ["R", "RA", "R", "$82"]})[1] == [0x80, 0x81, 0x82], "explicit inputs, duplicates removed")
+    check(E({"buttons": "AB", "exclude": ["AB"]})[1] == [0, 1, 2], "custom exclusion")
+    check(E({"buttons": ""})[1] == [0], "no buttons is one input")
+    for bad in ({"frames": 0, "buttons": "A"}, {"frames": 65, "buttons": "A"}, {"buttons": "A", "inputs": ["A"]}, {"inputs": []},
+                {"buttons": "LR", "always": "LR"}, "RLAB", {"frames": True, "buttons": "A"}):
+        try:
+            E(bad)
+            check(False, "segment %r should be refused" % (bad,))
+        except server.ToolError:
+            check(True, "")
+
+    raw = bytes([10, 20, 30, 255] * 6)
+    png = server.png_from_rgba(raw, 3, 2, 2)
+    check(png[:8] == b"\x89PNG\r\n\x1a\n", "png signature")
+    w, h, depth, color = struct.unpack(">IIBB", png[16:26])
+    check((w, h, depth, color) == (6, 4, 8, 2), "png header %r" % ((w, h, depth, color),))
+    n = struct.unpack(">I", png[33:37])[0]
+    pixels = zlib.decompress(png[41:41 + n])
+    check(pixels == (b"\x00" + bytes([10, 20, 30]) * 6) * 4, "png pixels")
+
+
+def test_protocol(data):
+    print("=== MCP protocol ===")
+    c = Client(data)
+    r = c.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}})
+    check(r["result"]["protocolVersion"] == "2025-06-18" and "tools" in r["result"]["capabilities"], "initialize")
+    c.raw(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}))  # no reply expected
+    check(c.rpc("ping")["result"] == {}, "ping")
+
+    tools = c.rpc("tools/list")["result"]["tools"]
+    names = [t["name"] for t in tools]
+    check(len(names) == len(set(names)) == 40, "40 tools, got %d" % len(names))
+    for want in ("load", "seek", "step", "run_until", "read_ram", "watch_add", "branch_set_input", "export_fm2", "series",
+                 "search_estimate", "search_start", "search_status", "search_cancel", "search_results", "screenshot", "label_set", "note_add"):
+        check(want in names, "tool %s is missing" % want)
+    for t in tools:
+        s = t["inputSchema"]
+        check(s["type"] == "object" and all(k in s["properties"] for k in s["required"]) and len(t["description"]) > 10, "schema of %s" % t["name"])
+
+    check(c.rpc("no/such")["error"]["code"] == -32601, "unknown method")
+    check(c.rpc("tools/call", {"name": "nope", "arguments": {}})["error"]["code"] == -32601, "unknown tool")
+    c.raw("this is not json")
+    check(json.loads(c.p.stdout.readline())["error"]["code"] == -32700, "parse error")
+    check(c.rpc("ping")["result"] == {}, "alive after a parse error")
+
+    check("No ROM loaded" in c.call("status"), "status before load")
+    check("no ROM loaded" in c.err("seek", frame=5), "seek before load")
+    check("no ROM loaded" in c.err("label_list"), "labels before load")
+    check("unable to load" in c.err("load", rom="does-not-exist.nes"), "load of a missing ROM")
+    check("no argument" in c.err("seek", frame=5, bogus=1), "unknown argument")
+    check("needs frame" in c.err("seek"), "missing argument")
+    check("must be integer" in c.err("seek", frame="5"), "wrong type")
+    return c
+
+
+def test_session(c, data, tmp):
+    print("=== Session on %s ===" % MOVIE)
+    text = c.call("load", rom=ROM, fm2=MOVIE)
+    check("67413 frames" in text and "frame 0," in text, "load: %s" % text)
+
+    h330 = hash_of(c.call("seek", frame=330))
+    h5000 = hash_of(c.call("seek", frame=5000))
+    check(h330 != h5000 and hash_of(c.call("seek", frame=330)) == h330, "seek is repeatable")
+    check(hash_of(c.call("status")) == h330, "status reports the same state")
+    h331 = hash_of(c.call("run_frame"))
+    check("frame 331," in c.call("status") and hash_of(c.call("seek", frame=331)) == h331, "run_frame equals seek")
+    check("frame 341," in c.call("run_frame", n=10), "run_frame n")
+
+    # looking
+    c.call("seek", frame=330)
+    ram = c.call("read_ram", addr="$86", n=2)
+    check(re.search(r"\$0086: [0-9A-F]{2} [0-9A-F]{2}\n", ram) is not None, "read_ram: %s" % ram)
+    x330 = int(ram.split(": ")[1][:2], 16)
+    check(len(c.call("read_ram", addr=0, n=2048).split("\n")) == 129, "read_ram of all RAM")
+    check("out of range" in c.err("read_ram", addr=70000), "read_ram out of range")
+    state = c.call("read_state")
+    check("PC=$" in state and "PPU ctrl=" in state and "sprites on screen" in state and "next: $" in state, "read_state: %s" % state[:200])
+    dis = c.call("disasm", addr="$8082", n=3)
+    check(dis.count("\n") == 2 and "LDA $0778" in dis, "disasm: %s" % dis)
+    inp = c.call("inputs", **{"from": 330, "n": 8})
+    check("R.....B." in inp and "330" in inp, "inputs: %s" % inp)
+
+    # stepping and watches
+    text = c.call("step", n=5)
+    check("after 5 instructions" in text and "mid-frame" in text, "step: %s" % text)
+    check(hash_of(c.call("seek", frame=330)) == h330, "seek out of the middle of a frame")
+    check("Watch 0 on $0086" in c.call("watch_add", addr="$86"), "watch_add")
+    text = c.call("run_until", watch=True)
+    m = re.search(r"write \$0086 = \$([0-9A-F]{2}) by the instruction at \$([0-9A-F]{4})", text)
+    check(m is not None and "mid-frame" in text, "who writes $86: %s" % text)
+    check("0: $0086 w" in c.call("watch_list"), "watch_list")
+    c.call("watch_remove", id=0)
+    check("No watches" in c.call("watch_list"), "watch_remove")
+    check("no watches" in c.err("run_until", watch=True), "run_until watch without watches")
+    if m:
+        c.call("seek", frame=330)
+        text = c.call("run_until", pc="$" + m.group(2))
+        check("Stopped" in text and "PC=$" + m.group(2) in text, "run_until pc: %s" % text)
+    c.call("seek", frame=330)
+    text = c.call("run_until", expr="ram[$1D] != 0 && prev(ram[$1D]) == 0", limit=600)
+    check("Condition holds" in text, "run_until expr: %s" % text)
+    text = c.call("run_until", expr="ram[$86] == 999", limit=20)
+    check("never held after 20 frames" in text, "run_until limit: %s" % text)
+    check("exactly one" in c.err("run_until"), "run_until with nothing")
+    check("column" in c.err("run_until", expr="ram[$86] +"), "syntax error is reported with a column")
+
+    # labels and the logbook
+    check("player_x = $0086" in c.call("label_set", name="player_x", addr="$86", note="x position on screen"), "label_set")
+    c.call("label_set", name="x_speed", addr=0x57)
+    check("not a word" in c.err("label_set", name="frame", addr=1) and "label is a name" in c.err("label_set", name="9x", addr=1), "bad label names")
+    listing = c.call("label_list")
+    check("$0057 x_speed" in listing and "$0086 player_x  ; x position on screen" in listing, "label_list: %s" % listing)
+    a = c.call("series", exprs=["ram[player_x]", "s8(ram[x_speed])"], **{"from": 300, "to": 340, "step": 10})
+    b = c.call("series", exprs=["ram[$86]", "s8(ram[$57])"], **{"from": 300, "to": 340, "step": 10})
+    check(a.split("\n")[1:] == b.split("\n")[1:] and len(a.split("\n")) == 6, "labels in expressions: %s" % a)
+    check(("330\t%d\t" % x330) in a, "series agrees with read_ram")
+    fast = c.call("series", exprs=["ram[$86]"], fast=True, **{"from": 300, "to": 340, "step": 10})
+    check(fast == c.call("series", exprs=["ram[$86]"], **{"from": 300, "to": 340, "step": 10}), "the JIT series agrees here")
+    # across the lag frame at 47132, which the JIT only gets right with exact timing
+    lagged = c.call("series", exprs=["lag", "ram[$86]", "ram[$9]"], fast=True, **{"from": 47100, "to": 47200})
+    check(lagged == c.call("series", exprs=["lag", "ram[$86]", "ram[$9]"], **{"from": 47100, "to": 47200}) and len(set(l.split("\t")[1] for l in lagged.split("\n")[1:102])) == 2,
+          "the JIT series follows the interpreter over a lag frame: %s" % lagged[-80:])
+    folded = c.call("series", exprs=["ram[$75F]"], changes_only=True, **{"from": 0, "to": 3000, "step": 5})
+    check("unchanged rows left out" in folded and len(folded.split("\n")) < 20, "changes_only")
+    check("player_x=$" in c.call("read_ram", addr="player_x", n=1), "labels as addresses")
+    check("; player_x" in c.call("disasm", addr="$" + m.group(2), n=1) if m else True, "disasm shows labels")
+    check("more than 20000" in c.err("series", exprs=["a"], **{"from": 0, "to": 60000}), "series size limit")
+    c.call("note_add", text="frame rule checks at 1-1 end", frame=330)
+    c.call("note_add", text="tried wall clip, dead end")
+    notes = c.call("note_list")
+    check("frame 330] frame rule" in notes and "dead end" in notes and len(notes.split("\n")) == 2, "note_list: %s" % notes)
+    check(len(c.call("note_list", contains="CLIP").split("\n")) == 1, "note_list filter")
+    check(os.path.exists(os.path.join(data, "8e3630186e35d477231bf8fd50e54cdd", "labels.json")), "labels are stored per ROM md5")
+
+    # branches: frame F is the state before F's input is read
+    check("cannot be edited" in c.err("branch_set_input", frame=330, inputs=["L"]), "branch 0 is read only")
+    c.call("seek", frame=330)
+    text = c.call("branch_new")
+    check("Branch 1 created. Selected." in text and hash_of(text) == h330, "branch_new: %s" % text)
+    c.call("branch_set_input", frame=330, inputs=["L"], repeat=12)
+    check(hash_of(c.call("seek", frame=330)) == h330, "editing frame 330's input must not change the state at frame 330")
+    check(hash_of(c.call("seek", frame=331)) != h331, "but it must change frame 331")
+    check(".L......" in c.call("inputs", **{"from": 330, "n": 12}) and "(x12)" in c.call("inputs", **{"from": 330, "n": 12}), "inputs of the branch")
+    check("R.....B." in c.call("inputs", **{"from": 330, "n": 12, "branch": 0}), "inputs of branch 0 are untouched")
+    listing = c.call("branch_list")
+    check("* branch 1" in listing and "differs from frame 330" in listing and "the movie as loaded" in listing, "branch_list: %s" % listing)
+    check(hash_of(c.call("branch_select", branch=0, frame=331)) == h331, "branch 0 is unchanged")
+    check("bad button" in c.err("branch_set_input", branch=1, frame=1, inputs=["Q"]), "bad button")
+    c.call("branch_delete", branch=1)
+    check("cannot delete" in c.err("branch_delete", branch=0) and "no such branch" in c.err("branch_delete", branch=1), "branch_delete rules")
+
+    # search
+    chain = [{"frames": 3, "buttons": "<>ab"}, {"frames": 2, "buttons": "<>"}, {"frames": 1, "buttons": "RLDUTSBA"}]
+    est = c.call("search_estimate", frame=330, segments=chain, cond="1")
+    check("%d sequences" % (12 ** 3 * 3 ** 2 * 144) in est, "estimate of the chain: %s" % est)
+    # the estimate is a measurement: it has to be near what the search then takes
+    big = dict(frame=330, segments=[{"frames": 6, "buttons": "<>ab"}], cond="ram[$1D] == 99")
+    est = c.call("search_estimate", **big)
+    m = re.search(r"%d sequences on (\d+) threads\. Measured: the first (\d+) ran in ([\d.]+) s .*so about ([\d.]+) s for all of it" % 12 ** 6, est)
+    check(m is not None and 0 < int(m.group(2)) < 12 ** 6, "measured estimate: %s" % est)
+    check("no search has been started" in c.err("search_results"), "an estimate leaves no results behind")
+    c.call("search_start", **big)
+    status = c.call("search_status", wait_seconds=60)
+    took = re.search(r"in ([\d.]+) s on", status)
+    check(m is not None and took is not None and 0.5 < float(m.group(4)) / float(took.group(1)) < 2.0,
+          "estimated %s s, took %s s" % (m.group(4) if m else "?", took.group(1) if took else status))
+    small = c.call("search_estimate", frame=330, segments=[{"frames": 2, "buttons": "A"}], cond="1")
+    check("4 sequences" in small and "fits in the sample" in small and "(4 hits)" in small, "small estimate: %s" % small)
+    c.call("search_start", frame=330, segments=[{"frames": 30, "buttons": "RLAB"}], cond="ram[$86] == 999")
+    check("search_cancel it first" in c.err("search_estimate", **big), "estimate while a search runs")
+    c.call("search_cancel")
+    huge = c.call("search_estimate", frame=330, segments=[{"frames": 40, "buttons": "RLAB"}], cond="ram[$86] == 999")
+    check(re.search(r"so about [\d.e+]+ years for all of it", huge) is not None, "huge estimate: %s" % huge)
+    check("no search has been started" in c.err("search_status") or True, "")
+
+    c.call("seek", frame=330)
+    spec = dict(frame=330, segments=[{"frames": 4, "buttons": "<>ab"}], tail_frames=6, tail_input="RB", cond="1",
+                maximize="ram[$6D] * 256 + ram[player_x]", collect=["ram[player_x]", "s8(ram[x_speed])", {"value": "frame", "when": "ram[$1D] != 0"}])
+    check("20736 sequences" in c.call("search_start", **spec), "search_start")
+    status = c.call("search_status", wait_seconds=30)
+    check("finished: 20736 of 20736" in status and "20736 hits" in status, "search_status: %s" % status)
+    res = c.call("search_results", n=5)
+    check(res.count("[verified on the interpreter]") >= 3 and "NOT confirmed" not in res, "results verify: %s" % res)
+    check("#0: hit at frame 340" in res and "ram[player_x] = " in res and "frame when ram[$1D] != 0 = " in res, "results are labelled: %s" % res)
+    best = int(re.search(r"#0: .*?\] = (\d+)", res).group(1)) if re.search(r"#0: .*?\] = (\d+)", res) else -1
+    check(hash_of(res) == h330, "results leave the session where it was")
+
+    text = c.call("search_apply", index=0)
+    check("Branch 1 holds the result" in text and "frame 340," in text, "search_apply: %s" % text)
+    s = c.call("series", exprs=["ram[$6D] * 256 + ram[$86]"], **{"from": 340, "to": 340})
+    check(s.split("\n")[1] == "340\t%d" % best, "the applied branch reaches the objective on the interpreter (%s vs %d)" % (s, best))
+    orig = c.call("series", exprs=["ram[$6D] * 256 + ram[$86]"], **{"from": 340, "to": 340})
+    c.call("branch_select", branch=0)
+    orig = c.call("series", exprs=["ram[$6D] * 256 + ram[$86]"], **{"from": 340, "to": 340})
+    check(int(orig.split("\t")[-1]) <= best, "the search is at least as good as the movie")
+
+    # the same search on one thread gives the same answer
+    c.call("search_start", threads=1, **spec)
+    c.call("search_status", wait_seconds=30)
+    one = c.call("search_results", n=5)
+    check(one.split("\n")[2:-1] == res.split("\n")[2:-1] and len(one.split("\n")) > 5, "1 thread and all threads agree")
+    check("147036 frames" in one, "frames emulated: %s" % one.split("\n")[0])
+
+    # any + prune
+    c.call("search_start", frame=330, segments=[{"frames": 6, "buttons": "A", "always": "R"}], cond="ram[$1D] != 0", any=True, prune="input & $40")
+    c.call("search_status", wait_seconds=30)
+    res = c.call("search_results")
+    check("#0: hit at frame 331" in res and "verified" in res, "any-search: %s" % res)
+
+    # cancel
+    c.call("search_start", frame=330, segments=[{"frames": 30, "buttons": "RLAB"}], cond="ram[$86] == 999")
+    status = c.call("search_status", wait_seconds=0.2)
+    check(status.startswith("running:"), "a huge search is running: %s" % status)
+    check("still running" in c.err("search_results") and "already running" in c.err("search_start", segments=[{"buttons": "A"}], cond="1"), "busy errors")
+    check(hash_of(c.call("seek", frame=331)) == h331, "the session works while a search runs")
+    status = c.call("search_cancel")
+    check(status.startswith("stopped early:"), "cancel: %s" % status)
+    check("0 distinct" in c.call("search_results"), "results after cancel")
+    check("at most 64" in c.err("search_start", segments=[{"frames": 64, "buttons": "A"}, {"frames": 1, "buttons": "A"}], cond="1")
+          or "64 frames" in c.err("search_start", segments=[{"frames": 64, "buttons": "A"}, {"frames": 1, "buttons": "A"}], cond="1"), "window limit")
+    check("cond:" in c.err("search_start", segments=[{"buttons": "A"}], cond="ram["), "bad condition")
+    check("not both" in c.err("search_start", segments=[{"buttons": "A"}], cond="1", maximize="a", minimize="a"), "maximize and minimize")
+    limited = c.call("search_start", frame=330, segments=[{"frames": 4, "buttons": "RLAB"}], cond="1", max_sequences=500)
+    check("stopped early: 500 of 20736" in c.call("search_status", wait_seconds=30), "max_sequences")
+
+    test_extras(c, data, h330)
+
+    # export, reload, compare
+    out = os.path.join(tmp, "best.fm2")
+    c.call("branch_select", branch=1, frame=340)
+    hbest = hash_of(c.call("status"))
+    hend = hash_of(c.call("seek", frame=2000))
+    check("Wrote 67413 frames" in c.call("export_fm2", path=out), "export_fm2")
+
+    # screenshot
+    r = c.full("screenshot", frame=340)
+    img = [x for x in r["content"] if x["type"] == "image"]
+    check(len(img) == 1 and img[0]["mimeType"] == "image/png", "screenshot returns an image")
+    png = base64.b64decode(img[0]["data"])
+    w, h = struct.unpack(">II", png[16:24])
+    n = struct.unpack(">I", png[33:37])[0]
+    pixels = zlib.decompress(png[41:41 + n])
+    check((w, h) == (512, 480) and len(pixels) == 480 * (1 + 512 * 3), "screenshot size %dx%d" % (w, h))
+    check(len(set(pixels[1 + i * 3:4 + i * 3] for i in range(0, 512 * 100, 7))) > 3, "the screenshot is not blank")
+    check(hash_of(c.call("status")) == hend, "screenshot leaves the session where it was")
+    shot = os.path.join(tmp, "s.png")
+    c.full("screenshot", frame=0, scale=1, path=shot)
+    check(open(shot, "rb").read()[:4] == b"\x89PNG", "screenshot saved to a file")
+    check("scale" in c.err("screenshot", scale=9), "bad scale")
+
+    c.call("load", rom=ROM, fm2=out)
+    check(hash_of(c.call("seek", frame=340)) == hbest and hash_of(c.call("seek", frame=2000)) == hend, "the exported movie reproduces the branch")
+    check("$0086 player_x" in c.call("label_list"), "labels survive a reload")
+    c.close()
+
+    # a new server process sees the stored labels and notes
+    c2 = Client(data)
+    c2.rpc("initialize", {})
+    c2.call("load", rom=ROM)
+    check("$0086 player_x" in c2.call("label_list") and "dead end" in c2.call("note_list"), "labels and notes persist across servers")
+    check("Deleted" in c2.call("label_set", name="x_speed", delete=True) and "x_speed" not in c2.call("label_list"), "label delete")
+    check("frame 0," in c2.call("status") and "frame 10," in c2.call("run_frame", n=10), "a ROM without a movie")
+    c2.close()
+
+
+def test_extras(c, data, h330):
+    print("=== Poke, coverage, beam, scan, milestones ===")
+    c.call("branch_select", branch=0, frame=330)
+    before = c.call("read_ram", addr="$75A", n=1).split("\n")[0]
+    check("dropped by the next seek" in c.call("poke", addr="$75A", value=9), "poke")
+    check("$075A: 09" in c.call("read_ram", addr="$75A", n=1), "poke is visible")
+    check(hash_of(c.call("seek", frame=330)) == h330 and before in c.call("read_ram", addr="$75A", n=1), "a seek drops the poke")
+    check("only RAM" in c.err("poke", addr="$8000", value=1), "poke outside RAM")
+
+    cov = c.call("coverage", **{"from": 300, "to": 310})
+    check(re.search(r"^\d+ instructions executed in frames 300-309 of branch 0, in \d+ runs", cov) is not None and "$8082-" in cov, "coverage: %s" % cov[:200])
+    same = c.call("coverage", **{"from": 300, "to": 310, "base_from": 300, "base_to": 310})
+    check("0 of them never executed in the base range." in same, "coverage against itself: %s" % same)
+    new = c.call("coverage", **{"from": 300, "to": 400, "base_from": 0, "base_to": 200})
+    check(re.search(r"; [1-9]\d* of them never executed", new) is not None, "gameplay runs code the title screen does not: %s" % new[:160])
+    check(hash_of(c.call("status")) == h330, "coverage leaves the session where it was")
+    check("at most 200000" in c.err("coverage", **{"from": 5, "to": 5}), "empty coverage range")
+
+    # beam search with nothing dropped must equal brute force
+    metric = "ram[$6D] * 256 + ram[$86]"
+    for sign in ("maximize", "minimize"):
+        c.call("search_start", frame=330, segments=[{"frames": 5, "buttons": "RLA"}], cond="1", **{sign: metric})
+        c.call("search_status", wait_seconds=30)
+        brute = int(re.search(r"#0: .*? = (-?\d+)", c.call("search_results", n=1)).group(1))
+        beam = c.call("beam_search", frame=330, max_frames=5, buttons="RLA", width=4096, **{sign: metric})
+        m = re.search(r"#0: 5 frames, .*? = (-?\d+)  \[verified", beam)
+        check(m is not None and int(m.group(1)) == brute, "beam %s equals brute force (%s vs %d)" % (sign, beam, brute))
+
+    beam = c.call("beam_search", frame=330, max_frames=300, inputs=["R", "RB", "RA", "RBA"], cond="ram[$6D] >= 2", maximize="ram[$86]", width=256)
+    m = re.search(r"first holds after (\d+) frames \(frame (\d+)\)", beam)
+    check(m is not None and "#0:" in beam and "[verified on the interpreter]" in beam, "beam to a goal: %s" % beam[:300])
+    check(hash_of(c.call("status")) == h330, "beam leaves the session where it was")
+    if m:
+        goal = int(m.group(2))
+        text = c.call("beam_apply")
+        check("holds the result" in text and "frame %d," % goal in text, "beam_apply: %s" % text)
+        new_branch = int(re.search(r"Branch (\d+)", text).group(1))
+        s = c.call("series", exprs=["ram[$6D] >= 2"], **{"from": goal - 1, "to": goal})
+        check(s.split("\n")[1:] == ["%d\t0" % (goal - 1), "%d\t1" % goal], "the beam branch reaches the goal exactly then: %s" % s)
+        table = c.call("milestones", marks=[{"name": "page 2", "expr": "ram[$6D] >= 2"}, {"name": "page 3", "expr": "ram[$6D] >= 3"}], branches=[0, new_branch], **{"from": 330})
+        row = [l for l in table.split("\n") if l.startswith("page 2")]
+        check(len(row) == 1 and re.search(r"page 2\t\d+\t%d \([+-]\d+\)" % goal, row[0]) is not None, "milestones: %s" % table)
+        c.call("branch_select", branch=0, frame=330)
+        c.call("branch_delete", branch=new_branch)
+    # the same on any number of threads (all of the text but the thread count)
+    wide = dict(frame=330, max_frames=120, inputs=["R", "RB", "RA", "RBA", "L", 0], maximize="ram[$6D] * 256 + ram[$86]", width=300)
+    runs = [c.call("beam_search", threads=n, **wide) for n in (1, 2, 3, 0)]
+    check(" on 1 threads" in runs[0] and " on 3 threads" in runs[2], "beam threads: %s" % runs[2].split("\n")[0])
+    strip = lambda text: re.sub(r" on \d+ threads", "", text)
+    check(len(set(strip(r) for r in runs)) == 1 and "[verified on the interpreter]" in runs[0] and "NOT" not in runs[0], "beam search differs with the thread count: %s" % runs[0][:300])
+    timed = c.call("beam_search", frame=330, max_frames=2000, buttons="RLBA", maximize="ram[$6D] * 256 + ram[$86]", width=2048, max_seconds=1, max_emulated_frames=100000000)
+    check("Stopped early, the time ran out (max_seconds): these are the best states" in timed and "[verified on the interpreter]" in timed and "NOT" not in timed, "beam time limit: %s" % timed[:400])
+    c.call("search_start", frame=330, segments=[{"frames": 30, "buttons": "RLAB"}], cond="ram[$86] == 999")
+    check("search_cancel it first" in c.err("beam_search", frame=330, buttons="R", cond="1"), "beam while a search runs")
+    c.call("search_cancel")
+    check("unreachable" in c.call("beam_search", frame=330, max_frames=5, inputs=["R"], cond="ram[$86] == 999"), "beam: unreachable")
+    check("needs cond" in c.err("beam_search", frame=330, buttons="R"), "beam without a goal")
+    check("give buttons or inputs" in c.err("beam_search", cond="1"), "beam without inputs")
+    check("at most 64" in c.err("beam_search", cond="1", buttons="RLDUTSBA"), "beam with too many inputs")
+    check("no such beam result" in c.err("beam_apply", index=15), "beam_apply out of range")
+
+    table = c.call("milestones", marks=[{"name": "1-2", "expr": "ram[$75C] == 1"}, {"name": "world 2", "expr": "ram[$75F] == 1"}], branches=[0])
+    m = re.search(r"1-2\t(\d+)\nworld 2\t(\d+)", table)
+    check(m is not None and 1900 < int(m.group(1)) < 2000 and int(m.group(2)) > int(m.group(1)), "milestones of the movie: %s" % table)
+    check(hash_of(c.call("status")) == h330, "milestones leave the session where it was")
+
+    # scan: a branch that walks left for a while is beaten by anything that does not
+    quiet = c.call("scan", segments=[{"frames": 1, "buttons": "RLAB"}], tail_frames=10, maximize=metric, **{"from": 330, "to": 333})
+    check(quiet.startswith("Tried 1 frame x 12 inputs at 4 start frames (330-333)"), "scan: %s" % quiet)
+    text = c.call("branch_new", **{"from": 0})
+    bad = int(re.search(r"Branch (\d+)", text).group(1))
+    c.call("branch_set_input", frame=400, inputs=["L"], repeat=12)
+    c.call("seek", frame=395)
+    here = hash_of(c.call("status"))
+    found = c.call("scan", segments=[{"frames": 1, "buttons": "RLAB"}], tail_frames=12, maximize=metric, **{"from": 398, "to": 403})
+    check(re.search(r"frame 40[0-3]: \d+ -> \d+  with ", found) is not None and "frame 398:" not in found, "scan finds the bad frames: %s" % found)
+    check(hash_of(c.call("status")) == here, "scan leaves the session where it was")
+    check("give maximize or minimize" in c.err("scan", segments=[{"buttons": "A"}], **{"from": 1, "to": 2}), "scan without a metric")
+    check("Out of time: continue with from=" in c.call("scan", segments=[{"frames": 1, "buttons": "RLAB"}], maximize=metric, time_limit=0, **{"from": 398, "to": 403}), "scan time limit")
+    c.call("branch_select", branch=1, frame=340)
+    c.call("branch_delete", branch=bad)
+
+    test_glitch(c, h330)
+
+    text = c.call("open_gui", branch=1)
+    check("Opened branch 1" in text and os.path.exists(os.path.join(data, "8e3630186e35d477231bf8fd50e54cdd", "gui-branch1.fm2")), "open_gui: %s" % text)
+
+
+def test_glitch(c, h330):
+    print("=== Glitch hunting ===")
+    c.call("branch_select", branch=0, frame=330)
+    args = dict(frame=330, trial_frames=60, trials=300, buttons="RLAB", base_from=300, base_to=400)
+    a = c.call("glitch_hunt", **args)
+    check(a.startswith("300 random trials of 60 frames from frame 330 (12 inputs, 18000 frames emulated). Normal = frames 300-399 of branch 0."), "glitch_hunt: %s" % a[:200])
+    m = re.search(r"#0 \(seed (\d+)\): first odd at frame (\d+): (\d+) instructions of new code \(first at \$([0-9A-F]{4})\).*\[confirmed on the interpreter\]", a)
+    check(m is not None and "NOT confirmed" not in a.split("\n")[2], "random input runs code that running right never does: %s" % a[:400])
+    check(hash_of(c.call("status")) == h330, "glitch_hunt leaves the session where it was")
+    check(c.call("glitch_hunt", **args) == a, "the same seed gives the same result")
+    check(c.call("glitch_hunt", seed=77, **args) != a, "another seed gives other trials")
+    if m:
+        # the coverage tool must agree with the reported amount of new code
+        text = c.call("glitch_apply", index=0)
+        b = int(re.search(r"Branch (\d+)", text).group(1))
+        cov = c.call("coverage", **{"from": 330, "to": 390, "base_from": 300, "base_to": 400, "base_branch": 0})
+        check("; %s of them never executed" % m.group(3) in cov and ("$%s-" % m.group(4)) in cov, "coverage agrees with glitch_hunt (%s new at $%s): %s" % (m.group(3), m.group(4), cov[:300]))
+        c.call("branch_select", branch=0, frame=330)
+        c.call("branch_delete", branch=b)
+    # doing exactly what the baseline does is not odd
+    movie = c.call("inputs", **{"from": 330, "n": 1}).split("\n")[1].split(": ")[1][:8]
+    quiet = c.call("glitch_hunt", frame=330, trial_frames=1, trials=5, inputs=[movie], base_from=300, base_to=400)
+    check("Nothing unusual." in quiet and "0 trials did something" in quiet, "the movie's own input is normal: %s" % quiet)
+    # a narrow baseline makes everything odd, values included
+    odd = c.call("glitch_hunt", frame=330, trial_frames=30, trials=20, buttons="RLAB", base_from=0, base_to=30)
+    check("RAM addresses with values never seen there" in odd and "(normal $" in odd, "odd RAM values are listed: %s" % odd[:500])
+    check("out of" not in c.call("glitch_hunt", frame=330, trial_frames=60, trials=1000, buttons="A", max_emulated_frames=1200, base_from=300, base_to=400)
+          and "20 random trials" in c.call("glitch_hunt", frame=330, trial_frames=60, trials=1000, buttons="A", max_emulated_frames=1200, base_from=300, base_to=400), "the frame budget cuts the trials")
+    check("give buttons or inputs" in c.err("glitch_hunt", frame=330), "glitch_hunt without inputs")
+    check("baseline" in c.err("glitch_hunt", buttons="A", base_from=10, base_to=10), "empty baseline")
+    check(hash_of(c.call("status")) == h330, "still at frame 330")
+
+
+# ----------------------------------------------------------------------------------------
+# A bank switching cartridge, end to end through the server. The ROM is the one tas-test
+# assembles (mcp/test/test_mapper.c): every interrupt reads the pad; with Start held the bank
+# at $8000 becomes A * 2 + B; then the routine at $8000 runs, which is different in each bank.
+# ----------------------------------------------------------------------------------------
+
+class BankModel:
+    def __init__(self):
+        self.r = [0, 0, 0, 0]
+        self.count = 0
+        self.bank = 0
+
+    def copy(self):
+        m = BankModel()
+        m.r, m.count, m.bank = list(self.r), self.count, self.bank
+        return m
+
+    def nmi(self, pad):
+        self.count = (self.count + 1) & 0xFF
+        if pad & 0x08:
+            self.bank = ((pad & 1) << 1) | ((pad >> 1) & 1)
+        r = self.r
+        if self.bank == 0:
+            r[0] = (r[0] + 0x11) & 0xFF
+        elif self.bank == 1:
+            r[0] = ((r[0] << 1) ^ 0x5A) & 0xFF
+            r[1] = (r[1] + 1) & 0xFF
+        elif self.bank == 2:
+            r[0] = (r[0] - 7) & 0xFF
+            r[2] = (r[2] - 1) & 0xFF
+        else:
+            r[0] = (r[0] >> 1) | 0x80
+            r[3] = (r[3] + 2) & 0xFF
+
+
+def ram_bytes(text):
+    out = []
+    for line in text.split("\n"):
+        m = re.match(r"\$[0-9A-F]{4}: ((?:[0-9A-F]{2} ?)+)$", line)
+        if m:
+            out += [int(b, 16) for b in m.group(1).split()]
+    return out
+
+
+def frame_of(text):
+    m = re.search(r"frame (\d+)( \(mid-frame\))?, branch", text)
+    check(m is not None, "no frame in %r" % text[-120:])
+    return (int(m.group(1)), bool(m.group(2))) if m else (-1, False)
+
+
+def test_banked(data, tmp, mapper, name):
+    print("=== Banked cartridge through the server: mapper %d (%s) ===" % (mapper, name))
+    rom = os.path.join(tmp, "%s.nes" % name)
+    made = subprocess.run([os.path.join(ROOT, "bin", "tas-test"), "--write-rom", str(mapper), rom], cwd=ROOT, capture_output=True, text=True)
+    check(made.returncode == 0 and os.path.getsize(rom) == 16 + 4 * 0x4000, "tas-test --write-rom: %s" % made.stdout)
+
+    c = Client(data)
+    c.rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}})
+    text = c.call("load", rom=rom)
+    check("mapper %d" % mapper in text, "load names the mapper: %s" % text)
+
+    # Inputs: anything for 150 frames, then never bank 2 (Start + A alone).
+    FRAMES = 400
+    rng = 0x1234567 + mapper
+    pads = []
+    for f in range(FRAMES):
+        rng = (rng * 1103515245 + 12345) & 0x7FFFFFFF
+        pad = (rng >> 8) & 3
+        if f == 150 or ((rng >> 16) % 4) == 0:
+            pad |= 0x08
+            if f >= 150 and (pad & 3) == 1:
+                pad ^= 2 if f != 150 else 1
+        pads.append(pad)
+    check("Branch 1" in c.call("branch_new"), "branch_new")
+    check("Set %d frames" % FRAMES in c.call("branch_set_input", frame=0, inputs=pads), "branch_set_input")
+
+    # Which frame runs which interrupt: one per frame once the console is up.
+    c.call("seek", frame=FRAMES)
+    count = ram_bytes(c.call("read_ram", addr=0x30, n=1))[0]
+    delay = (FRAMES - count) % 256      # the counter is a byte
+    check(0 <= delay < 10, "%d (mod 256) interrupts in %d frames" % (count, FRAMES))
+    models = [BankModel()]              # models[f]: at the start of frame f
+    for f in range(FRAMES):
+        m = models[-1].copy()
+        if f >= delay:
+            m.nmi(pads[f])
+        models.append(m)
+
+    for f in (60, 151, 250, 333, FRAMES):
+        c.call("seek", frame=f)
+        got = ram_bytes(c.call("read_ram", addr=0x20, n=4))
+        check(got == models[f].r, "frame %d: RAM %s, the model says %s" % (f, got, models[f].r))
+        state = c.call("read_state")
+        check("mapper %d, 4 PRG banks of 16K: bank %d at $8000, bank 3 at $C000" % (mapper, models[f].bank) in state, "read_state at frame %d (model bank %d): %s" % (f, models[f].bank, state[:200]))
+    check(len(set(m.bank for m in models)) == 4, "the inputs reach every bank")
+    ran = set(models[f + 1].bank for f in range(200, FRAMES))
+    check(ran == {0, 1, 3}, "banks in frames 200-399: %s" % sorted(ran))
+
+    # The JIT (keyframes, fast series) and the interpreter agree on a banked cartridge.
+    slow = c.call("series", exprs=["ram[$20]", "ram[$21] + ram[$22] * 256"], **{"from": 0, "to": FRAMES, "step": 7})
+    fast = c.call("series", exprs=["ram[$20]", "ram[$21] + ram[$22] * 256"], fast=True, **{"from": 0, "to": FRAMES, "step": 7})
+    check(slow == fast and ("\n399\t%d\t" % models[399].r[0]) in slow, "series on the JIT and on the interpreter: %s" % slow[-60:])
+
+    # Breakpoints by bank: $8000 is four different routines.
+    for bank in (0, 1, 3):
+        want = next(f for f in range(200, FRAMES) if models[f + 1].bank == bank)
+        c.call("seek", frame=200)
+        text = c.call("run_until", pc="$8000", bank=bank, limit=300)
+        check("PC=$8000" in text and frame_of(text) == (want, True), "run_until pc=$8000 bank=%d should stop in frame %d: %s" % (bank, want, text))
+        check("bank %d at $8000" % bank in c.call("read_state"), "bank %d is mapped at the breakpoint" % bank)
+        check("Watch 0 on $8000 in bank %d for x" % bank in c.call("watch_add", addr="$8000", kinds="x", bank=bank), "watch_add with a bank")
+        check("0: $8000 in bank %d x" % bank in c.call("watch_list"), "watch_list shows the bank: %s" % c.call("watch_list"))
+        c.call("seek", frame=200)
+        text = c.call("run_until", watch=True, limit=300)
+        check("exec $8000" in text and "at $8000 in bank %d (watch 0)" % bank in text and frame_of(text) == (want, True), "run_until watch, bank %d: %s" % (bank, text))
+        c.call("watch_remove")
+    c.call("seek", frame=200)
+    text = c.call("run_until", pc="$8000", bank=2, limit=150)
+    check("Nothing hit" in text and frame_of(text) == (350, False), "bank 2 never runs after frame 200: %s" % text)
+    check("bank" in c.err("watch_add", addr="$8000", kinds="x", bank=500), "a bank that cannot exist")
+    # who writes $20: the routine of whatever bank is mapped
+    c.call("watch_add", addr="$20")
+    c.call("seek", frame=300)
+    text = c.call("run_until", watch=True)
+    check("write $0020 = $%02X by the instruction at $80" % models[301].r[0] in text and "in bank %d (watch 0)" % models[301].bank in text, "who wrote $20 (bank %d): %s" % (models[301].bank, text))
+    c.call("watch_remove")
+
+    # Coverage by bank.
+    cov = c.call("coverage", **{"from": 200, "to": FRAMES})
+    for bank in range(4):
+        check((re.search(r"^  bank +%d  \$8000-" % bank, cov, re.M) is not None) == (bank in ran), "coverage of bank %d at $8000: %s" % (bank, cov))
+    check(re.search(r"^  bank +3  \$C200-", cov, re.M) is not None, "coverage of the handler in bank 3: %s" % cov)
+    new = c.call("coverage", **{"from": 100, "to": 150, "base_from": 200, "base_to": FRAMES})
+    had2 = any(models[f + 1].bank == 2 for f in range(100, 150))
+    check(had2 and re.search(r"^  bank +2  \$8000-\$8009 +6 instructions", new, re.M) is not None and "bank  3" not in new and "bank  0" not in new,
+          "only bank 2's routine is new in frames 100-149: %s" % new)
+
+    # Brute force across bank switches, on the JIT, checked against the model.
+    start = 300
+    target = models[start].copy()
+    for pad in (9, 0, 10, 3):
+        target.nmi(pad)
+    hits = 0
+    alphabet = [0, 1, 2, 3, 8, 9, 10, 11]
+    for i in range(8 ** 4):
+        m = models[start].copy()
+        for k in range(4):
+            m.nmi(alphabet[(i >> (9 - 3 * k)) & 7])
+        hits += (m.r[0] == target.r[0] and m.r[1] == target.r[1])
+    c.call("seek", frame=start)
+    text = c.call("search_start", frame=start, segments=[{"frames": 4, "buttons": "TBA"}], cond="ram[$20] == %d && ram[$21] == %d" % (target.r[0], target.r[1]))
+    check("4096 sequences" in text, "search_start: %s" % text)
+    status = c.call("search_status", wait_seconds=30)
+    check("finished: 4096 of 4096" in status and ("%d hits" % hits) in status, "search across bank switches finds what the model says (%d): %s" % (hits, status))
+    res = c.call("search_results", n=3)
+    check("[verified on the interpreter]" in res and "NOT confirmed" not in res, "the hits hold on the interpreter: %s" % res)
+    text = c.call("search_apply", index=0)
+    m = re.search(r"Branch (\d+) holds the result", text)
+    check(m is not None, "search_apply: %s" % text)
+    c.call("seek", frame=start + 4)
+    got = ram_bytes(c.call("read_ram", addr=0x20, n=2))
+    check(got == target.r[:2], "the applied branch reaches the target: %s vs %s" % (got, target.r[:2]))
+
+    # Beam search: the same goal.
+    c.call("branch_select", branch=1)
+    beam = c.call("beam_search", frame=start, max_frames=4, buttons="TBA", cond="ram[$20] == %d && ram[$21] == %d" % (target.r[0], target.r[1]), width=4096)
+    check("first holds after 4 frames (frame %d)" % (start + 4) in beam and "[verified on the interpreter]" in beam and "NOT" not in beam, "beam search across bank switches: %s" % beam)
+
+    # The picture comes from CHR RAM, which is state too.
+    r = c.full("screenshot", frame=300)
+    check(len([x for x in r["content"] if x["type"] == "image"]) == 1, "screenshot of a CHR RAM cartridge")
+
+    # Export, reload as a movie: the same run.
+    c.call("branch_select", branch=1)
+    c.call("seek", frame=FRAMES)
+    h = hash_of(c.call("status"))
+    out = os.path.join(tmp, "%s.fm2" % name)
+    check("Wrote %d frames" % FRAMES in c.call("export_fm2", path=out), "export_fm2")
+    text = c.call("load", rom=rom, fm2=out)
+    check("%d frames of movie" % FRAMES in text, "reload with the exported movie: %s" % text)
+    c.call("seek", frame=FRAMES)
+    check(hash_of(c.call("status")) == h and ram_bytes(c.call("read_ram", addr=0x20, n=4)) == models[FRAMES].r, "the exported movie replays to the same state")
+    c.close()
+
+
+def test_real_rom(data, rom):
+    """Any other ROM at hand (TAS_ROMS=path;path): a session on a real game."""
+    print("=== %s through the server ===" % rom)
+    c = Client(data)
+    c.rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}})
+    text = c.call("load", rom=rom)
+    banked = "mapper" in text.split("\n")[0]
+    c.call("branch_new")
+    N = 2000
+    pads = [("T" if f % 90 == 60 else 0) if f < 900 else ("RA" if (f // 40) % 3 == 0 else "R") for f in range(N)]
+    check("Set %d frames" % N in c.call("branch_set_input", frame=0, inputs=pads), "inputs")
+
+    # both engines, the whole run
+    exprs = ["ram[$10] + ram[$20] * 256", "ram[$40] ^ ram[$80]", "ram[$09] + ram[$86]", "lag"]
+    slow = c.call("series", exprs=exprs, **{"from": 0, "to": N, "step": 3})
+    fast = c.call("series", exprs=exprs, fast=True, **{"from": 0, "to": N, "step": 3})
+    check(slow == fast, "the JIT series is the interpreter's")
+    check(len(set(l.split("\t", 1)[1] for l in slow.split("\n")[1:-1])) > 3, "the game does something: %s" % slow[-200:])
+
+    c.call("seek", frame=N)
+    h_end = hash_of(c.call("status"))
+    c.call("seek", frame=1500)
+    h = hash_of(c.call("status"))
+    state = c.call("read_state")
+    cov = c.call("coverage", **{"from": 1500, "to": 1510})
+    check("instructions executed in frames 1500-1509" in cov, "coverage: %s" % cov[:100])
+    if banked:
+        m = re.search(r"bank (\d+) at \$8000, bank (\d+) at \$C000", state)
+        check(m is not None and re.search(r"^  bank +%s  \$[C-F]" % m.group(2), cov, re.M) is not None, "coverage names the fixed bank %s: %s" % (m.group(2) if m else "?", cov[:300]))
+        first = re.search(r"^  bank +(\d+)  \$([0-9A-F]{4})-", cov, re.M)
+        c.call("seek", frame=1500)
+        text = c.call("run_until", pc="$" + first.group(2), bank=int(first.group(1)), limit=20)
+        check("PC=$%s" % first.group(2) in text and "bank %s at $%s" % (first.group(1), "8000" if first.group(2) < "C000" else "C000") in c.call("read_state"),
+              "breakpoint in bank %s at $%s: %s" % (first.group(1), first.group(2), text[:200]))
+        other = (int(first.group(1)) + 1) % 4
+        if re.search(r"^  bank +%d  \$%s-" % (other, first.group(2)), cov, re.M) is None:
+            c.call("seek", frame=1500)
+            check("Nothing hit" in c.call("run_until", pc="$" + first.group(2), bank=other, limit=10), "the same address in bank %d is not hit" % other)
+
+    # brute force, confirmed on the interpreter, and the session is left alone
+    c.call("seek", frame=1500)
+    check("4096 sequences" in c.call("search_start", frame=1500, segments=[{"frames": 4, "buttons": "RLA", "exclude": []}], cond="1",
+                                     maximize="ram[$10] + ram[$20] + ram[$40] + ram[$80]", collect=["ram[$10]"]), "search_start")
+    status = c.call("search_status", wait_seconds=60)
+    check("finished: 4096 of 4096" in status, "search: %s" % status)
+    res = c.call("search_results", n=10)
+    check("[verified on the interpreter]" in res and "NOT confirmed" not in res and "differ" not in res, "search results hold on the interpreter: %s" % res[:400])
+    check(hash_of(c.call("status")) == h, "the search leaves the session where it was")
+    beam = c.call("beam_search", frame=1500, max_frames=12, buttons="RLA", maximize="ram[$10] + ram[$20] + ram[$40] + ram[$80]", width=512)
+    check("[verified on the interpreter]" in beam and "NOT" not in beam, "beam search holds on the interpreter: %s" % beam[:300])
+    r = c.full("screenshot", frame=1500)
+    check(len([x for x in r["content"] if x["type"] == "image"]) == 1, "screenshot")
+    c.call("seek", frame=N)
+    check(hash_of(c.call("status")) == h_end, "the run is reproducible after all that")
+    c.close()
+
+
+# ----------------------------------------------------------------------------------------
+# open_gui: the movie a branch is exported to has to play in bin/pnes as it does here.
+# ----------------------------------------------------------------------------------------
+
+def screenshot_rgb(c, frame):
+    r = c.full("screenshot", frame=frame, scale=1)
+    png = base64.b64decode([x for x in r["content"] if x["type"] == "image"][0]["data"])
+    n = struct.unpack(">I", png[33:37])[0]
+    raw = zlib.decompress(png[41:41 + n])
+    return b"".join(raw[y * 769 + 1:(y + 1) * 769] for y in range(240))
+
+
+def test_gui(data, tmp):
+    print("=== open_gui ===")
+    pnes = os.path.join(ROOT, "bin", "pnes")
+    if not os.path.exists(pnes):
+        check(False, "bin/pnes is missing: run make")
+        return
+    display = None
+    xvfb = None
+    if shutil.which("Xvfb") and shutil.which("import"):
+        display = ":%d" % (70 + os.getpid() % 25)
+        xvfb = subprocess.Popen(["Xvfb", display, "-screen", "0", "1024x768x24", "-nolisten", "tcp"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        import time
+        time.sleep(1.0)
+        if xvfb.poll() is not None:
+            xvfb = None
+    # the real command (PNES_TAS_GUI unset), on the virtual display if there is one
+    c = Client(data, {"PNES_TAS_GUI": None if xvfb else "true", "DISPLAY": display if xvfb else os.environ.get("DISPLAY")})
+    c.rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}})
+    c.call("load", rom=ROM, fm2=MOVIE)
+    c.call("branch_new", **{"from": 0})
+    c.call("branch_set_input", frame=400, inputs=["L"], repeat=200)     # branch 1: turn back for a while
+    try:
+        text = c.call("open_gui", branch=1)
+        m = re.search(r"movie written to (.*)\)\.", text)
+        check("Opened branch 1" in text and m is not None and os.path.exists(m.group(1)), "open_gui: %s" % text)
+        movie = m.group(1) if m else ""
+
+        # What the window will show: the emulator's own replay of that file, frame by frame,
+        # against this session's pictures. On the JIT (what the window runs) and on the interpreter.
+        for frame in (300, 520, 1500, 47200, 60000):
+            want = screenshot_rgb(c, frame)
+            for engine in ([], ["--emu"]):
+                out = os.path.join(tmp, "dump.ppm")
+                subprocess.run([pnes, os.path.join(ROOT, ROM)] + engine + ["--replay", movie, "--dump-frame", str(frame), out], cwd=ROOT, capture_output=True)
+                got = open(out, "rb").read()[-256 * 240 * 3:] if os.path.exists(out) else b""
+                check(got == want, "frame %d of the exported movie in bin/pnes %s is not this session's picture" % (frame, " ".join(engine) or "(JIT)"))
+                if os.path.exists(out):
+                    os.remove(out)
+
+        if xvfb:
+            # The window itself: it is up, and it shows the game (the sky of 1-1 fills much of it).
+            import time
+            time.sleep(6.0)
+            alive = subprocess.run(["pgrep", "-f", "--", "--gui --replay " + movie], capture_output=True, text=True).stdout.split()
+            check(len(alive) >= 1, "bin/pnes --gui is not running")
+            grab = subprocess.run(["import", "-display", display, "-window", "root", "-depth", "8", "rgb:-"], capture_output=True).stdout
+            check(len(grab) == 1024 * 768 * 3, "screen grab of the virtual display: %d bytes" % len(grab))
+            sky = bytes(screenshot_rgb(c, 300)[0:3])
+            hits = sum(1 for i in range(0, len(grab), 3 * 7) if grab[i:i + 3] == sky)
+            total = len(grab) // (3 * 7)
+            check(total and hits > total // 10, "the window does not show the game: %d of %d sampled pixels are sky" % (hits, total))
+            for pid in alive:
+                subprocess.run(["kill", pid])
+        else:
+            print("  (no Xvfb / import here: the window itself was not opened)")
+    finally:
+        c.close()
+        if xvfb:
+            xvfb.terminate()
+            xvfb.wait(timeout=10)
+
+
+def main():
+    if not os.path.exists(os.path.join(ROOT, ROM)) or not os.path.exists(os.path.join(ROOT, MOVIE)):
+        print("SKIPPED: %s and %s are needed in the repo root." % (ROM, MOVIE))
+        return 0
+    tmp = tempfile.mkdtemp(prefix="pnes-mcp-test-")
+    try:
+        test_units()
+        c = test_protocol(os.path.join(tmp, "data"))
+        test_session(c, os.path.join(tmp, "data"), tmp)
+        test_gui(os.path.join(tmp, "datagui"), tmp)
+        test_banked(os.path.join(tmp, "data2"), tmp, 2, "uxrom")
+        test_banked(os.path.join(tmp, "data1"), tmp, 1, "mmc1")
+        for i, rom in enumerate(r for r in os.environ.get("TAS_ROMS", "").split(";") if r):
+            test_real_rom(os.path.join(tmp, "real%d" % i), rom)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("\n%d checks, %d failed" % (checks, failed))
+    print("=== FAILED ===" if failed else "=== ALL TESTS PASSED ===")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

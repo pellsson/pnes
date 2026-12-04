@@ -18,6 +18,8 @@ def dispatch_function(op):
 	#if len(op['wflags']):
 	#	s += '\tUPDATE_FLAGS_%s();\n' % (''.join(op['wflags']))
 	s += '\tUPDATE_CYCLES(%d);\n' % (op['cycles'])
+	if op['operand'] in ['ABS_X', 'ABS_Y', 'IND_Y'] and op['mnem'] not in ['STA', 'STX', 'STY', 'ASL', 'LSR', 'ROL', 'ROR', 'INC', 'DEC']:
+		s += '\tUPDATE_CYCLES_PAGE_CROSS(base, addr);\n'
 	s += '}\n'
 	return s
 

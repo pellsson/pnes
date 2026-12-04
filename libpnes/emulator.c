@@ -52,6 +52,11 @@ pnes_inline static void interrupt(int_type_t type)
 		push(pnes->pc & 0xFF);
 		push(pnes->status | PNES_FLAG_X | ((int_type_brk == type) ? PNES_FLAG_B : 0));
 	}
+	else
+	{
+		// Reset goes through the same three pushes with writes suppressed: SP is $FD after power on.
+		pnes->sp -= 3;
+	}
 	pnes->status |= PNES_FLAG_I;
 	pnes->pc = pnes_read_u16(int_vectors[type]);
 }
@@ -64,8 +69,14 @@ pnes_inline static void interrupt(int_type_t type)
 #define DECODE_ZPG_X() 	uint16_t addr = (pnes_read_u8(pnes->pc++) + pnes->x) & 0xFF
 #define DECODE_ZPG_Y() 	uint16_t addr = (pnes_read_u8(pnes->pc++) + pnes->y) & 0xFF
 #define DECODE_ABS() 	uint16_t addr = pnes_read_u16((pnes->pc += 2) - 2)
-#define DECODE_ABS_X() 	uint16_t addr = pnes_read_u16((pnes->pc += 2) - 2) + pnes->x
-#define DECODE_ABS_Y() 	uint16_t addr = pnes_read_u16((pnes->pc += 2) - 2) + pnes->y
+#define DECODE_ABS_X() \
+	const uint16_t base = pnes_read_u16((pnes->pc += 2) - 2); \
+	uint16_t addr = base + pnes->x; \
+	(void)base
+#define DECODE_ABS_Y() \
+	const uint16_t base = pnes_read_u16((pnes->pc += 2) - 2); \
+	uint16_t addr = base + pnes->y; \
+	(void)base
 #define DECODE_JMP() 	uint16_t addr = pnes_read_u16((pnes->pc += 2) - 2)
 #define DECODE_IND() \
 	uint16_t addr = pnes_read_u16((pnes->pc += 2) - 2); \
@@ -75,7 +86,9 @@ pnes_inline static void interrupt(int_type_t type)
 	addr = read_u16_no_carry(addr)
 #define DECODE_IND_Y() \
 	DECODE_ZPG(); \
-	addr = read_u16_no_carry(addr) + pnes->y
+	const uint16_t base = read_u16_no_carry(addr); \
+	addr = base + pnes->y; \
+	(void)base
 
 #define EXECUTE_INVALID() \
 	pnes_errorf("Executing invalid instruction\n"); \
@@ -86,7 +99,14 @@ pnes_inline static void interrupt(int_type_t type)
 	pnes->status = (pnes->status & ~PNES_FLAG_C) | ((reg >= v) ? PNES_FLAG_C : 0)
 #define EXECUTE_LOAD(reg) update_nz(reg = v)
 #define EXECUTE_STORE(reg) pnes_write_u8(addr, reg)
-#define EXECUTE_BRANCH(flag, c) if((c) == (pnes->status & (flag))) { pnes->pc += ((s8)v); }
+// A taken branch costs one more cycle, two if it lands in another page.
+#define EXECUTE_BRANCH(flag, c) \
+	if((c) == (pnes->status & (flag))) \
+	{ \
+		const u16 from = pnes->pc; \
+		pnes->pc += ((s8)v); \
+		UPDATE_CYCLES(1 + (((from ^ pnes->pc) & 0xFF00) ? 1 : 0)); \
+	}
 #define EXECUTE_NOP()
 #define EXECUTE_BRK() pnes->pc += 1; interrupt(int_type_brk)
 #define EXECUTE_JMP() pnes->pc = addr
@@ -193,6 +213,13 @@ pnes_inline static void interrupt(int_type_t type)
 	pnes->cpuclk += PNES_CPU_TO_MASTER(n); \
 	pnes->emuclk += PNES_CPU_TO_MASTER(n); \
 	pnes->intclk -= PNES_CPU_TO_MASTER(n)
+
+// Indexed reads cost one more cycle when the index carries into the next page.
+#define UPDATE_CYCLES_PAGE_CROSS(base, addr) \
+	if(((base) ^ (addr)) & 0xFF00) \
+	{ \
+		UPDATE_CYCLES(1); \
+	}
 
 #include "gen_emulator.h"
 

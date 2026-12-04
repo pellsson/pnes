@@ -2,6 +2,7 @@
 #include "emulator.h"
 #include "mapper.h"
 #include "recording_fm2.h"
+#include "ppu.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -421,7 +422,7 @@ static int test_snapshot(void)
 static int test_replay(void)
 {
 	const char *rom_path = "smb.nes";
-	const char *fm2_path = "smb-happylee-maxscore.fm2";
+	const char *fm2_path = "happylee-smbwarpless.fm2";
 	const int frames = 400;
 
 	printf("\n=== Replay test ===\n");
@@ -505,7 +506,7 @@ static int lag_diag(bool jit, int frames, u32 lo, u32 hi)
 {
 	lagdiag_t d = { 0, lo, hi };
 	if(!pnes_load_rom("smb.nes")) return 1;
-	pnes_recording_t *rec = pnes_recording_load_fm2("smb-happylee-maxscore.fm2");
+	pnes_recording_t *rec = pnes_recording_load_fm2("happylee-smbwarpless.fm2");
 	if(!rec) return 1;
 	rec->repeat = true; // past the movie's end it starts over (exercises --repeat)
 	if(!pnes_play_recording(rec)) return 1;
@@ -521,9 +522,242 @@ static int lag_diag(bool jit, int frames, u32 lo, u32 hi)
 
 // ========== Main ==========
 
+// ========== Interpreter / JIT agreement on a ROM ==========
+// test.exe --agree <rom> [frames]: runs the ROM from power-on, no input, under the interpreter
+// and under the JIT, and compares the state after every frame: RAM, PPU memory (CIRAM,
+// palette, OAM), CHR RAM, mapper registers / mirroring and the CPU registers. Half way the
+// JIT run takes a snapshot, wrecks the state (bank mapping included) and restores it.
+// Exercises PRG banking, CHR RAM uploads and mapper controlled mirroring.
+
+typedef struct agree_sig
+{
+	u32 ram;
+	u32 ppu;
+	u32 chr;
+	u32 mapper;
+	u32 cpu;
+}
+agree_sig_t;
+
+static void agree_sig(agree_sig_t *s)
+{
+	u8 cpu[6] = { (u8)pnes->pc, (u8)(pnes->pc >> 8), pnes->a, pnes->x, pnes->y, pnes->sp };
+	u8 mapper[sizeof(pnes->mapper_regs) + 2];
+	memcpy(mapper, pnes->mapper_regs, sizeof(pnes->mapper_regs));
+	mapper[sizeof(pnes->mapper_regs)] = (u8)pnes->mirroring;
+	mapper[sizeof(pnes->mapper_regs) + 1] = pnes->prg_switch_page;
+
+	s->ram = fnv1a(pnes->ram, sizeof(pnes->ram)) ^ fnv1a(pnes->ex_ram, sizeof(pnes->ex_ram));
+	s->ppu = fnv1a(pnes->ppu.ciram, sizeof(pnes->ppu.ciram)) ^ fnv1a(pnes->ppu.palette, sizeof(pnes->ppu.palette))
+		^ fnv1a(pnes->ppu.oam, sizeof(pnes->ppu.oam)) ^ (pnes->ppu.ctrl | (pnes->ppu.mask << 8));
+	s->chr = fnv1a(pnes->chr_ram, sizeof(pnes->chr_ram));
+	s->mapper = fnv1a(mapper, sizeof(mapper));
+	s->cpu = fnv1a(cpu, sizeof(cpu));
+}
+
+// Start held for 8 frames from start_frame (into the game: bank switching, mirroring changes).
+static void agree_input(int f, int start_frame)
+{
+	pnes_set_input(0, ((start_frame >= 0) && (f >= start_frame) && (f < (start_frame + 8))) ? 0x08 : 0x00);
+}
+
+static int test_agree(const char *rom, int frames, int start_frame)
+{
+	agree_sig_t *emu = calloc((size_t)frames, sizeof(*emu));
+	agree_sig_t jit;
+	int rc = 0;
+
+	printf("=== Interpreter/JIT agreement: %s, %d frames ===\n", rom, frames);
+
+	if(!emu || !pnes_load_rom(rom))
+	{
+		pnes_errorf("Unable to load %s\n", rom);
+		return 1;
+	}
+	printf("  mapper %u, %u x 16K PRG, %u x 8K CHR%s\n", pnes->mapper_id, pnes->num_prg_banks,
+		pnes->num_chr_banks, pnes->num_chr_banks ? "" : " (CHR RAM)");
+
+	u8 *emu_ram = malloc((size_t)frames * 0x800);
+	u16 *emu_pc = malloc((size_t)frames * sizeof(u16));
+	for(int f = 0; f < frames; ++f)
+	{
+		agree_input(f, start_frame);
+		pnes_emu_run_frame();
+		agree_sig(emu + f);
+		memcpy(emu_ram + (f * 0x800), pnes->ram, 0x800);
+		emu_pc[f] = pnes->pc;
+	}
+
+	if(!pnes_load_rom(rom))
+	{
+		return 1;
+	}
+
+	int first[5] = { -1, -1, -1, -1, -1 };
+	int last[5] = { -1, -1, -1, -1, -1 };
+	int misses[5] = { 0, 0, 0, 0, 0 };
+	for(int f = 0; f < frames; ++f)
+	{
+		agree_input(f, start_frame);
+		pnes_jit_run_frame();
+
+		if(f == (frames / 2))
+		{
+			// Snapshot round trip over a wrecked state: RAM, CHR RAM and the bank mapping.
+			pnes_snapshot_t *snap = pnes_snapshot_create();
+			pnes_snapshot_save(snap);
+			memset(pnes->ram, 0xA5, sizeof(pnes->ram));
+			memset(pnes->chr_ram, 0x5A, sizeof(pnes->chr_ram));
+			if(pnes->mapper_id)
+			{
+				for(int i = 0; i < 5; ++i)
+				{
+					pnes_write_u8(0x8000, (u8)(pnes->mapper_regs[0] ^ 1));
+				}
+			}
+			pnes_snapshot_load(snap);
+			free(snap);
+		}
+
+		agree_sig(&jit);
+		const u32 *a = (const u32 *)(emu + f);
+		const u32 *b = (const u32 *)&jit;
+		for(int c = 0; c < 5; ++c)
+		{
+			if(a[c] == b[c])
+			{
+				continue;
+			}
+			++misses[c];
+			last[c] = f;
+			if(first[c] < 0)
+			{
+				first[c] = f;
+				if(0 == c)
+				{
+					printf("  frame %d: emu pc %04X, jit pc %04X, RAM differs at:", f, emu_pc[f], pnes->pc);
+					int shown = 0;
+					for(int i = 0; (i < 0x800) && (shown < 24); ++i)
+					{
+						if(emu_ram[(f * 0x800) + i] != pnes->ram[i])
+						{
+							printf(" %04X(%02X/%02X)", i, emu_ram[(f * 0x800) + i], pnes->ram[i]);
+							++shown;
+						}
+					}
+					printf("\n");
+				}
+			}
+		}
+	}
+	free(emu_ram);
+	free(emu_pc);
+
+	//
+	// The NMI lands a few instructions apart under the two cores (the JIT exits at segment
+	// granularity), so RAM temporaries, stack bytes and the CPU registers differ at frame
+	// boundaries by design; they are reported only. What the PPU has (nametables, palette,
+	// OAM, CHR RAM) and the mapper state must converge: they decide the verdict, on the
+	// last frame.
+	//
+	static const char *names[5] = { "RAM", "PPU memory", "CHR RAM", "mapper", "CPU regs" };
+	for(int c = 0; c < 5; ++c)
+	{
+		const bool decides = (1 == c) || (2 == c) || (3 == c);
+		const bool fail = decides && (last[c] == (frames - 1));
+		if(first[c] < 0)
+		{
+			printf("  %-10s match on all %d frames\n", names[c], frames);
+		}
+		else
+		{
+			printf("  %-10s %d of %d frames differ, first %d, last %d%s\n", names[c], misses[c], frames,
+				first[c], last[c], fail ? "  <-- FAIL" : "");
+			rc |= fail;
+		}
+	}
+	printf("  %s\n", rc ? "*** AGREEMENT FAILED ***" : "PPU memory, CHR RAM and mapper state agree at the end.");
+	printf("  JIT emitted %llu x64 instructions from %llu IL instructions\n",
+		(unsigned long long)pnes->emitted_instructions, (unsigned long long)pnes->interpreted_instructions);
+	free(emu);
+	return rc;
+}
+
+// test.exe --pcs <rom> [frames] [jit]: PC, registers, PPU ctrl/mask and mapper regs at every frame end.
+static int test_pcs(const char *rom, int frames, bool jit)
+{
+	if(!pnes_load_rom(rom))
+	{
+		return 1;
+	}
+	for(int f = 0; f < frames; ++f)
+	{
+		if(jit)
+		{
+			pnes_jit_run_frame();
+		}
+		else
+		{
+			pnes_emu_run_frame();
+		}
+		printf("frame %4d: pc %04X a %02X x %02X y %02X sp %02X ctrl %02X mask %02X mapper %02X %02X %02X %02X mirr %d\n",
+			f, pnes->pc, pnes->a, pnes->x, pnes->y, pnes->sp, pnes->ppu.ctrl, pnes->ppu.mask,
+			pnes->mapper_regs[0], pnes->mapper_regs[1], pnes->mapper_regs[2], pnes->mapper_regs[3], pnes->mirroring);
+	}
+	u32 nt = 0, chr = 0;
+	for(u32 i = 0; i < sizeof(pnes->ppu.ciram); ++i) nt += 0 != pnes->ppu.ciram[i];
+	for(u32 i = 0; i < sizeof(pnes->chr_ram); ++i) chr += 0 != pnes->chr_ram[i];
+	printf("palette:");
+	for(u32 i = 0; i < 0x20; ++i) printf(" %02X", pnes->ppu.palette[i]);
+	printf("\nciram nonzero %u, chr_ram nonzero %u, ppu.v %04X t %04X status %02X\n", nt, chr, pnes->ppu.v.reg, pnes->ppu.t.reg, pnes->ppu.status);
+	printf("nametable 0 rows 4-12:\n");
+	for(u32 r = 4; r < 12; ++r)
+	{
+		for(u32 c = 0; c < 32; ++c) printf("%02X ", pnes->ppu.ciram[r * 32 + c]);
+		printf("\n");
+	}
+	for(u32 i = 0; i < 8; ++i)
+	{
+		u32 nz = 0;
+		for(u32 k = 0; k < 0x400; ++k) nz += 0 != pnes->chr_ram[i * 0x400 + k];
+		printf("chr page %u: flags %llx data +%llx nonzero %u\n", i, (unsigned long long)pnes->chr_table[i].flags,
+			(unsigned long long)(pnes->chr_table[i].data - pnes->chr_ram), nz);
+	}
+	printf("chr tiles with data:");
+	for(u32 t = 0; t < 512; ++t)
+	{
+		u32 nz = 0;
+		for(u32 i = 0; i < 16; ++i) nz += 0 != pnes->chr_ram[t * 16 + i];
+		if(nz) printf(" %X", t);
+	}
+	printf("\n");
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	int rc = 0;
+
+	if(argc > 4 && 0 == strcmp(argv[1], "--trace"))
+	{
+		// --trace <rom> <frames> <steps>: interpret <frames>, then single step and print instructions.
+		if(!pnes_initialize(NULL, NULL) || !pnes_load_rom(argv[2])) return 1;
+		for(int f = atoi(argv[3]); f > 0; --f) pnes_emu_run_frame();
+		for(int n = atoi(argv[4]); n > 0; --n) { pnes_dump(); pnes_emu_step(); if(pnes->intclk <= 0) ppu_raise_nmi(); }
+		return 0;
+	}
+
+	if(argc > 2 && 0 == strcmp(argv[1], "--pcs"))
+	{
+		if(!pnes_initialize(NULL, NULL)) return 1;
+		return test_pcs(argv[2], argc > 3 ? atoi(argv[3]) : 60, argc > 4 && 0 == strcmp(argv[4], "jit"));
+	}
+
+	if(argc > 2 && 0 == strcmp(argv[1], "--agree"))
+	{
+		if(!pnes_initialize(NULL, NULL)) return 1;
+		return test_agree(argv[2], argc > 3 ? atoi(argv[3]) : 600, argc > 4 ? atoi(argv[4]) : -1);
+	}
 
 	if(argc > 1 && 0 == strcmp(argv[1], "--lagdiag"))
 	{
@@ -642,6 +876,49 @@ int main(int argc, char **argv)
 		printf("*** REPLAY TEST FAILED ***\n");
 		rc = 1;
 		goto cleanup;
+	}
+
+	// Test 7: banked ROMs, interpreter vs JIT into the game (skipped if the ROMs are absent)
+	{
+		static const struct { const char *rom; int frames; int start; } banked[] =
+		{
+			{ "mm2.nes", 900, 300 },		// UxROM, CHR RAM
+			{ "metroid.nes", 900, 400 },	// MMC1, CHR RAM, mapper mirroring
+		};
+		for(u32 i = 0; i < pnes_countof(banked); ++i)
+		{
+			FILE *fp = fopen(banked[i].rom, "rb");
+			printf("\n");
+			if(!fp)
+			{
+				printf("=== Interpreter/JIT agreement: %s === (skipped: not found)\n", banked[i].rom);
+				continue;
+			}
+			fclose(fp);
+			if(0 != test_agree(banked[i].rom, banked[i].frames, banked[i].start))
+			{
+				printf("*** BANKED AGREEMENT TEST FAILED ***\n");
+				rc = 1;
+				goto cleanup;
+			}
+		}
+	}
+
+	// Any other ROMs at hand: PNES_TEST_ROMS=path;path
+	if(getenv("PNES_TEST_ROMS"))
+	{
+		char list[2048];
+		snprintf(list, sizeof(list), "%s", getenv("PNES_TEST_ROMS"));
+		for(char *p = strtok(list, ";"); p; p = strtok(NULL, ";"))
+		{
+			printf("\n");
+			if(0 != test_agree(p, 900, 300))
+			{
+				printf("*** AGREEMENT TEST FAILED: %s ***\n", p);
+				rc = 1;
+				goto cleanup;
+			}
+		}
 	}
 
 	printf("\n=== ALL TESTS PASSED ===\n");

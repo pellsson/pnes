@@ -1,9 +1,104 @@
 #include "pnes.h"
+#include "mapper.h"
+#include "mappers/uxrom.h"
+#include "mappers/mmc1.h"
 
-static void write_u8(pnes_state_t *s, u16 addr, u8 v)
+static pnes_tls const mapper_ops_t *ops = NULL;
+
+//
+// Mapper 0 (NROM): 32K (16K mirrored) fixed PRG, 8K CHR. Nothing to write to.
+//
+static void nrom_write_fixed(pnes_state_t *s, u8 v)
+{
+	(void)s;
+	pnes_fatal("WRITING TO ROM, value %02X", v);
+}
+
+static void nrom_write(pnes_state_t *s, u16 addr, u8 v)
 {
 	(void)s;
 	pnes_fatal("WRITING TO ROM, %04X = %02X", addr, v);
+}
+
+static void nrom_apply(void)
+{
+	mapper_map_prg16(0, 0, true);
+	mapper_map_prg16(1, pnes->num_prg_banks - 1, true);
+	mapper_map_chr(0, 8, 0);
+}
+
+static io_handler_t nrom_direct_write(u16 addr)
+{
+	(void)addr;
+	return (io_handler_t){ (io_fn_t)nrom_write_fixed, io_arg_fixed };
+}
+
+static const mapper_ops_t nrom_ops = { NULL, nrom_apply, nrom_write, nrom_direct_write };
+
+void mapper_map_prg16(u32 slot, u32 bank16, bool fixed)
+{
+	page_info_t *pg = pnes->page_table + pnes_page_idx(ROM_BASE + (slot * 0x4000));
+	const u64 flags = (u64)PAGE_FLAG_IO_WRITE | (fixed ? (u64)PAGE_FLAG_FIXED : 0);
+
+	bank16 %= pnes->num_prg_banks;
+	u8 *data = pnes->rom + (bank16 * 0x4000);
+
+	if((pg->data == data) && (pg->flags == flags))
+	{
+		return;
+	}
+
+	// What is fixed decides what the JIT bakes: a change makes every translation suspect.
+	if(pg->data && ((pg->flags ^ flags) & PAGE_FLAG_FIXED))
+	{
+		pnes_logf("PRG slot %u fixedness changed, dropping translations\n", slot);
+		jit_clear_all();
+	}
+
+	for(u32 i = 0; i < (0x4000 / PAGE_SIZE); ++i, ++pg)
+	{
+		pg->flags = flags;
+		pg->io_read = 0;
+		pg->io_write = ops->write;
+		pg->data = data + (i * PAGE_SIZE);
+		pnes->addr_to_bank_id[pnes_page_idx(ROM_BASE + (slot * 0x4000)) + i] = (u8)bank16;
+	}
+
+	// The lowest switchable slot names the bank domain of translations (jit_cur_bank).
+	pnes->prg_switch_page = 0;
+	for(u32 s = 0; s < 2; ++s)
+	{
+		const u32 page = pnes_page_idx(ROM_BASE + (s * 0x4000));
+		if(!(pnes->page_table[page].flags & PAGE_FLAG_FIXED))
+		{
+			pnes->prg_switch_page = (u8)page;
+			break;
+		}
+	}
+}
+
+void mapper_map_chr(u32 first_1k, u32 count, u32 bank_1k)
+{
+	for(u32 i = 0; i < count; ++i)
+	{
+		page_info_t *pg = pnes->chr_table + first_1k + i;
+		u32 bank = bank_1k + i;
+
+		pg->io_read = 0;
+		pg->io_write = 0;
+		if(pnes->num_chr_banks)
+		{
+			bank %= pnes->num_chr_banks * (0x2000 / CHR_PAGE_SIZE);
+			pg->flags = PAGE_FLAG_FIXED;
+			pg->data = pnes->chr + (bank * CHR_PAGE_SIZE);
+		}
+		else
+		{
+			bank &= (0x2000 / CHR_PAGE_SIZE) - 1;
+			pg->flags = (u64)PAGE_FLAG_FIXED | (u64)PAGE_FLAG_VOLATILE;
+			pg->data = pnes->chr_ram + (bank * CHR_PAGE_SIZE);
+		}
+	}
 }
 
 bool mapper_initialize(u16 mapper_id, u8 sub_mapper)
@@ -14,31 +109,45 @@ bool mapper_initialize(u16 mapper_id, u8 sub_mapper)
 		return false;
 	}
 
-	if(0 == mapper_id)
+	switch(mapper_id)
 	{
-		for(u32 addr = ROM_BASE; addr < 0x10000; addr += PAGE_SIZE)
-		{
-			pnes->page_table[pnes_page_idx(addr)].flags = PAGE_FLAG_FIXED | PAGE_FLAG_IO_WRITE;
-			pnes->page_table[pnes_page_idx(addr)].io_read = 0;
-			pnes->page_table[pnes_page_idx(addr)].io_write = write_u8;
-			pnes->page_table[pnes_page_idx(addr)].data = pnes->rom + (addr - 0x8000);
-		}
-
-		for(u32 addr = 0x0000; addr < 0x2000; addr += CHR_PAGE_SIZE)
-		{
-			pnes->chr_table[chr_page_idx(addr)].flags = PAGE_FLAG_FIXED;
-			pnes->chr_table[chr_page_idx(addr)].io_read = 0;
-			pnes->chr_table[chr_page_idx(addr)].io_write = 0;
-			pnes->chr_table[chr_page_idx(addr)].data = pnes->chr + addr;
-		}
+		case 0:		ops = &nrom_ops; break;
+		case 1:		ops = &mmc1_ops; break;
+		case 2:		ops = &uxrom_ops; break;
+		default:
+			pnes_errorf("Mapper %d not supported.\n", mapper_id);
+			return false;
 	}
-	else
+	pnes->mapper_id = (u8)mapper_id;
+
+	// Nothing mapped yet, so the first apply is not a reconfiguration.
+	for(u32 addr = ROM_BASE; addr < 0x10000; addr += PAGE_SIZE)
 	{
-		pnes_errorf("Mapper %d not supported.\n", mapper_id);
-		return false;
+		memset(pnes->page_table + pnes_page_idx(addr), 0, sizeof(page_info_t));
 	}
+	mapper_power();
+	return true;
+}
 
-	return true;	
+void mapper_apply(void)
+{
+	ops->apply();
+	jit_sync_entries();
+}
+
+void mapper_power(void)
+{
+	memset(pnes->mapper_regs, 0, sizeof(pnes->mapper_regs));
+	if(ops->power)
+	{
+		ops->power();
+	}
+	mapper_apply();
+}
+
+void mapper_restore(void)
+{
+	mapper_apply();
 }
 
 void mapper_set_mirroring(mirroring_t mirr)
@@ -46,3 +155,11 @@ void mapper_set_mirroring(mirroring_t mirr)
 	pnes->mirroring = mirr;
 }
 
+io_handler_t mapper_direct_write(const page_info_t *pg, u16 addr)
+{
+	if(ops->direct_write)
+	{
+		return ops->direct_write(addr);
+	}
+	return (io_handler_t){ (io_fn_t)pg->io_write, io_arg_open };
+}

@@ -162,10 +162,15 @@ typedef struct graph
 	u32 hash_size;
 
 	u32 total_instrs;
+
+	bool follow_banked;	// code in a switchable PRG slot is followed (under the current bank)
+	bool bank_dep;		// it was: verdicts and liveness hold for the current bank only
 }
 graph_t;
 
 graph_t *graph_build(u16 entry, const graph_limits_t *limits);
+// follow_banked false: switchable code ends a path (gend_bank_dynamic), the graph holds under any bank.
+graph_t *graph_build_ex(u16 entry, const graph_limits_t *limits, bool follow_banked);
 void graph_free(graph_t *g);
 
 // Flags live where code at addr starts in context ctx, N V Z C when no node starts there.

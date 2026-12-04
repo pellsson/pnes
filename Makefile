@@ -10,6 +10,7 @@ BIN_PNESEMU=$(BINDIR)/$(PNESEMU)
 .PHONE: test
 .PHONY: pnesemu
 .PHONY: clean
+.PHONY: mcp mcp-test
 
 all: libpnes pnesemu test
 
@@ -25,6 +26,13 @@ pnesemu: $(BINDIR) libpnes
 
 test: $(BINDIR) libpnes
 	$(MAKE) -C test
+
+# TAS tooling (Linux): bin/pnes-tas, the engine behind mcp/server.py. See MCPPLAN.md.
+mcp: $(BINDIR) libpnes
+	$(MAKE) -C mcp
+
+mcp-test: mcp
+	$(MAKE) -C mcp test
 
 clean:
 	$(MAKE) -C libpnes clean

@@ -85,7 +85,7 @@ bool pnes_initialize(const pheap_alloc_config_t *mem_alloc, const pheap_alloc_co
 #endif
 
 	pnes->mapper_id = 0;
-	pnes->num_prg_banks = 1;
+	pnes->num_prg_banks = 2; // 32K until a ROM is loaded (the tests load one by hand)
 
 	pnes->jit_find_branch = (void *)jit_find_branch;
 	pnes->jit_exit = (void *)jit_exit;
@@ -95,6 +95,7 @@ bool pnes_initialize(const pheap_alloc_config_t *mem_alloc, const pheap_alloc_co
 	{
 		pnes->jit_entry[i] = (void *)jit_not_translated;
 	}
+	pnes->jit_entry_bank = 0xFF; // no bank variants mapped
 
 	//
 	// $0000-$1FFF: 2K of RAM, mapped 4 times (pages are 2K).
@@ -356,6 +357,15 @@ bool pnes_load_rom_mem(const void *data, size_t size)
 
 	memcpy(pnes->chr, rom + (INES_ROM_BLOCK_SIZE * h->prg_banks), INES_CHR_BLOCK_SIZE * h->chr_banks);
 
+	// Translations are kept per 16K bank, with one domain reserved for bank independent code.
+	if(actual_banks >= 0x7F)
+	{
+		pnes_errorf("Too many PRG banks for the JIT (%u, max 126).\n", actual_banks);
+		return false;
+	}
+	pnes->num_prg_banks = (u8)actual_banks;
+	pnes->num_chr_banks = h->chr_banks; // 0: 8K CHR RAM
+
 	if(!mapper_initialize(mapper, sub_mapper))
 	{
 		return false;
@@ -384,10 +394,19 @@ void pnes_power_on(void)
 {
 	memset(pnes->ram, 0, sizeof(pnes->ram));
 	memset(pnes->ex_ram, 0, sizeof(pnes->ex_ram));
+	memset(pnes->chr_ram, 0, sizeof(pnes->chr_ram));
 	memset(&pnes->ppu, 0, sizeof(pnes->ppu));
 
+	mapper_power(); // before the reset vector is read
 	emu_power();
 	ppu_power();
+}
+
+// Soft reset (the console's reset button): CPU and PPU restart, memory is kept.
+void pnes_reset(void)
+{
+	emu_reset();
+	ppu_reset();
 }
 
 bool pnes_load_rom(const char *filename)
@@ -465,6 +484,7 @@ bool pnes_snapshot_load(const pnes_snapshot_t *in)
 	}
 	// Overwrites only the saved prefix; the suffix (pointers/JIT/ROM) stays valid.
 	memcpy(pnes, in->data, PNES_SAVE_SIZE);
+	mapper_restore(); // page tables from the restored mapper registers
 	return true;
 }
 
@@ -511,6 +531,36 @@ bool pnes_emu_run_frame(void)
 	return true;
 }
 
+//
+// Exact timing: the JIT stopped in front of a segment that may not fit in what is left of
+// the frame (or in a loop that only waits). The interpreter runs the last instructions, so
+// the frame ends on the instruction an interpreter frame ends on.
+//
+static void jit_exact_frame_end(bool idle_loop)
+{
+	if(idle_loop && (pnes->intclk > 0))
+	{
+		// One turn of the loop, then all the others at once.
+		const u16 pc = pnes->pc;
+		const s32 before = pnes->intclk;
+		emu_step();
+		const s32 turn = before - pnes->intclk;
+
+		if((pc == pnes->pc) && (turn > 0) && (pnes->intclk > 0))
+		{
+			const s64 clocks = (((s64)pnes->intclk + turn - 1) / turn) * turn;
+			pnes->cpuclk += clocks;
+			pnes->emuclk += clocks;
+			pnes->intclk -= (s32)clocks;
+		}
+	}
+	while(pnes->intclk > 0)
+	{
+		emu_step();
+	}
+	emu_sync_from_status();
+}
+
 bool pnes_jit_run_frame(void)
 {
 	if(!pnes->is_powered)
@@ -525,15 +575,21 @@ bool pnes_jit_run_frame(void)
 	{
 		u32 rc = jit_exec();
 
-		if(JIT_EXIT_INFINITE_LOOP == rc)
+		if((JIT_EXIT_INFINITE_LOOP == rc) && !pnes->jit_exact_timing)
 		{
 			// printf("FFWD...\n");
+			emu_sync_to_status(); // the NMI pushes it
 			ppu_ffwd_nmi();
 			break;
 		}
-		else if(JIT_EXIT_INTERRUPT == rc)
+		else if((JIT_EXIT_INTERRUPT == rc) || (JIT_EXIT_INFINITE_LOOP == rc))
 		{
 			// printf("INT at 0x%04X (%lld)...\n", pnes->pc, pnes->cpuclk);
+			emu_sync_to_status(); // the NMI pushes it
+			if(pnes->jit_exact_timing)
+			{
+				jit_exact_frame_end(JIT_EXIT_INFINITE_LOOP == rc);
+			}
 			ppu_raise_nmi();
 			break;
 		}
@@ -544,4 +600,13 @@ bool pnes_jit_run_frame(void)
 	}
 	PNES_STAT(pnes_stats->frames++);
 	return true;
+}
+
+void pnes_jit_set_exact_timing(bool on)
+{
+	if((0 != pnes->jit_exact_timing) != on)
+	{
+		pnes->jit_exact_timing = on ? 1 : 0;
+		jit_clear_all();
+	}
 }
