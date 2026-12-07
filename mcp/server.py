@@ -15,7 +15,8 @@ import zlib
 from urllib.parse import quote
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ENGINE = os.environ.get("PNES_TAS_ENGINE", os.path.join(ROOT, "bin", "pnes-tas"))
+EXE = ".exe" if os.name == "nt" else ""
+ENGINE = os.environ.get("PNES_TAS_ENGINE", os.path.join(ROOT, "bin", "pnes-tas" + EXE))
 DATA = os.environ.get("PNES_TAS_DATA", os.path.join(ROOT, "mcp", "data"))
 
 BUTTONS = "RLDUTSBA"  # FM2 order; bit 7 .. bit 0
@@ -143,7 +144,7 @@ class Engine:
         if self.proc and self.proc.poll() is None:
             return
         if not os.path.exists(ENGINE):
-            raise ToolError("%s is missing: run `make && make -C mcp` in %s" % (ENGINE, ROOT))
+            raise ToolError("%s is missing: run `make && make mcp` (`make-windows.bat` on Windows) in %s" % (ENGINE, ROOT))
         self.proc = subprocess.Popen([ENGINE], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr, cwd=ROOT)
 
     def call(self, command, **args):
@@ -367,7 +368,7 @@ def t_read_state(a):
     p = r["ppu"]
     out = [fmt_cpu(r), "cpu clock %d" % r["cpuclk"]]
     if r["mapper"]:
-        out.append("mapper %d, %d PRG banks of 16K: bank %d at $8000, bank %d at $C000" % (r["mapper"], r["prg_banks"], r["prg"][0], r["prg"][1]))
+        out.append("mapper %d, %d PRG banks of %dK: bank %d at $8000, bank %d at $C000" % (r["mapper"], r["prg_banks"], r["bank_k"], r["prg"][0], r["prg"][1]))
     out += [
            "PPU ctrl=%02X mask=%02X status=%02X v=%04X t=%04X x=%d" % (p["ctrl"], p["mask"], p["status"], p["v"], p["t"], p["x"]),
            "palette " + p["palette"].upper()]
@@ -501,7 +502,8 @@ def t_series(a):
 
 def search_args(a):
     args = {"frame": a.get("frame"), "tail": a.get("tail_frames", 0), "any": a.get("any", False),
-            "cond": S.expr(a["cond"]), "max": a.get("max_sequences"), "threads": a.get("threads")}
+            "cond": S.expr(a["cond"]), "max": a.get("max_sequences"), "presses": a.get("max_presses"), "hold": a.get("press_frames"),
+            "threads": a.get("threads")}
     segments = a.get("segments")
     if not isinstance(segments, list) or not segments:
         raise ToolError("segments is a non-empty list")
@@ -510,6 +512,10 @@ def search_args(a):
         frames, inputs = expand_segment(seg)
         args["seg%d" % i] = "%d:%s" % (frames, ",".join("%02x" % v for v in inputs))
         described.append("%d frame%s x %d inputs" % (frames, "" if frames == 1 else "s", len(inputs)))
+    if a.get("max_presses") or (a.get("press_frames") or 1) > 1:
+        hold = a.get("press_frames") or 1
+        described.append("%s of %d frame%s, idle otherwise" % (
+            ("at most %d press%s" % (a["max_presses"], "" if a["max_presses"] == 1 else "es")) if a.get("max_presses") else "presses", hold, "" if hold == 1 else "s"))
     if "tail_input" in a and a["tail_input"] != "movie":
         args["tail_input"] = parse_input(a["tail_input"])
     if a.get("prune"):
@@ -728,6 +734,19 @@ def beam_inputs(a):
     return inputs
 
 
+def ignore_ranges(items):
+    """["$0A-$0C", "$6FC", 0x200] -> "a-c,6fc,200" for the engine."""
+    if not items:
+        return None
+    out = []
+    for item in items if isinstance(items, list) else [items]:
+        parts = [p.strip() for p in str(item).split("-")] if not isinstance(item, int) else [item]
+        if not 1 <= len(parts) <= 2:
+            raise ToolError("ignore takes addresses or ranges like \"$200-$3FF\"")
+        out.append("-".join("%x" % S.addr(p) for p in parts))
+    return ",".join(out)
+
+
 def t_beam_search(a):
     if a.get("maximize") and a.get("minimize"):
         raise ToolError("maximize or minimize, not both")
@@ -736,8 +755,10 @@ def t_beam_search(a):
     r = S.engine.call("beam", frame=a.get("frame"), depth=a.get("max_frames", 60), width=a.get("width", 512),
                       inputs=",".join("%02x" % v for v in inputs), cond=S.expr(a["cond"]) if a.get("cond") else None,
                       objective=S.expr(objective) if objective else None, minimize=bool(a.get("minimize")),
-                      prune=S.expr(a["prune"]) if a.get("prune") else None, key=S.expr(a["key"]) if a.get("key") else None,
-                      budget=a.get("max_emulated_frames"), threads=a.get("threads"), seconds=a.get("max_seconds"))
+                      prune=S.expr(a["prune"]) if a.get("prune") else None, key=S.expr(a["key"]) if a.get("key") else None, bucket=S.expr(a["bucket"]) if a.get("bucket") else None,
+                      ignore=ignore_ranges(a.get("ignore")),
+                      budget=a.get("max_emulated_frames"), threads=a.get("threads"), seconds=a.get("max_seconds"),
+                      keep_ref=a.get("keep_movie_path"))
     lines = ["From frame %d with %d inputs per frame: %d frames deep, %d frames emulated on %d threads, at most %d states alive." % (
         r["start_frame"], len(inputs), r["levels"], r["emulated"], r["threads"], r["max_states"])]
     early = " before the frame budget ran out" if r["out_of_budget"] else (" before the time ran out (max_seconds)" if r["out_of_time"] else "")
@@ -752,6 +773,18 @@ def t_beam_search(a):
                                                           (" (states were dropped: not exhaustive)" if r["truncated"] else " within the depth: with these inputs it is unreachable")))
     elif early:
         lines.append("Stopped early%s: these are the best states %d frames in." % (early.replace(" before", ","), r["levels"]))
+    ref = r.get("ref")
+    if ref:
+        if ref["alive"]:
+            lines.append("The branch's own path stayed in the search throughout; its worst rank was %d (frame %d)%s." % (
+                ref["worst_rank"] + 1, r["start_frame"] + ref["worst_level"] + 1,
+                ", kept past the width %d times" % ref["rescued"] if ref["rescued"] else ""))
+        elif ref["lost_rank"] < 0:
+            lines.append("The branch's own path left the search at frame %d: no candidate matched it (these inputs cannot follow it, or prune took it)." % (
+                r["start_frame"] + ref["lost_level"] + 1))
+        else:
+            lines.append("The branch's own path was dropped at frame %d: rank %d, objective %d, the last kept had %d." % (
+                r["start_frame"] + ref["lost_level"] + 1, ref["lost_rank"] + 1, ref["lost_objective"], ref["cutoff_objective"]))
     for h in r["results"]:
         line = "#%d: %d frames" % (h["index"], h["frames"])
         if objective:
@@ -836,6 +869,7 @@ def t_scan(a):
     if step < 1 or last < first or (last - first) // step >= 5000:
         raise ToolError("from <= to, step >= 1, at most 5000 start frames")
     args, _, described = search_args({"segments": a["segments"], "cond": "1", "tail_frames": a.get("tail_frames", 0),
+                                      "max_presses": a.get("max_presses"), "press_frames": a.get("press_frames"),
                                       ("maximize" if sign > 0 else "minimize"): metric})
     depth = sum(expand_segment(s)[0] for s in a["segments"]) + a.get("tail_frames", 0)
     status = S.engine.call("status")
@@ -918,7 +952,7 @@ def t_open_gui(a):
     path = os.path.join(S.dir(), "gui-branch%d.fm2" % branch)
     S.engine.call("export", b=branch, path=path)
     cmd = os.environ.get("PNES_TAS_GUI")
-    cmd = cmd.split() if cmd else [os.path.join(ROOT, "bin", "pnes")]
+    cmd = cmd.split() if cmd else [os.path.join(ROOT, "bin", "pnes" + EXE)]
     if not (os.path.exists(cmd[0]) or shutil_which(cmd[0])):
         raise ToolError("%s is missing: run `make` in %s" % (cmd[0], ROOT))
     subprocess.Popen(cmd + [S.rom, "--gui", "--replay", path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, cwd=ROOT)
@@ -969,19 +1003,23 @@ SEARCH_PROPS = {
     "collect": {"type": "array", "description": "Up to 8 values to report per hit: an expression (evaluated at the hit), or {value, when} to sample it on the first frame where `when` holds.",
                 "items": {"type": ["string", "object"]}},
     "max_sequences": INT("Stop after trying this many sequences."),
+    "max_presses": INT("For long windows with few presses: only try sequences with at most this many presses. A press is press_frames frames in a row holding one "
+                       "input of the segment; every other frame has the segment's idle input (the one with the fewest buttons, normally none). "
+                       "60 frames of 8 inputs with at most 2 presses are 87 thousand sequences instead of 8^60."),
+    "press_frames": INT("Frames each press is held (default 1). For games that only see a button held for several frames. A press stays inside its segment."),
     "threads": INT("Threads to use (default: all)."),
 }
 
 TOOLS = [
-    ("load", "Load a ROM (mappers 0 NROM, 1 MMC1, 2 UxROM) and optionally an FM2 movie. Paths are relative to the pnes repo. Frame F always means: the state at the start of frame F, before its input is read.",
-     {"rom": STR("ROM path"), "fm2": STR("FM2 movie path"), "threads": INT("Search threads (default: one per CPU)")}, ["rom"], t_load),
+    ("load", "Load a ROM (mappers 0 NROM, 1 MMC1, 2 UxROM, 9 MMC2) and optionally a movie (FM2, or BizHawk BK2). Paths are relative to the pnes repo. Frame F always means: the state at the start of frame F, before its input is read.",
+     {"rom": STR("ROM path"), "fm2": STR("Movie path: FM2 or BK2"), "threads": INT("Search threads (default: one per CPU)")}, ["rom"], t_load),
     ("status", "Where the session is: ROM, frame, branch, state hash.", {}, [], t_status),
     ("seek", "Go to the start of a frame of the selected branch (interpreter, exact).", {"frame": INT("Frame number")}, ["frame"], t_seek),
     ("run_frame", "Run n whole frames forward on the interpreter (from mid-frame: finishes the current frame first, counted as one).", {"n": INT("Frames (default 1)")}, [], t_run_frame),
     ("step", "Execute up to n instructions on the interpreter. Stops early on a watch hit or at the end of the frame, never crosses a frame boundary.",
      {"n": INT("Instructions (default 1)"), "ignore_watches": BOOL("Do not stop on watches")}, [], t_step),
     ("run_until", "Run until something happens. expr: tested at every frame boundary, prev() is the frame before. pc: until that address is about to execute. watch: until any watch (watch_add) is hit. " + EXPR_HELP,
-     {"expr": STR("Expression"), "pc": ADDR("Code address"), "bank": INT("With pc, on a banked cartridge: only while this 16K PRG bank is mapped there"), "watch": BOOL("Stop on any watch"), "limit": INT("Give up after this many frames (default 3600)")}, [], t_run_until),
+     {"expr": STR("Expression"), "pc": ADDR("Code address"), "bank": INT("With pc, on a banked cartridge: only while this PRG bank (16K, 8K on mapper 9) is mapped there"), "watch": BOOL("Stop on any watch"), "limit": INT("Give up after this many frames (default 3600)")}, [], t_run_until),
     ("read_ram", "Hex dump of CPU memory: $0000-$07FF RAM, $6000-$7FFF cartridge RAM, $8000+ ROM. Registers read as 00.",
      {"addr": ADDR("First address"), "n": INT("Bytes (default 64)")}, [], t_read_ram),
     ("read_state", "CPU registers, next instruction, PPU registers and the sprites on screen.", {}, [], t_read_state),
@@ -990,7 +1028,7 @@ TOOLS = [
      {"from": INT("First frame (default: current)"), "n": INT("Frames (default 60)"), "branch": INT("Branch (default: selected)")}, [], t_inputs),
     ("watch_add", "Watch an address range for reads, writes or execution. To find who writes an address: watch_add it, then run_until(watch=true).",
      {"addr": ADDR("First address"), "last": ADDR("Last address (default: the same)"), "kinds": STR("Any of r, w, x (default 'w')"),
-      "bank": INT("Banked cartridges: for ROM addresses, only while this 16K PRG bank is mapped there (default: any bank)")}, ["addr"], t_watch_add),
+      "bank": INT("Banked cartridges: for ROM addresses, only while this PRG bank (16K, 8K on mapper 9) is mapped there (default: any bank)")}, ["addr"], t_watch_add),
     ("watch_remove", "Remove one watch, or all without an id.", {"id": INT("Watch id")}, [], t_watch_remove),
     ("watch_list", "List watches.", {}, [], t_watch_list),
     ("branch_new", "Copy a branch to edit it. Branch 0 is the movie as loaded and is never changed.",
@@ -1031,8 +1069,9 @@ TOOLS = [
       "always": STR("Buttons held in every input"), "exclude": {"type": "array", "items": {"type": "string"}, "description": "Combinations never pressed together"},
       "inputs": {"type": "array", "items": {"type": ["string", "integer"]}, "description": "Explicit inputs instead of buttons (at most 64)"},
       "cond": STR("Goal"), "maximize": STR("Objective, larger is better"), "minimize": STR("Objective, smaller is better"),
-      "prune": STR("Drop states where this holds"), "key": STR("States with the same key are the same state (default: all of RAM)"),
-      "width": INT("States kept per frame (default 512, max 4096)"), "max_emulated_frames": INT("Frame budget (default 3000000)"),
+      "prune": STR("Drop states where this holds"), "key": STR("States with the same key are the same state (default: all of RAM)"), "ignore": {"type": "array", "items": {"type": ["string", "integer"]}, "description": "RAM addresses or ranges left out of the default key, e.g. [\"$0A-$0C\", \"$200-$3FF\"]: bytes the game rewrites every frame without reading back (controller latches, sprite and name table buffers, sound) only make copies of the same state that use up the width"}, "bucket": STR("Share the width between groups of states: states with the same value form a bucket, and the best of every bucket is kept before any bucket's second best. Use it when the way to the goal first looks worse than the obvious states, e.g. s8(ram[$57])/4*64+ram[$CE]/4 for speed and height"),
+      "width": INT("States kept per frame (default 512, max 262144; max_frames * width at most 64M)"), "max_emulated_frames": INT("Frame budget (default 3000000)"),
+      "keep_movie_path": BOOL("Keep the branch's own path alive when the width would drop it (default true); the result says how it ranked either way"),
       "max_seconds": INT("Give up after this long and return the best so far (default 120, max 3600)"), "threads": INT("Threads (default: all)")}, [], t_beam_search),
     ("beam_apply", "Put a beam_search result in a new branch.", {"index": INT("Result index (default 0)"), "select": BOOL("Select it (default true)")}, [], t_beam_apply),
     ("glitch_hunt", "Glitch hunting: throw random input (each held for a random few frames) at the game from a frame, on the JIT, and report trials that do something a baseline "
@@ -1051,6 +1090,8 @@ TOOLS = [
              "measured by an expression a fixed number of frames later (window + tail; the tail follows the branch). One frame of all buttons = a sensitivity sweep. Confirmed on the interpreter.",
      {"from": INT("First start frame"), "to": INT("Last start frame"), "step": INT("Start frame step (default 1)"), "segments": SEGMENTS,
       "tail_frames": INT("Frames after the window before measuring"), "maximize": STR("Metric, larger is better"), "minimize": STR("Metric, smaller is better"),
+      "max_presses": INT("As in search_start: at most this many presses, the other frames idle"),
+      "press_frames": INT("As in search_start: frames each press is held (default 1)"),
       "time_limit": P("number", "Seconds before returning what it has (default 45)")}, ["from", "to", "segments"], t_scan),
     ("milestones", "Split table: the frame at which each expression first holds (looked for in order), per branch, with the difference to the first branch.",
      {"marks": {"type": "array", "items": {"type": "object"}, "description": "[{name, expr}, ...] in the order they happen"},

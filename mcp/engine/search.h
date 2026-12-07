@@ -13,8 +13,16 @@
 // optional tail of frames with given input. A sequence is a hit when the condition holds:
 // at the very end, or (any) on the first frame boundary where it becomes true.
 //
-// Sequences are numbered 0 .. total-1 (mixed radix, first frame most significant) and each
-// thread takes an equal, contiguous share. A thread walks its share depth first with one
+// max_presses makes a long window with few button presses affordable: only the sequences
+// with at most that many presses are tried. A press is press_frames frames in a row (one
+// unless given) that hold one input other than the first one of their segment; all other
+// frames have that first input (the default, usually no buttons). A press does not cross
+// into the next segment. 60 frames of 8 inputs with at most 2 presses are 87 thousand
+// sequences instead of 8^60.
+//
+// Sequences are numbered 0 .. total-1 in the order of their inputs (first frame most
+// significant, a segment's inputs in the order given) and each thread takes an equal,
+// contiguous share. A thread walks its share depth first with one
 // snapshot per window frame, so the frames a run of sequences have in common are emulated
 // once: the last frame's alternatives each cost a restore and one frame.
 //
@@ -73,6 +81,8 @@ typedef struct search_spec
 	search_value_t value[SEARCH_MAX_VALUES];
 
 	u64 max_sequences;	// stop after this many (0: no limit)
+	u32 max_presses;	// presses a sequence may have (0: any number)
+	u32 press_frames;	// frames a press is held (0: one)
 
 	// The start state: a snapshot taken at a frame boundary, and what is not in it.
 	const pnes_snapshot_t *start;

@@ -1,47 +1,75 @@
-# Linux only. Builds on top of ../bin/libpnes.a (run `make` in the repo root first).
+# TAS engine: bin/pnes-tas (what server.py drives) and bin/tas-test.
+# Builds on top of the libpnes static library (run make in the repo root first).
 OUTDIR=../bin
 OBJDIR=obj
-
-CC?=cc
-CFLAGS=-Wall -Wextra -Wno-unused-function -Wno-attributes -fPIE -pthread
-CFLAGS+=-D_GNU_SOURCE -DPNES_LNX -DPNES_X64 -I../libpnes -Iengine -MD
-
-ifeq ($(debug),yes)
-	CFLAGS+=-O0 -g -DPNES_DEBUG
-else
-	CFLAGS+=-O3
-endif
 
 ENGINE=tas.c expr.c search.c
 TESTS=test_core.c test_expr.c test_debug.c test_search.c test_mapper.c
 
-ENGINE_OBJ=$(ENGINE:%.c=$(OBJDIR)/%.o)
-TEST_OBJ=$(TESTS:%.c=$(OBJDIR)/%.o)
+DEFINES=
+INCLUDES=../libpnes engine
+
+include ../build/make.platform
+
+ifeq ($(platform),windows)
+	ENGINE+=plat_win.c
+	EXE=.exe
+	# stdatomic.h and _Alignas need C11; MSVC still has its atomics behind a switch.
+	CFLAGS+=/std:c11 /experimental:c11atomics
+	# warning C4324: structure was padded due to alignment specifier (that is the point)
+	CWARNFLAGS+=/wd4324
+	# The main thread gets the 8 MB of stack it has on Linux.
+	LDFLAGS+=/STACK:8388608
+else
+	EXE=
+endif
+
+TAS_TEST=$(OUTDIR)/tas-test$(EXE)
+PNES_TAS=$(OUTDIR)/pnes-tas$(EXE)
+
+ENGINE_OBJ=$(ENGINE:%.c=$(OBJDIR)/%$(OBJEXT))
+TEST_OBJ=$(TESTS:%.c=$(OBJDIR)/%$(OBJEXT))
+MAIN_OBJ=$(OBJDIR)/main$(OBJEXT)
+OBJECTS=$(ENGINE_OBJ) $(TEST_OBJ) $(MAIN_OBJ)
+
+CDEFS=$(foreach define, $(DEFINES), $(DFLAG)$(define))
+INCS=$(foreach include, $(INCLUDES), -I$(include))
 
 vpath %.c engine test
 
 .PHONY: all test clean
 
-all: $(OUTDIR)/tas-test $(OUTDIR)/pnes-tas
+all: $(TAS_TEST) $(PNES_TAS)
+	@echo Everything is built.
+
+# Rebuild on any header change (Windows has no auto dependency generation). After `all` so
+# it stays the default goal.
+$(OBJECTS): $(wildcard engine/*.h) $(wildcard test/*.h) $(wildcard ../libpnes/*.h) ../libpnes/pnes.hybrid
 
 # Run from the repo root: the tests look for smb.nes there.
 test: all
-	cd .. && ./bin/tas-test
-	cd .. && python3 mcp/test/test_server.py
+	cd .. && $(call make_path,bin/tas-test$(EXE))
+	cd .. && $(PYTHON) mcp/test/test_server.py
 
-$(OUTDIR)/tas-test: $(ENGINE_OBJ) $(TEST_OBJ) $(OUTDIR)/libpnes.a
-	$(CC) $(ENGINE_OBJ) $(TEST_OBJ) $(OUTDIR)/libpnes.a -pthread -o $@
+$(TAS_TEST): $(OBJDIR) $(ENGINE_OBJ) $(TEST_OBJ) $(OUTDIR)/$(LIBPNES)
+	@echo Linking tas-test...
+	$(V)$(LD) $(ENGINE_OBJ) $(TEST_OBJ) $(LDFLAGS) $(OUTDIR)/$(LIBPNES) $(LDOUT)$@
 
-$(OUTDIR)/pnes-tas: $(ENGINE_OBJ) $(OBJDIR)/main.o $(OUTDIR)/libpnes.a
-	$(CC) $(ENGINE_OBJ) $(OBJDIR)/main.o $(OUTDIR)/libpnes.a -pthread -o $@
-
-$(OBJDIR)/%.o: %.c | $(OBJDIR)
-	$(CC) $(CFLAGS) -c $< -o $@
+$(PNES_TAS): $(OBJDIR) $(ENGINE_OBJ) $(MAIN_OBJ) $(OUTDIR)/$(LIBPNES)
+	@echo Linking pnes-tas...
+	$(V)$(LD) $(ENGINE_OBJ) $(MAIN_OBJ) $(LDFLAGS) $(OUTDIR)/$(LIBPNES) $(LDOUT)$@
 
 $(OBJDIR):
-	mkdir -p $(OBJDIR)
+	@echo Creating object directory...
+	$(V)$(MKDIR) $(MKDIRFLAGS) $(OBJDIR)
+
+$(OBJDIR)/%$(OBJEXT): %.c
+	@echo Compiling $<
+	$(V)$(CC) $(CDEFS) $(CWARNFLAGS) $(INCS) $(CFLAGS) $(GENDEPS) $< $(COUT)$@ -c
 
 clean:
-	rm -rf $(OBJDIR) $(OUTDIR)/tas-test $(OUTDIR)/pnes-tas
+	@echo Cleaning up build...
+	$(V)$(RM) $(RMFLAGS) $(call make_path,$(OBJDIR))
+	$(V)$(RM) $(RMFLAGS) $(call make_path,$(TAS_TEST) $(PNES_TAS))
 
 -include $(OBJDIR)/*.d

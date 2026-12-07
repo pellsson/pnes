@@ -2,7 +2,7 @@
 #include "search.h"
 #include "test.h"
 
-#include <time.h>
+#include "plat.h"
 
 //
 // Search tests. The oracle enumerates every sequence the dumb way (load the start state, run
@@ -68,6 +68,7 @@ typedef struct oracle
 	u32 count;
 	u32 cap;
 	u64 total_hits;
+	u64 sequences;	// that exist (all of them, or those within max_presses)
 	search_hit_t best[SEARCH_MAX_RESULTS];
 	u32 num_best;
 }
@@ -78,7 +79,10 @@ static u32 presses_of(const u8 *in, u32 n)
 	u32 p = 0;
 	for(u32 i = 0; i < n; ++i)
 	{
-		p += (u32)__builtin_popcount(in[i]);
+		for(u8 v = in[i]; v; v &= (u8)(v - 1))
+		{
+			++p;
+		}
 	}
 	return p;
 }
@@ -92,19 +96,56 @@ static bool same_group(const search_spec_t *s, const search_hit_t *a, const sear
 	return (a->sampled == b->sampled) && (0 == memcmp(a->values, b->values, sizeof(s64) * s->num_values));
 }
 
+//
+// With max_presses / press_frames only some of the sequences exist: those that read, from the
+// first frame on, as default inputs and presses (one other input, held, inside its segment).
+// dg: the index of each frame's input in its segment.
+//
+static bool oracle_exists(const search_spec_t *s, const u8 *dg, const u32 *seg_end, u32 depth)
+{
+	const u32 hold = s->press_frames ? s->press_frames : 1;
+	u32 presses = 0;
+
+	for(u32 f = 0; f < depth; )
+	{
+		if(0 == dg[f])
+		{
+			++f;
+			continue;
+		}
+		if((f + hold) > seg_end[f])
+		{
+			return false;
+		}
+		for(u32 h = 1; h < hold; ++h)
+		{
+			if(dg[f + h] != dg[f])
+			{
+				return false;
+			}
+		}
+		f += hold;
+		++presses;
+	}
+	return (0 == s->max_presses) || (presses <= s->max_presses);
+}
+
 static void oracle_run(const search_spec_t *s, oracle_t *o)
 {
 	u32 depth = 0;
 	const u8 *alpha[SEARCH_MAX_DEPTH];
 	u32 radix[SEARCH_MAX_DEPTH];
+	u32 seg_end[SEARCH_MAX_DEPTH];
 	u64 weight[SEARCH_MAX_DEPTH];
 
 	for(u32 i = 0; i < s->num_segments; ++i)
 	{
+		const u32 end = depth + s->seg[i].frames;
 		for(u32 f = 0; f < s->seg[i].frames; ++f)
 		{
 			alpha[depth] = s->seg[i].inputs;
 			radix[depth] = s->seg[i].num_inputs;
+			seg_end[depth] = end;
 			++depth;
 		}
 	}
@@ -119,6 +160,11 @@ static void oracle_run(const search_spec_t *s, oracle_t *o)
 	o->cap = 1024;
 	o->hit = malloc(sizeof(search_hit_t) * o->cap);
 
+	// The sequences that exist are numbered in the order of the full product.
+	u64 number = 0;
+	u8 prev[SEARCH_MAX_DEPTH];
+	bool have_prev = false;
+
 	for(u64 idx = 0; idx < total; ++idx)
 	{
 		search_hit_t h;
@@ -127,6 +173,26 @@ static void oracle_run(const search_spec_t *s, oracle_t *o)
 		u32 sampled = 0;
 		bool hit = false, dead = false;
 		u64 rest = idx;
+
+		u8 dg[SEARCH_MAX_DEPTH];
+		for(u32 f = 0; f < depth; ++f)
+		{
+			dg[f] = (u8)((idx / weight[f]) % radix[f]);
+		}
+		if(!oracle_exists(s, dg, seg_end, depth))
+		{
+			continue;
+		}
+		const u64 this_number = number++;
+
+		// Frames in common with the sequence before it.
+		u32 shared = 0;
+		while(have_prev && (shared < depth) && (prev[shared] == dg[shared]))
+		{
+			++shared;
+		}
+		memcpy(prev, dg, depth);
+		have_prev = true;
 
 		memset(&h, 0, sizeof(h));
 		pnes_snapshot_load(s->start);
@@ -181,11 +247,11 @@ static void oracle_run(const search_spec_t *s, oracle_t *o)
 		}
 
 		h.depth = (h.hit_frame < depth) ? h.hit_frame : depth;
-		h.sequence = idx - (idx % weight[h.depth - 1]);
-		if(h.sequence != idx)
+		if(shared >= h.depth)
 		{
-			continue; // counted when its first sequence was tried
+			continue; // counted when the first sequence with these frames was tried
 		}
+		h.sequence = this_number;
 		memset(h.inputs + h.depth, 0, SEARCH_MAX_DEPTH - h.depth);
 		h.presses = presses_of(h.inputs, h.depth);
 		h.sampled = sampled;
@@ -238,6 +304,7 @@ static void oracle_run(const search_spec_t *s, oracle_t *o)
 	free(gone);
 	free(o->hit);
 	o->hit = NULL;
+	o->sequences = number;
 }
 
 static bool hit_equal(const search_spec_t *s, const search_hit_t *a, const search_hit_t *b)
@@ -273,6 +340,7 @@ static void against_oracle(const char *name, u64 min_hits)
 
 	oracle_run(&g_spec, &o);
 	CHECK(o.total_hits >= min_hits, "%s: the oracle only finds %llu hits, the test is too weak", name, (unsigned long long)o.total_hits);
+	CHECK(o.sequences == total, "%s: %llu sequences, the oracle has %llu", name, (unsigned long long)total, (unsigned long long)o.sequences);
 
 	for(u32 i = 0; i < pnes_countof(threads); ++i)
 	{
@@ -337,6 +405,25 @@ static void test_total(void)
 	CHECK(((u64)1 << 63) == search_total(&g_spec, NULL, 0), "a huge search saturates");
 	g_spec.tail_frames = SEARCH_MAX_TAIL + 1;
 	CHECK(0 == search_total(&g_spec, err, sizeof(err)), "too long a tail");
+
+	// Few presses in a long window: counted, not multiplied.
+	memset(&g_spec, 0, sizeof(g_spec));
+	spec_segment(60, k_lrab, 8);
+	g_spec.max_presses = 2;
+	CHECK((1 + (60 * 7) + (1770 * 49)) == search_total(&g_spec, NULL, 0), "60 frames of 8 inputs, 2 presses");
+	g_spec.press_frames = 2;
+	CHECK((1 + (59 * 7) + (1653 * 49)) == search_total(&g_spec, NULL, 0), "60 frames of 8 inputs, 2 presses of 2 frames");
+	g_spec.max_presses = 0;
+	g_spec.press_frames = 60;
+	CHECK(8 == search_total(&g_spec, NULL, 0), "one press as long as the window");
+	g_spec.press_frames = 61;
+	CHECK(1 == search_total(&g_spec, NULL, 0), "a press that does not fit");
+	g_spec.press_frames = 65;
+	CHECK(0 == search_total(&g_spec, err, sizeof(err)), "a press of 65 frames");
+	memset(&g_spec, 0, sizeof(g_spec));
+	spec_segment(64, k_lrab, 12);
+	g_spec.max_presses = 40;
+	CHECK(((u64)1 << 63) == search_total(&g_spec, NULL, 0), "a huge search with a press limit saturates");
 }
 
 static void test_oracle(tas_t *t)
@@ -431,6 +518,95 @@ static void test_oracle(tas_t *t)
 	g_spec.has_objective = true;
 	must_parse(&g_spec.objective, "ram[$86] + ram[$6D] * 256");
 	against_oracle("64 frame window", 16);
+
+	//
+	// max_presses: a long window in which only a few frames leave the default input.
+	// Everything hits, to check every sequence is tried once and numbered in order.
+	//
+	spec_begin(t, "1", false);
+	spec_segment(7, k_all4, 4);
+	g_spec.max_presses = 2;
+	against_oracle("7 frames, 2 presses", 211);
+
+	// One press: where it is and what it is.
+	spec_begin(t, "ram[$86] != prev(ram[$86])", false);
+	spec_segment(6, k_lrab, 12);
+	g_spec.max_presses = 1;
+	against_oracle("6 frames, 1 press", 1);
+
+	// Segments with different inputs, an early hit and a prune, deduped by value.
+	spec_begin(t, "ram[$86] > prev(ram[$86]) + 1", true);
+	spec_segment(3, k_lr, 3);
+	spec_segment(4, k_all4, 4);
+	spec_segment(2, k_lrab, 12);
+	g_spec.max_presses = 3;
+	g_spec.has_prune = true;
+	must_parse(&g_spec.prune, "ram[$86] < prev(ram[$86])");
+	spec_value("ram[$86]", NULL);
+	against_oracle("3 segments, 3 presses", 1);
+
+	// A limit that is not one: as many presses as frames.
+	spec_begin(t, "1", false);
+	spec_segment(4, k_lr, 3);
+	g_spec.max_presses = 4;
+	against_oracle("4 frames, 4 presses", 81);
+
+	//
+	// press_frames: a press is one input held for several frames.
+	//
+	spec_begin(t, "1", false);
+	spec_segment(8, k_all4, 4);
+	g_spec.max_presses = 2;
+	g_spec.press_frames = 2;
+	against_oracle("8 frames, 2 held presses", 157);
+
+	// Any number of them, in segments they must not cross (the 2 frame one never has a
+	// press of 3), with an early hit and a prune.
+	spec_begin(t, "ram[$86] > prev(ram[$86]) + 1", true);
+	spec_segment(4, k_lr, 3);
+	spec_segment(2, k_lrab, 12);
+	spec_segment(5, k_all4, 4);
+	g_spec.press_frames = 3;
+	g_spec.has_prune = true;
+	must_parse(&g_spec.prune, "ram[$86] < prev(ram[$86])");
+	spec_value("ram[$86]", NULL);
+	against_oracle("3 segments, held presses", 1);
+
+	// Everything hits after two frames: a hit in the middle of a press is counted once.
+	{
+		char cond[64];
+		snprintf(cond, sizeof(cond), "frame >= %u", t->frame + 2);
+		spec_begin(t, cond, true);
+	}
+	spec_segment(5, k_all4, 4);
+	g_spec.max_presses = 2;
+	g_spec.press_frames = 2;
+	against_oracle("early hit inside a press", 7);
+
+	// A window brute force could never do: 60 frames, 12 inputs, 2 presses.
+	spec_begin(t, "1", false);
+	spec_segment(60, k_lrab, 12);
+	g_spec.max_presses = 2;
+	CHECK((1 + (60 * 11) + (1770 * 121)) == search_total(&g_spec, NULL, 0), "60 frames of 12 inputs with 2 presses: %llu sequences",
+		(unsigned long long)search_total(&g_spec, NULL, 0));
+	g_spec.press_frames = 2;
+	CHECK((1 + (59 * 11) + (1653 * 121)) == search_total(&g_spec, NULL, 0), "60 frames of 12 inputs with 2 presses of 2 frames: %llu sequences",
+		(unsigned long long)search_total(&g_spec, NULL, 0));
+	g_spec.press_frames = 0;
+	{
+		static search_hit_t got[SEARCH_MAX_RESULTS];
+		search_status_t st;
+		g_spec.has_objective = true;
+		must_parse(&g_spec.objective, "ram[$86] + ram[$6D] * 256");
+		const u32 n = run_search(0, got, &st);
+		u32 off = 0;
+		for(u32 f = 0; n && (f < 60); ++f)
+		{
+			off += (0 != got[0].inputs[f]);
+		}
+		CHECK((st.done == st.total) && (st.total == 214831) && (n > 0) && (off <= 2), "the sparse 60 frame search: %llu of %llu done, %u results, %u presses in the best",
+			(unsigned long long)st.done, (unsigned long long)st.total, n, off);
+	}
 }
 
 static void test_limits(tas_t *t)

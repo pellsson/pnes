@@ -83,7 +83,7 @@ typedef struct tas_canon
 }
 tas_canon_t;
 
-// pnes_initialize() must have been called on this thread. fm2 may be NULL (empty movie).
+// pnes_initialize() must have been called on this thread. fm2 (an FM2 or BK2 movie) may be NULL (empty movie).
 // Runs the whole movie on the interpreter to build keyframes; ends at frame 0 of branch 0.
 bool tas_load(tas_t *t, const char *rom, const char *fm2);
 void tas_free(tas_t *t);

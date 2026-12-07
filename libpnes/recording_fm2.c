@@ -1,7 +1,5 @@
 #include "pnes.h"
-#include "recording_fm2.h"
-#include "emulator.h"
-#include "ppu.h"
+#include "recording_private.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,39 +40,6 @@ static int b64_decode(const char *in, u8 *out, int out_max)
 		}
 	}
 	return n;
-}
-
-static u8 *read_whole_file(const char *path, size_t *out_size)
-{
-	u8 *data = NULL;
-	size_t size;
-	FILE *fp = fopen(path, "rb");
-	if(!fp)
-	{
-		return NULL;
-	}
-	fseek(fp, 0, SEEK_END);
-	size = (size_t)ftell(fp);
-	fseek(fp, 0, SEEK_SET);
-
-	if(NULL == (data = malloc(size + 1)))
-	{
-		fclose(fp);
-		return NULL;
-	}
-	if(size != fread(data, 1, size, fp))
-	{
-		free(data);
-		fclose(fp);
-		return NULL;
-	}
-	fclose(fp);
-	data[size] = 0; // NUL terminate so we can scan line by line.
-	if(out_size)
-	{
-		*out_size = size;
-	}
-	return data;
 }
 
 // Button column -> NES byte: column i is bit (7 - i); any non-'.'/' ' char is pressed.
@@ -163,23 +128,10 @@ static int header_match(const char *line, const char *key, const char **value)
 	return 1;
 }
 
-pnes_recording_t *pnes_recording_load_fm2(const char *path)
+pnes_recording_t *recording_parse_fm2(const char *data)
 {
-	u8 *data;
 	pnes_recording_t *rec = NULL;
 	u8 *c0 = NULL, *c1 = NULL, *cmd = NULL;
-
-	if(!pnes || !pnes->is_powered)
-	{
-		pnes_errorf("Cant load FM2: no ROM loaded.\n");
-		return NULL;
-	}
-
-	if(NULL == (data = read_whole_file(path, NULL)))
-	{
-		pnes_errorf("Unable to read FM2 file: %s\n", path);
-		return NULL;
-	}
 
 	int port_enabled[2] = { 0, 0 };
 	int have_checksum = 0;
@@ -189,9 +141,9 @@ pnes_recording_t *pnes_recording_load_fm2(const char *path)
 	//
 	// Pass 1: parse the header and count input lines.
 	//
-	for(char *line = (char *)data; *line; )
+	for(const char *line = data; *line; )
 	{
-		char *eol = line;
+		const char *eol = line;
 		while((*eol != '\n') && (*eol != 0))
 		{
 			++eol;
@@ -248,11 +200,10 @@ pnes_recording_t *pnes_recording_load_fm2(const char *path)
 		goto fail;
 	}
 
-	int any_cmd = 0;
 	u32 f = 0;
-	for(char *line = (char *)data; *line && (f < num_frames); )
+	for(const char *line = data; *line && (f < num_frames); )
 	{
-		char *eol = line;
+		const char *eol = line;
 		while((*eol != '\n') && (*eol != 0))
 		{
 			++eol;
@@ -266,7 +217,6 @@ pnes_recording_t *pnes_recording_load_fm2(const char *path)
 
 			u8 command = (nf > 0) ? (u8)parse_uint(fields[0], lengths[0]) : 0;
 			cmd[f] = command;
-			any_cmd |= (command != 0);
 
 			// Fixed columns: field[1] = port0, field[2] = port1.
 			c0[f] = (port_enabled[0] && (nf > 1)) ? parse_buttons(fields[1], lengths[1]) : 0;
@@ -278,129 +228,11 @@ pnes_recording_t *pnes_recording_load_fm2(const char *path)
 	}
 	num_frames = f; // in case the second pass saw fewer (shouldn't happen)
 
-	//
-	// Build the single allocation: the recording header, then each used stream, laid out
-	// contiguously and 4-byte aligned.
-	//
-	{
-		const int use_c0 = port_enabled[0];
-		const int use_c1 = port_enabled[1];
-		const int use_cmd = any_cmd;
-
-		size_t off = sizeof(pnes_recording_t);
-		size_t off_c0 = 0, off_c1 = 0, off_cmd = 0;
-
-		#define RESERVE_STREAM(use, off_var) \
-			do { \
-				if(use) { \
-					off = (off + 3u) & ~(size_t)3u; \
-					off_var = off; \
-					off += sizeof(pnes_input_stream_t) + num_frames; \
-				} \
-			} while(0)
-
-		RESERVE_STREAM(use_c0, off_c0);
-		RESERVE_STREAM(use_c1, off_c1);
-		RESERVE_STREAM(use_cmd, off_cmd);
-		#undef RESERVE_STREAM
-
-		if(NULL == (rec = malloc(off)))
-		{
-			pnes_errorf("Out of memory building recording.\n");
-			goto fail;
-		}
-
-		rec->controllers[0] = NULL;
-		rec->controllers[1] = NULL;
-		rec->commands = NULL;
-
-		#define FILL_STREAM(use, off_var, dst_ptr, src) \
-			do { \
-				if(use) { \
-					pnes_input_stream_t *st = (pnes_input_stream_t *)((u8 *)rec + off_var); \
-					st->num_input_frames = num_frames; \
-					memcpy(st->input_frame, src, num_frames); \
-					dst_ptr = st; \
-				} \
-			} while(0)
-
-		FILL_STREAM(use_c0, off_c0, rec->controllers[0], c0);
-		FILL_STREAM(use_c1, off_c1, rec->controllers[1], c1);
-		FILL_STREAM(use_cmd, off_cmd, rec->commands, cmd);
-		#undef FILL_STREAM
-
-		rec->num_frames = num_frames;
-		rec->start_command = use_cmd ? (cmd[0] & 0x03) : 0;
-		rec->repeat = false;
-	}
-
-	pnes_logf("Loaded FM2: %u frames, controllers %d/%d%s.\n",
-		num_frames, port_enabled[0], port_enabled[1], any_cmd ? ", with commands" : "");
+	rec = recording_build(c0, c1, cmd, num_frames, 0 != port_enabled[0], 0 != port_enabled[1]);
 
 fail:
 	free(c0);
 	free(c1);
 	free(cmd);
-	free(data);
 	return rec;
-}
-
-void pnes_recording_free(pnes_recording_t *rec)
-{
-	free(rec);
-}
-
-static void replay_start_of_frame(pnes_state_t *s, void *ctx)
-{
-	const pnes_recording_t *rec = (const pnes_recording_t *)ctx;
-	u32 f = s->replay_frame;
-
-	if(rec->repeat && (f >= rec->num_frames))
-	{
-		//
-		// Start over. The movie's own frame 0 command (applied below) restarts the console
-		// the way the movie expects; a movie without one began at power-on, so power cycle.
-		//
-		if(0 == rec->start_command)
-		{
-			pnes_power_on();
-		}
-		s->replay_frame = f = 0;
-	}
-
-	if(rec->commands && (f < rec->commands->num_input_frames))
-	{
-		const u8 c = rec->commands->input_frame[f];
-		// CPU and PPU both restart, like FCEUX's PowerNES / ResetNES.
-		if(c & 0x02)
-		{
-			pnes_power_on();
-		}
-		else if(c & 0x01)
-		{
-			emu_reset();
-			ppu_reset();
-		}
-	}
-
-	for(u8 c = 0; c < 2; ++c)
-	{
-		const pnes_input_stream_t *st = rec->controllers[c];
-		const u8 v = (st && (f < st->num_input_frames)) ? st->input_frame[f] : 0;
-		pnes_set_input(c, v);
-	}
-
-	++s->replay_frame;
-}
-
-bool pnes_play_recording(const pnes_recording_t *rec)
-{
-	if(!pnes || !pnes->is_powered)
-	{
-		pnes_errorf("Cant replay: no ROM loaded.\n");
-		return false;
-	}
-	pnes->replay_frame = 0;
-	pnes_set_start_of_frame_callback(replay_start_of_frame, (void *)rec);
-	return true;
 }

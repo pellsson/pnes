@@ -1,6 +1,8 @@
 #include "pnes.h"
 #include "ppu.h"
 #include "emulator.h"
+#include "mapper.h"
+#include "mappers/mmc2.h"
 
 #define VISIBLE_SCANLINES		240
 
@@ -119,7 +121,7 @@ static void write_u8(pnes_state_t *s, u16 addr, u8 val)
 		{
 			addr ^= 0x10;
 		}
-		PPU.palette[addr & 0x1F] = val;
+		PPU.palette[addr & 0x1F] = val & 0x3F; // palette RAM is 6 bits wide
 	}
 	else
 	{
@@ -156,15 +158,8 @@ static pnes_inline void get_t_at(const pnes_state_t *s, u64 clk, ppu_addr_t *add
 // Collision bits of one 8x8 tile: both bit planes or'ed, row r in bits 8*(7-r), i.e. the
 // big endian value of each 8 byte plane. A tile never crosses a CHR page.
 //
-static u64 get_coll(const pnes_state_t *s, u16 chr_addr)
+static u64 tile_coll(const u8 *tile)
 {
-	u32 index = chr_page_idx(chr_addr);
-	if(s->chr_table[index].flags & PAGE_FLAG_IO_READ)
-	{
-		pnes_fatal("Fix me io chr?");
-	}
-
-	const u8 *tile = s->chr_table[index].data + chr_page_off(chr_addr);
 	u64 plane0;
 	u64 plane1;
 	memcpy(&plane0, tile, 8);
@@ -172,14 +167,114 @@ static u64 get_coll(const pnes_state_t *s, u16 chr_addr)
 	return pnes_bswap64(plane0) | pnes_bswap64(plane1);
 }
 
-static u64 get_spr_coll(const pnes_state_t *s, u8 pattern)
+static u64 get_coll(const pnes_state_t *s, u16 chr_addr)
 {
-	return get_coll(s, ((s->ppu.ctrl & 0x08) ? 0x1000 : 0x0000) + ((u16)pattern) * 16);
+	u32 index = chr_page_idx(chr_addr);
+	if(s->chr_table[index].flags & PAGE_FLAG_IO_READ)
+	{
+		pnes_fatal("Fix me io chr?");
+	}
+	return tile_coll(s->chr_table[index].data + chr_page_off(chr_addr));
 }
 
-static u64 get_bg_coll(const pnes_state_t *s, u8 pattern)
+//
+// Nametable address of the tile col columns right of and row rows below the one t points at,
+// stepping the way the PPU does: past column 31 into the nametable beside, past row 29 into
+// the one below.
+//
+static pnes_inline u16 nt_addr_from(ppu_addr_t t, u32 col, u32 row)
 {
-	return get_coll(s, ((s->ppu.ctrl & 0x10) ? 0x1000 : 0x0000) + ((u16)pattern) * 16);
+	u32 nt = t.nt;
+	u32 cx = t.cx + col;
+	u32 cy = t.cy + row;
+
+	nt ^= (cx >> 5) & 1;
+	cx &= 31;
+	if((t.cy < 30) && (cy >= 30))
+	{
+		cy -= 30;
+		nt ^= 2;
+	}
+	return (u16)(0x2000 + (nt * 0x400) + ((cy & 31) * 32) + cx);
+}
+
+//
+// MMC2 (mapper 9) sets a CHR latch whenever the PPU fetches tile $FD or $FE, and the latch
+// picks the bank a pattern table shows from the next fetch on (mappers/mmc2.h). The fetches
+// are not emulated one by one, so what a latch holds is worked out where it decides
+// something: for the sprite 0 hit, from the tiles and sprites the PPU went through before.
+//
+// The background's table, when the PPU is about to fetch the tile col columns right of and
+// row rows below t: a scanline fetches 34 tiles, two of them past the right edge of the
+// picture, so the last $FD/$FE before this one is looked for back along this row, round to
+// its other end (fetched on the scanline above), and then in the row above.
+//
+static u32 mmc2_bg_latch(const pnes_state_t *s, u32 table, ppu_addr_t t, u32 col, u32 row)
+{
+	for(u32 back = 0; back <= ((row > 0) ? 1u : 0u); ++back)
+	{
+		for(u32 i = 1; i <= 34; ++i)
+		{
+			const u32 c = back ? (34 - i) : ((col + 34 - i) % 34);
+			const u8 tile = PPU.ciram[pnes_ciram_index(s->mirroring, nt_addr_from(t, c, row - back))];
+			if((0xFD == tile) || (0xFE == tile))
+			{
+				return (u32)tile - 0xFD;
+			}
+		}
+	}
+	return mmc2_latch(s, table);
+}
+
+//
+// The sprites' table, when the PPU fetches sprite patterns on scanline line: set by the last
+// sprite with tile $FD/$FE fetched on a scanline above (the table at $0000 only reacts to a
+// tile's first row). 8x8 sprites only.
+//
+static u32 mmc2_sprite_latch(const pnes_state_t *s, u32 table, u32 line)
+{
+	u32 latch = mmc2_latch(s, table);
+	u32 best = 0;
+
+	for(u32 i = 0; i < 64; ++i)
+	{
+		const u8 tile = PPU.oam[i].tile;
+		if(((0xFD != tile) && (0xFE != tile)) || (PPU.oam[i].y >= 0xEF))
+		{
+			continue;
+		}
+
+		// 1 + the last scanline its fetch moves the latch
+		const u32 when = 1 + PPU.oam[i].y + ((table || (PPU.oam[i].attr & 0x80)) ? 7u : 0u);
+		if((when <= line) && (when >= best))
+		{
+			best = when;
+			latch = (u32)tile - 0xFD;
+		}
+	}
+	return latch;
+}
+
+static u64 get_spr_coll(const pnes_state_t *s, u8 pattern)
+{
+	const u32 table = (s->ppu.ctrl & 0x08) ? 1 : 0;
+	if(9 == s->mapper_id)
+	{
+		return tile_coll(mmc2_pattern_table(s, table, mmc2_sprite_latch(s, table, PPU.oam[0].y)) + (((u32)pattern) * 16));
+	}
+	return get_coll(s, (u16)((table * 0x1000) + (((u16)pattern) * 16)));
+}
+
+// The background tile col columns right of and row rows below the one t points at.
+static u64 get_bg_coll(const pnes_state_t *s, ppu_addr_t t, u32 col, u32 row)
+{
+	const u32 table = (s->ppu.ctrl & 0x10) ? 1 : 0;
+	const u8 pattern = read_u8(s, nt_addr_from(t, col, row));
+	if(9 == s->mapper_id)
+	{
+		return tile_coll(mmc2_pattern_table(s, table, mmc2_bg_latch(s, table, t, col, row)) + (((u32)pattern) * 16));
+	}
+	return get_coll(s, (u16)((table * 0x1000) + (((u16)pattern) * 16)));
 }
 
 static const u64 left_x_coll_mask[] =
@@ -195,17 +290,16 @@ static const u64 left_x_coll_mask[] =
 	0x0000000000000000
 };
 
-// Collision bits of the 8 pixel wide strip that starts sx pixels into the tile at nt_pos.
-static pnes_inline u64 bg_collision_strip(const pnes_state_t *s, u16 nt_pos, u32 sx)
+// Collision bits of the 8 pixel wide strip that starts sx pixels into that tile.
+static pnes_inline u64 bg_collision_strip(const pnes_state_t *s, ppu_addr_t t, u32 col, u32 row, u32 sx)
 {
-	u64 left = get_bg_coll(s, read_u8(s, nt_pos));
+	u64 left = get_bg_coll(s, t, col, row);
 	if(0 == sx)
 	{
 		return left;
 	}
 
-	// todo - THIS is wrong if your on the edge of the screen? surely it wont collide with something ofscreen
-	u64 right = get_bg_coll(s, read_u8(s, nt_pos + 1));
+	u64 right = get_bg_coll(s, t, col + 1, row);
 
 	u64 mask = left_x_coll_mask[sx];
 	left &= mask;
@@ -215,53 +309,49 @@ static pnes_inline u64 bg_collision_strip(const pnes_state_t *s, u16 nt_pos, u32
 	return left;
 }
 
-// The 8x8 pixels of background that start sx, sy pixels into the tile at nt_pos (sx, sy < 8).
-static pnes_inline u64 bg_collision_map(const pnes_state_t *s, u16 nt_pos, u32 sx, u32 sy)
+// The 8x8 pixels of background that start sx, sy pixels into that tile (sx, sy < 8).
+static pnes_inline u64 bg_collision_map(const pnes_state_t *s, ppu_addr_t t, u32 col, u32 row, u32 sx, u32 sy)
 {
-	const u64 top = bg_collision_strip(s, nt_pos, sx);
+	const u64 top = bg_collision_strip(s, t, col, row, sx);
 	if(0 == sy)
 	{
 		return top;
 	}
 
-	// Rows sy..7 of this tile row, then rows 0..sy-1 of the one below. Like the x direction,
-	// this does not wrap at the edge of the nametable.
-	const u64 bottom = bg_collision_strip(s, nt_pos + 32, sx);
+	// Rows sy..7 of this tile row, then rows 0..sy-1 of the one below.
+	const u64 bottom = bg_collision_strip(s, t, col, row + 1, sx);
 	return (top << (8 * sy)) | (bottom >> (8 * (8 - sy)));
 }
 
 //
 // Sprite 0 against the background at its position. Returns the collision bits (see
-// get_coll) and the clock of the sprite's top left corner as stored in OAM.
+// tile_coll) and the clock of the sprite's top left corner as stored in OAM.
 //
 static pnes_inline u64 spr0_collision(const pnes_state_t *s, u64 *out_clk)
 {
 	ppu_addr_t t;
 	u32 fx;
-	u32 cx;
-	u32 x;
-	u32 cy;
-	u32 fy;
 
 	const u64 clk = s->frame_start_clk + (s64)PNES_PPU_TO_MASTER(((u64)PPU.oam[0].x) + (((u64)PPU.oam[0].y) * PPU_W));
 	*out_clk = clk;
 
 	//
-	// TODO XXX - All this logic is probably wrong if sprite 0 is cut at the left or right edge of the screen.
+	// TODO XXX - This is probably wrong if sprite 0 is cut at the left edge of the screen.
 	//
 	get_t_at(s, clk, &t, &fx);
 
-	x = fx + PPU.oam[0].x + (t.cx * 8);
-	cx = x >> 3;
-	fx = x & 0x07;
-	cy = t.cy + (PPU.oam[0].y >> 3);
-	fy = t.y + (PPU.oam[0].y & 0x07);
-	cy += fy >> 3;
-	fy &= 0x07;
+	// Where the sprite's top left pixel is, in pixels from the tile t points at.
+	const u32 x = fx + PPU.oam[0].x;
+	const u32 y = t.y + PPU.oam[0].y;
 
-	u32 nt_pos = 0x2000 + (t.nt * 0x400) + cx + (cy * 32);
-	u64 bg_coll = bg_collision_map(s, (u16)nt_pos, fx, fy); // TODO XXX y+1?
+	u64 bg_coll = bg_collision_map(s, t, x >> 3, y >> 3, x & 0x07, y & 0x07); // TODO XXX y+1?
 	u64 spr_coll = get_spr_coll(s, PPU.oam[0].tile);
+
+	// Nothing hits past the right edge of the picture, nor in its last column (x 255).
+	if(PPU.oam[0].x > 247)
+	{
+		spr_coll &= ~left_x_coll_mask[255 - PPU.oam[0].x];
+	}
 
 	return bg_coll & spr_coll;
 }

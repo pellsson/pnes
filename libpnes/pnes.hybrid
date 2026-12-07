@@ -154,5 +154,6 @@ PNES_STRUCT_START(pnes_state)
 	PNES_STRUCT_V(u8, jit_entry_bank)
 	PNES_STRUCT_V(u8, jit_pending_reset)
 	PNES_STRUCT_P_N(void, jit_entry, 0x10001)
+	PNES_STRUCT_V_N(u8, rom_sha1, 3 * 20)
 PNES_STRUCT_END(pnes_state_t)
 

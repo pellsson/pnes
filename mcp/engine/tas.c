@@ -1,7 +1,7 @@
 #include "tas.h"
 
 #include <emulator.h>
-#include <recording_fm2.h>
+#include <recording.h>
 
 static bool branch_reserve(tas_branch_t *b, u32 frames)
 {
@@ -375,7 +375,7 @@ bool tas_load(tas_t *t, const char *rom, const char *fm2)
 
 	if(fm2)
 	{
-		pnes_recording_t *rec = pnes_recording_load_fm2(fm2);
+		pnes_recording_t *rec = pnes_recording_load(fm2);
 		if(!rec)
 		{
 			return false;

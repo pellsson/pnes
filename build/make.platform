@@ -9,6 +9,9 @@ endef
 	TESTBIN=test.exe
 	PNESEMU=pnes.exe
 	# Tool-chain
+	# Recipes are written for cmd.exe. Without this, make 3.81 switches to sh.exe as soon as one is
+	# on PATH (Git for Windows) and then runs echo/erase/mkdir as programs, which do not exist.
+	SHELL=cmd.exe
 	MAKE=build\\tools\\make.exe
 	LD=link.exe
 	CC=cl.exe

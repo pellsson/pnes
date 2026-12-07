@@ -5,6 +5,7 @@
 #include "mapper.h"
 #include "gen_lookups.h"
 
+#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -2246,7 +2247,7 @@ static void write_page_cross_penalty(const instruction_t *p)
 
 	const oper_t oper = p->org_op->oper;
 
-	_Static_assert(12 == PNES_CPU_CLK_MULT, "the penalty code multiplies by 12");
+	static_assert(12 == PNES_CPU_CLK_MULT, "the penalty code multiplies by 12");
 
 	const il_oper_type_t index = (oper_abs_x == oper) ? il_oper_x : il_oper_y;
 	static const il_regcontent_t unknown = { il_regstate_dirty, 0 };
@@ -2259,7 +2260,7 @@ static void write_page_cross_penalty(const instruction_t *p)
 		{
 			if(((u32)operand + known->value) > 0xFF)
 			{
-				create_rm_bd(rm, rbp, 0 - (s32)PNES_CPU_TO_MASTER(1));
+				create_rm_bd(rm, rbp, (u32)(0 - (s32)PNES_CPU_TO_MASTER(1)));
 				emit_lea_r32_m32(rbp, &rm);
 			}
 			return;
@@ -2621,7 +2622,7 @@ static bool write_op_jmp(const instruction_t *p, jit_chain_ctx_t *ctx)
 		{
 			// IND is add without carry: the pointer at $xxFF takes its high byte from $xx00.
 			emit_movzx_r32_m8(transfer_reg, &rm);
-			set_rm_bd(rm, memory_reg, -0xFF);
+			set_rm_bd(rm, memory_reg, (u32)-0xFF);
 			emit_movzx_r32_m8(clobber0_reg, &rm);
 			emit_shl_r32_i8(clobber0_reg, 8);
 			emit_or_r32_r32(transfer_reg, clobber0_reg);

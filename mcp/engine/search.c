@@ -1,9 +1,8 @@
 #include "search.h"
 
-#include <pthread.h>
+#include "plat.h"
+
 #include <stdatomic.h>
-#include <time.h>
-#include <unistd.h>
 
 typedef struct hit_list
 {
@@ -47,9 +46,13 @@ static struct
 
 	search_spec_t spec;		// the search being run
 	u32 depth;
-	u8 radix[SEARCH_MAX_DEPTH];
+	u8 radix[SEARCH_MAX_DEPTH];		// inputs of the frame other than the default
+	u8 seg_end[SEARCH_MAX_DEPTH];	// the frame after the frame's segment
 	const u8 *alphabet[SEARCH_MAX_DEPTH];
-	u64 weight[SEARCH_MAX_DEPTH];	// sequences that share the first i + 1 frames
+	u32 presses;			// presses a sequence may have
+	u32 hold;				// frames a press is held
+	// count[j][b]: ways to go on from frame j with b presses left. count[0][presses] is the total.
+	u64 count[SEARCH_MAX_DEPTH + 1][SEARCH_MAX_DEPTH + 1];
 	u64 total;
 	u64 generation;			// bumped per search
 	u32 active;				// workers still searching
@@ -84,9 +87,71 @@ static void set_err(char *err, size_t err_size, const char *msg)
 	}
 }
 
+#define SATURATED ((u64)1 << 63)
+
+static u64 sat_add(u64 a, u64 b)
+{
+	return (a >= (SATURATED - b)) ? SATURATED : (a + b); // both are at most 2^63
+}
+
+static u64 sat_mul(u64 a, u64 b)
+{
+	return (b && (a > (SATURATED / b))) ? SATURATED : (a * b);
+}
+
+// How many presses a sequence may have: the limit, or as many as there are frames.
+static u32 press_limit(const search_spec_t *spec, u32 depth)
+{
+	return (spec->max_presses && (spec->max_presses < depth)) ? spec->max_presses : depth;
+}
+
+static u32 press_hold(const search_spec_t *spec)
+{
+	return spec->press_frames ? spec->press_frames : 1;
+}
+
+// The window frame by frame: how many inputs other than the default, and where its segment ends.
+static u32 lay_out(const search_spec_t *spec, u8 *others, u8 *seg_end, const u8 **alphabet)
+{
+	u32 depth = 0;
+	for(u32 s = 0; s < spec->num_segments; ++s)
+	{
+		const u32 end = depth + spec->seg[s].frames;
+		for(; depth < end; ++depth)
+		{
+			others[depth] = (u8)(spec->seg[s].num_inputs - 1);
+			seg_end[depth] = (u8)end;
+			if(alphabet)
+			{
+				alphabet[depth] = spec->seg[s].inputs;
+			}
+		}
+	}
+	return depth;
+}
+
+//
+// count[j][b]: the ways to go on from frame j with b presses left. A frame keeps the default
+// input, or starts a press: one of its other inputs, held for `hold` frames of its segment.
+//
+static void count_ways(u64 (*count)[SEARCH_MAX_DEPTH + 1], const u8 *others, const u8 *seg_end, u32 depth, u32 presses, u32 hold)
+{
+	for(u32 b = 0; b <= presses; ++b)
+	{
+		count[depth][b] = 1;
+	}
+	for(u32 j = depth; j-- > 0; )
+	{
+		const bool fits = (j + hold) <= seg_end[j];
+		for(u32 b = 0; b <= presses; ++b)
+		{
+			count[j][b] = (b && fits) ? sat_add(count[j + 1][b], sat_mul(count[j + hold][b - 1], others[j])) : count[j + 1][b];
+		}
+	}
+}
+
 u64 search_total(const search_spec_t *spec, char *err, size_t err_size)
 {
-	u64 total = 1;
 	u32 depth = 0;
 
 	if((0 == spec->num_segments) || (spec->num_segments > SEARCH_MAX_SEGMENTS))
@@ -126,26 +191,27 @@ u64 search_total(const search_spec_t *spec, char *err, size_t err_size)
 			}
 		}
 
-		depth += seg->frames;
-		if(depth > SEARCH_MAX_DEPTH)
+		if((depth + seg->frames) > SEARCH_MAX_DEPTH)
 		{
 			set_err(err, err_size, "the window is longer than 64 frames");
 			return 0;
 		}
-
-		for(u32 f = 0; f < seg->frames; ++f)
-		{
-			if(total > (((u64)1 << 63) / seg->num_inputs))
-			{
-				total = (u64)1 << 63;
-			}
-			else
-			{
-				total *= seg->num_inputs;
-			}
-		}
+		depth += seg->frames;
 	}
-	return total;
+	if(spec->press_frames > SEARCH_MAX_DEPTH)
+	{
+		set_err(err, err_size, "a press is held for 1 to 64 frames");
+		return 0;
+	}
+
+	u8 others[SEARCH_MAX_DEPTH];
+	u8 seg_end[SEARCH_MAX_DEPTH];
+	u64 count[SEARCH_MAX_DEPTH + 1][SEARCH_MAX_DEPTH + 1];
+	const u32 presses = press_limit(spec, depth);
+
+	lay_out(spec, others, seg_end, NULL);
+	count_ways(count, others, seg_end, depth, presses, press_hold(spec));
+	return count[0][presses];
 }
 
 static u32 popcount8(u8 v)
@@ -329,6 +395,8 @@ static void run_range(worker_t *w, path_t *p)
 	const search_spec_t *spec = &g.spec;
 	const u32 depth = g.depth;
 	u8 digit[SEARCH_MAX_DEPTH];
+	u64 below[SEARCH_MAX_DEPTH];
+	u64 span[SEARCH_MAX_DEPTH];
 	expr_ctx_t ctx;
 	u64 budget = w->budget;
 
@@ -349,10 +417,33 @@ static void run_range(worker_t *w, path_t *p)
 		u32 k = 0;
 		bool skipped = false;
 
-		for(u32 j = 0; j < depth; ++j)
+		// The inputs of sequence idx. below[j]: its number among the sequences that share
+		// its first j + 1 frames, span[j]: how many those are.
+		u32 left = g.presses;
+		for(u32 j = 0; j < depth; )
 		{
-			digit[j] = (u8)(rest / g.weight[j]);
-			rest %= g.weight[j];
+			const u64 plain = g.count[j + 1][left];
+			if(rest < plain)
+			{
+				digit[j] = 0;
+				below[j] = rest;
+				span[j] = plain;
+				++j;
+				continue;
+			}
+
+			// A press: the frames it is held all have its input.
+			rest -= plain;
+			--left;
+			const u64 after = g.count[j + g.hold][left];
+			const u8 d = (u8)(1 + (rest / after));
+			rest %= after;
+			for(const u32 end = j + g.hold; j < end; ++j)
+			{
+				digit[j] = d;
+				below[j] = rest;
+				span[j] = after;
+			}
 		}
 
 		// Reuse the snapshots of the frames this sequence shares with the previous one.
@@ -386,8 +477,8 @@ static void run_range(worker_t *w, path_t *p)
 			if(pruned || early)
 			{
 				// Everything that starts with these j + 1 frames has the same outcome.
-				const u64 first = idx - (idx % g.weight[j]);
-				u64 next = first + g.weight[j];
+				const u64 first = idx - below[j];
+				u64 next = first + span[j];
 
 				if(early)
 				{
@@ -554,7 +645,7 @@ bool search_pool_start(const char *rom, u32 threads)
 	g.merged.count = 0;
 	g.have_results = false;
 	g.cancelled = false;
-	if(NULL == (g.workers = aligned_alloc(64, sizeof(worker_t) * threads)))
+	if(NULL == (g.workers = plat_aligned_alloc(64, sizeof(worker_t) * threads)))
 	{
 		return false;
 	}
@@ -611,12 +702,18 @@ void search_pool_stop(void)
 		pthread_join(g.workers[i].thread, NULL);
 	}
 
-	free(g.workers);
+	plat_aligned_free(g.workers);
 	g.workers = NULL;
 	g.num_workers = 0;
 	g.used_threads = 0;
 	g.merged.count = 0;
 	g.have_results = false;
+}
+
+// floor(total * i / threads) without needing more than 64 bits.
+static u64 split_point(u64 total, u32 i, u32 threads)
+{
+	return ((total / threads) * i) + (((total % threads) * i) / threads);
 }
 
 static void free_spec_code(search_spec_t *s)
@@ -691,24 +788,10 @@ bool search_start(const search_spec_t *spec, u32 threads, char *err, size_t err_
 		return false;
 	}
 
-	g.depth = 0;
-	for(u32 s = 0; s < g.spec.num_segments; ++s)
-	{
-		for(u32 f = 0; f < g.spec.seg[s].frames; ++f)
-		{
-			g.radix[g.depth] = (u8)(g.spec.seg[s].num_inputs - 1); // 1 .. 256 stored as 0 .. 255
-			g.alphabet[g.depth] = g.spec.seg[s].inputs;
-			++g.depth;
-		}
-	}
-
-	u64 weight = 1;
-	for(s32 j = (s32)g.depth - 1; j >= 0; --j)
-	{
-		g.weight[j] = weight;
-		const u64 r = (u64)g.radix[j] + 1;
-		weight = (weight > (((u64)1 << 63) / r)) ? ((u64)1 << 63) : (weight * r);
-	}
+	g.depth = lay_out(&g.spec, g.radix, g.seg_end, g.alphabet);
+	g.presses = press_limit(&g.spec, g.depth);
+	g.hold = press_hold(&g.spec);
+	count_ways(g.count, g.radix, g.seg_end, g.depth, g.presses, g.hold);
 
 	if((0 == threads) || (threads > g.num_workers))
 	{
@@ -737,8 +820,8 @@ bool search_start(const search_spec_t *spec, u32 threads, char *err, size_t err_
 			continue;
 		}
 
-		w->lo = (u64)(((unsigned __int128)total * i) / threads);
-		w->hi = (u64)(((unsigned __int128)total * (i + 1)) / threads);
+		w->lo = split_point(total, i, threads);
+		w->hi = split_point(total, i + 1, threads);
 
 		// A limit on the number of sequences is split the same way.
 		if(g.spec.max_sequences)

@@ -1,7 +1,7 @@
 #include "tas.h"
 #include "test.h"
 
-#include <unistd.h>
+#include "plat.h"
 
 //
 // Tests for the session core. Run from the repo root; needs smb.nes there.
@@ -498,7 +498,11 @@ int main(int argc, char **argv)
 		return 0;
 	}
 
+#ifdef PNES_WIN
+	snprintf(g_tmp, sizeof(g_tmp), "%s/pnes-tas-test-XXXXXX", getenv("TEMP") ? getenv("TEMP") : ".");
+#else
 	snprintf(g_tmp, sizeof(g_tmp), "/tmp/pnes-tas-test-XXXXXX");
+#endif
 	if(!mkdtemp(g_tmp))
 	{
 		printf("Unable to create a temp directory.\n");

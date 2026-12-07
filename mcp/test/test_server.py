@@ -4,6 +4,7 @@
 import base64
 import json
 import os
+import itertools
 import re
 import shutil
 import struct
@@ -18,6 +19,7 @@ import server  # noqa: E402
 
 ROM = "smb.nes"
 MOVIE = "happylee-smbwarpless.fm2"
+EXE = ".exe" if os.name == "nt" else ""
 checks = 0
 failed = 0
 
@@ -271,13 +273,16 @@ def test_session(c, data, tmp):
     big = dict(frame=330, segments=[{"frames": 6, "buttons": "<>ab"}], cond="ram[$1D] == 99")
     est = c.call("search_estimate", **big)
     m = re.search(r"%d sequences on (\d+) threads\. Measured: the first (\d+) ran in ([\d.]+) s .*so about ([\d.]+) s for all of it" % 12 ** 6, est)
-    check(m is not None and 0 < int(m.group(2)) < 12 ** 6, "measured estimate: %s" % est)
+    # a machine fast enough to finish it inside the sample says so, and that is its measurement
+    fits = re.search(r"%d sequences on \d+ threads\. It fits in the sample: all of it ran in ([\d.]+) s" % 12 ** 6, est)
+    check((m is not None and 0 < int(m.group(2)) < 12 ** 6) or fits is not None, "measured estimate: %s" % est)
+    predicted = float(m.group(4)) if m else float(fits.group(1)) if fits else None
     check("no search has been started" in c.err("search_results"), "an estimate leaves no results behind")
     c.call("search_start", **big)
     status = c.call("search_status", wait_seconds=60)
     took = re.search(r"in ([\d.]+) s on", status)
-    check(m is not None and took is not None and 0.5 < float(m.group(4)) / float(took.group(1)) < 2.0,
-          "estimated %s s, took %s s" % (m.group(4) if m else "?", took.group(1) if took else status))
+    check(predicted is not None and took is not None and 0.5 < predicted / float(took.group(1)) < 2.0,
+          "estimated %s s, took %s s" % (predicted if predicted is not None else "?", took.group(1) if took else status))
     small = c.call("search_estimate", frame=330, segments=[{"frames": 2, "buttons": "A"}], cond="1")
     check("4 sequences" in small and "fits in the sample" in small and "(4 hits)" in small, "small estimate: %s" % small)
     c.call("search_start", frame=330, segments=[{"frames": 30, "buttons": "RLAB"}], cond="ram[$86] == 999")
@@ -336,6 +341,23 @@ def test_session(c, data, tmp):
     check("not both" in c.err("search_start", segments=[{"buttons": "A"}], cond="1", maximize="a", minimize="a"), "maximize and minimize")
     limited = c.call("search_start", frame=330, segments=[{"frames": 4, "buttons": "RLAB"}], cond="1", max_sequences=500)
     check("stopped early: 500 of 20736" in c.call("search_status", wait_seconds=30), "max_sequences")
+    # A long window with few presses: 40 frames of 12 inputs, at most 2 frames off "no buttons".
+    sparse = c.call("search_start", frame=330, segments=[{"frames": 40, "buttons": "RLAB"}], cond="1", max_presses=2)
+    check("at most 2 presses of 1 frame, idle otherwise" in sparse and "= %d sequences" % (1 + 40 * 11 + 780 * 121) in sparse, "max_presses: %s" % sparse)
+    status = c.call("search_status", wait_seconds=60)
+    check(status.startswith("finished: %d of %d sequences" % ((1 + 40 * 11 + 780 * 121,) * 2)), "the sparse search runs to the end: %s" % status)
+    # The same with presses held for 3 frames: 38 places for one, 630 for two.
+    held = c.call("search_start", frame=330, segments=[{"frames": 40, "buttons": "RLAB"}], cond="1", max_presses=2, press_frames=3,
+                  maximize="ram[$86]")
+    total = 1 + 38 * 11 + 630 * 121
+    check("at most 2 presses of 3 frames" in held and "= %d sequences" % total in held, "press_frames: %s" % held)
+    status = c.call("search_status", wait_seconds=60)
+    check(status.startswith("finished: %d of %d sequences" % (total, total)), "the held search runs to the end: %s" % status)
+    best = c.call("search_results", n=1)
+    frames = next((l.split() for l in best.splitlines() if re.fullmatch(r"\s+([.A-Z]{8} ?){40}", l)), [])
+    runs = [len(list(g)) for k, g in itertools.groupby(frames) if k != "........"]
+    check(runs and all(r in (3, 6) for r in runs) and sum(runs) <= 6, "the best of the held search has presses of 3 frames: %s" % best)
+    check("at most 2" in c.call("search_estimate", frame=330, segments=[{"frames": 30, "buttons": "RLAB"}], cond="1", max_presses=2), "estimate with max_presses")
 
     test_extras(c, data, h330)
 
@@ -437,6 +459,17 @@ def test_extras(c, data, h330):
     check("give buttons or inputs" in c.err("beam_search", cond="1"), "beam without inputs")
     check("at most 64" in c.err("beam_search", cond="1", buttons="RLDUTSBA"), "beam with too many inputs")
     check("no such beam result" in c.err("beam_apply", index=15), "beam_apply out of range")
+    # ignore: bytes left out of the state key. With all of RAM ignored every state is the same one;
+    # with only the scratch bytes ignored the answer does not change, and no more states are alive.
+    alive = lambda text: int(re.search(r"at most (\d+) states alive", text).group(1))
+    best = lambda text: re.search(r"#0: \d+ frames, .*? = (-?\d+)  \[verified", text).group(1)
+    plain = c.call("beam_search", frame=330, max_frames=8, buttons="RLA", maximize=metric, width=4096)
+    masked = c.call("beam_search", frame=330, max_frames=8, buttons="RLA", maximize=metric, width=4096, ignore=["$00-$07", "$0A-$0C", "$6FC"])
+    blind = c.call("beam_search", frame=330, max_frames=8, buttons="RLA", maximize=metric, width=4096, ignore=["$0-$7FF"])
+    check(alive(blind) == 1, "beam with all of RAM ignored keeps one state: %s" % blind.split(chr(10))[0])
+    check(best(masked) == best(plain) and 1 < alive(masked) <= alive(plain), "beam ignore keeps the answer: %s vs %s" % (masked.split(chr(10))[0], plain.split(chr(10))[0]))
+    check("ignore must be" in c.err("beam_search", frame=330, buttons="R", cond="1", ignore=["$900"]), "beam ignore outside the RAM")
+    check("ignore takes" in c.err("beam_search", frame=330, buttons="R", cond="1", ignore=["$1-$2-$3"]), "beam ignore with a bad range")
 
     table = c.call("milestones", marks=[{"name": "1-2", "expr": "ram[$75C] == 1"}, {"name": "world 2", "expr": "ram[$75F] == 1"}], branches=[0])
     m = re.search(r"1-2\t(\d+)\nworld 2\t(\d+)", table)
@@ -454,6 +487,10 @@ def test_extras(c, data, h330):
     found = c.call("scan", segments=[{"frames": 1, "buttons": "RLAB"}], tail_frames=12, maximize=metric, **{"from": 398, "to": 403})
     check(re.search(r"frame 40[0-3]: \d+ -> \d+  with ", found) is not None and "frame 398:" not in found, "scan finds the bad frames: %s" % found)
     check(hash_of(c.call("status")) == here, "scan leaves the session where it was")
+    # the same with a long, sparse window: one press of two frames somewhere in 14
+    sparse = c.call("scan", segments=[{"frames": 14, "buttons": "RLAB"}], max_presses=1, press_frames=2, maximize=metric, **{"from": 398, "to": 400})
+    check(sparse.startswith("Tried 14 frames x 12 inputs; at most 1 press of 2 frames, idle otherwise at 3 start frames")
+          and re.search(r"frame (398|399|400): \d+ -> \d+  with ", sparse) is not None, "scan with max_presses: %s" % sparse)
     check("give maximize or minimize" in c.err("scan", segments=[{"buttons": "A"}], **{"from": 1, "to": 2}), "scan without a metric")
     check("Out of time: continue with from=" in c.call("scan", segments=[{"frames": 1, "buttons": "RLAB"}], maximize=metric, time_limit=0, **{"from": 398, "to": 403}), "scan time limit")
     c.call("branch_select", branch=1, frame=340)
@@ -551,7 +588,7 @@ def frame_of(text):
 def test_banked(data, tmp, mapper, name):
     print("=== Banked cartridge through the server: mapper %d (%s) ===" % (mapper, name))
     rom = os.path.join(tmp, "%s.nes" % name)
-    made = subprocess.run([os.path.join(ROOT, "bin", "tas-test"), "--write-rom", str(mapper), rom], cwd=ROOT, capture_output=True, text=True)
+    made = subprocess.run([os.path.join(ROOT, "bin", "tas-test" + EXE), "--write-rom", str(mapper), rom], cwd=ROOT, capture_output=True, text=True)
     check(made.returncode == 0 and os.path.getsize(rom) == 16 + 4 * 0x4000, "tas-test --write-rom: %s" % made.stdout)
 
     c = Client(data)
@@ -754,7 +791,7 @@ def screenshot_rgb(c, frame):
 
 def test_gui(data, tmp):
     print("=== open_gui ===")
-    pnes = os.path.join(ROOT, "bin", "pnes")
+    pnes = os.path.join(ROOT, "bin", "pnes" + EXE)
     if not os.path.exists(pnes):
         check(False, "bin/pnes is missing: run make")
         return
@@ -779,17 +816,33 @@ def test_gui(data, tmp):
         check("Opened branch 1" in text and m is not None and os.path.exists(m.group(1)), "open_gui: %s" % text)
         movie = m.group(1) if m else ""
 
+        def dump(engine, movies, frame):
+            out = os.path.join(tmp, "dump.ppm")
+            cmd = [pnes, os.path.join(ROOT, ROM)] + engine
+            for m in movies:
+                cmd += ["--replay", m]
+            subprocess.run(cmd + ["--dump-frame", str(frame), out], cwd=ROOT, capture_output=True)
+            got = open(out, "rb").read() if os.path.exists(out) else b""
+            if os.path.exists(out):
+                os.remove(out)
+            return got
+
         # What the window will show: the emulator's own replay of that file, frame by frame,
         # against this session's pictures. On the JIT (what the window runs) and on the interpreter.
         for frame in (300, 520, 1500, 47200, 60000):
             want = screenshot_rgb(c, frame)
             for engine in ([], ["--emu"]):
-                out = os.path.join(tmp, "dump.ppm")
-                subprocess.run([pnes, os.path.join(ROOT, ROM)] + engine + ["--replay", movie, "--dump-frame", str(frame), out], cwd=ROOT, capture_output=True)
-                got = open(out, "rb").read()[-256 * 240 * 3:] if os.path.exists(out) else b""
+                got = dump(engine, [movie], frame)[-256 * 240 * 3:]
                 check(got == want, "frame %d of the exported movie in bin/pnes %s is not this session's picture" % (frame, " ".join(engine) or "(JIT)"))
-                if os.path.exists(out):
-                    os.remove(out)
+
+        # Several --replay: a console per movie, all on the same frame, side by side. Each half is
+        # the picture its movie gives alone (branch 1 has turned back by now, so the halves differ).
+        base = os.path.join(ROOT, MOVIE)
+        for engine in ([], ["--emu"]):
+            left, right, pair = (dump(engine, m, 520)[-len(m) * 256 * 240 * 3:] for m in ([movie], [base], [movie, base]))
+            halves = [b"".join(pair[y * 1536 + x:y * 1536 + x + 768] for y in range(240)) for x in (0, 768)]
+            check(len(pair) == 512 * 240 * 3 and halves == [left, right] and left != right,
+                  "two movies side by side in bin/pnes %s are not the two movies alone" % (" ".join(engine) or "(JIT)"))
 
         if xvfb:
             # The window itself: it is up, and it shows the game (the sky of 1-1 fills much of it).

@@ -1,5 +1,5 @@
-#ifndef __PNES_RECORDING_FM2_H_DEF__
-#define __PNES_RECORDING_FM2_H_DEF__
+#ifndef __PNES_RECORDING_H_DEF__
+#define __PNES_RECORDING_H_DEF__
 
 #include "pnes.h"
 
@@ -26,11 +26,12 @@ typedef struct pnes_recording
 pnes_recording_t;
 
 //
-// Parse an FM2 movie into a recording (a single allocation). Requires a ROM to be loaded.
-// Returns NULL on a missing ROM, an unreadable/malformed file, or an MD5 mismatch against
-// the loaded ROM.
+// Load a movie into a recording (a single allocation). The file's content tells the format:
+// FM2 (FCEUX, text) or BK2 (BizHawk, a zip archive). Requires a ROM to be loaded. Returns
+// NULL on a missing ROM, an unreadable/malformed file, or a ROM checksum in the movie that
+// does not match the loaded ROM.
 //
-pnes_recording_t *pnes_recording_load_fm2(const char *path);
+pnes_recording_t *pnes_recording_load(const char *path);
 
 void pnes_recording_free(pnes_recording_t *rec);
 
@@ -43,4 +44,4 @@ void pnes_recording_free(pnes_recording_t *rec);
 //
 bool pnes_play_recording(const pnes_recording_t *rec);
 
-#endif // __PNES_RECORDING_FM2_H_DEF__
+#endif // __PNES_RECORDING_H_DEF__

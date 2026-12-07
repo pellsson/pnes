@@ -107,7 +107,7 @@ static void test_write_watch_oracle(tas_t *t)
 			bool found = false;
 			for(u32 h = 0; (h < r.num_hits) && (h < PNES_DEBUG_MAX_HITS); ++h)
 			{
-				if((r.hits[h].addr & 0x7FF) == a)
+				if((u32)(r.hits[h].addr & 0x7FF) == a)
 				{
 					found = true;
 					wrong_value += (r.hits[h].value != pnes->ram[a]);
@@ -284,7 +284,7 @@ static void test_who_wrote_and_read(tas_t *t)
 		tas_step(t, ~(u64)0, false, &r);
 		CHECK((pnes_debug_stop_watch == r.reason) && (0x4016 == r.hits[0].addr) && (PNES_DEBUG_READ == r.hits[0].kind),
 			"no read of $4016 in a gameplay frame");
-		CHECK((r.hits[0].value & 1) == pass, "first controller read returned %u with A %s", r.hits[0].value & 1, pass ? "held" : "released");
+		CHECK((u32)(r.hits[0].value & 1) == pass, "first controller read returned %u with A %s", r.hits[0].value & 1, pass ? "held" : "released");
 		tas_branch_select(t, 0);
 		tas_branch_delete(t, b);
 	}

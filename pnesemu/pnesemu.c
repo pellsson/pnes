@@ -2,7 +2,7 @@
 #include <pnes.h>
 #include <ppu.h>
 #include <graph.h>
-#include <recording_fm2.h>
+#include <recording.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -226,10 +226,6 @@ static void numa_free(void *p, size_t n)
 #define BACK_WIDTH      PNES_NES_WIDTH
 #define BACK_HEIGHT     PNES_NES_HEIGHT
 
-static u32 back[BACK_WIDTH * BACK_HEIGHT] = { 0 };
-
-static Texture2D texture;
-
 static bool gui = false;
 static bool emulate = false;
 static bool step = false;
@@ -243,11 +239,36 @@ static int win_h = PNES_NES_HEIGHT * 2;
 // Fixed-height stats panel drawn below the game (not over it).
 #define HUD_PANEL_H 150
 
-// --replay <file.fm2>: play back a movie. Runs under whatever mode the other flags select.
-static const char *replay_path = NULL;
-static pnes_recording_t *g_rec = NULL;
+// --replay <file>: play back a movie (FM2 or BK2). Runs under whatever mode the other flags select.
+// Given several times, every movie gets a console of its own and they run side by side.
+static const char **replay_paths = NULL;
+static int num_replays = 0;
 // --repeat: when the movie ends, restart the console (per the movie) and play it again.
 static bool replay_repeat = false;
+
+//
+// The consoles of the main thread: one per --replay, or a single one on the keyboard. They take
+// turns on this thread, a frame each, so they are always on the same frame. `pnes` points at
+// the one whose turn it is.
+//
+typedef struct console
+{
+    pnes_state_t *inst;
+    pnes_recording_t *rec;      // NULL: the keyboard plays
+    const char *name;           // the movie's file name
+    u32 *back;                  // its picture (BACK_WIDTH * BACK_HEIGHT), NULL while nothing draws
+    Texture2D texture;
+    pnes_snapshot_t *snap;      // F1 save state, NULL until the first save
+    u32 snap_replay_frame;
+}
+console_t;
+
+static console_t *consoles = NULL;
+static int num_consoles = 0;
+
+// The window (and a --dump-frame picture) is a grid of consoles, grid_cols to a row.
+static int grid_cols = 1;
+static int grid_rows = 1;
 
 // --dump-frame <n> <file>: run n frames headless and write the last rendered one as a PPM.
 // --start <frame>: hold Start for 8 frames from there (headless runs).
@@ -259,8 +280,39 @@ static u64 nes_fps = 0;
 
 static void on_frame(pnes_state_t *inst, void *context)
 {
-    (void)context;
-    pnes_render_frame(inst, back);
+    pnes_render_frame(inst, context); // the console's picture
+}
+
+// Have every console draw its frames, each into a picture of its own.
+static void enable_rendering(void)
+{
+    for(int i = 0; i < num_consoles; ++i)
+    {
+        console_t *c = consoles + i;
+        if(NULL == (c->back = calloc(BACK_WIDTH * BACK_HEIGHT, sizeof(*c->back))))
+        {
+            pnes_fatal("Out of memory for the picture of console %d\n", i);
+        }
+        pnes = c->inst;
+        pnes_set_end_of_frame_callback(on_frame, c->back);
+    }
+}
+
+// One frame on every console.
+static void run_frame(void)
+{
+    for(int i = 0; i < num_consoles; ++i)
+    {
+        pnes = consoles[i].inst;
+        if(emulate)
+        {
+            pnes_emu_run_frame();
+        }
+        else
+        {
+            pnes_jit_run_frame();
+        }
+    }
 }
 
 static void run_pnes(void)
@@ -272,12 +324,6 @@ static void run_pnes(void)
     const double frame_time = (1000.0 / 60.0);
     u64 ui_frame = 0;
     bool paused = false;
-
-    // F1/F2: single-slot save state. replay_frame lives outside the snapshot, so stash it
-    // alongside to keep replay in sync across a load.
-    pnes_snapshot_t *snap = NULL;
-    bool have_snap = false;
-    u32 snap_replay_frame = 0;
 
     for(;;)
     {
@@ -291,41 +337,52 @@ static void run_pnes(void)
         if(IsKeyPressed(KEY_SPACE))  paused = !paused;
         const bool do_step = IsKeyPressed(KEY_PERIOD);
 
-        // Shift+F1 saves the single snapshot, F1 restores it.
+        // Shift+F1 saves the single snapshot of every console, F1 restores it. replay_frame
+        // lives outside the snapshot, so it is stashed alongside to keep replay in sync
+        // across a load.
         if(IsKeyPressed(KEY_F1))
         {
-            if(IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT))
+            const bool save = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+            for(int i = 0; i < num_consoles; ++i)
             {
-                if(!snap)
+                console_t *c = consoles + i;
+                pnes = c->inst;
+                if(save)
                 {
-                    snap = pnes_snapshot_create();
+                    if(!c->snap)
+                    {
+                        c->snap = pnes_snapshot_create();
+                    }
+                    if(c->snap)
+                    {
+                        pnes_snapshot_save(c->snap);
+                        c->snap_replay_frame = pnes->replay_frame;
+                    }
                 }
-                if(snap)
+                else if(c->snap)
                 {
-                    pnes_snapshot_save(snap);
-                    snap_replay_frame = pnes->replay_frame;
-                    have_snap = true;
+                    pnes_snapshot_load(c->snap);
+                    pnes->replay_frame = c->snap_replay_frame;
                 }
-            }
-            else if(have_snap)
-            {
-                pnes_snapshot_load(snap);
-                pnes->replay_frame = snap_replay_frame;
             }
         }
 
         // TEMP TEST: F4/F3 nudge the replay cursor by +/-1 to check the "input is one frame
         // late" theory. Remove after testing.
-        if(IsKeyPressed(KEY_F4))
+        for(int i = 0; i < num_consoles; ++i)
         {
-            pnes->replay_frame++;
-        }
-        if(IsKeyPressed(KEY_F3) && pnes->replay_frame > 0)
-        {
-            pnes->replay_frame--;
+            pnes_state_t *s = consoles[i].inst;
+            if(IsKeyPressed(KEY_F4))
+            {
+                s->replay_frame++;
+            }
+            if(IsKeyPressed(KEY_F3) && s->replay_frame > 0)
+            {
+                s->replay_frame--;
+            }
         }
 
-        if(!replay_path) // during replay the start-of-frame callback drives input.
+        if(!num_replays) // during replay the start-of-frame callback drives input.
         {
             u8 pad = 0;
             if(IsKeyDown(KEY_X))      pad |= 0x01;
@@ -367,54 +424,61 @@ static void run_pnes(void)
 
         for(u32 f = 0; f < frames_to_run; ++f)
         {
-            if(emulate)
-            {
-                pnes_emu_run_frame();
-            }
-            else
-            {
-                pnes_jit_run_frame();
-            }
+            run_frame();
             ++nes_fps;
             ++ui_frame;
         }
 
         BeginDrawing();
+        ClearBackground(BLACK); // a grid may have empty cells
 
-        UpdateTexture(texture, back);
-
-        DrawTexturePro(texture,
-            (Rectangle){ 0.0f, 0.0f, (float)texture.width, (float)texture.height },
-            (Rectangle){ 0.0f, 0.0f, (float)win_w, (float)win_h },
-            (Vector2){ 0.0f, 0.0f },
-            0.0f,
-            WHITE);
-
-        // Stats panel: a fixed-height black frame below the game (never over it). Lines are
-        // a uniform size. During replay, Input is the controller-0 state at the current
-        // cursor read live from the recording (FM2 style RLDUTSBA), so F3/F4 update it at once.
+        for(int ci = 0; ci < num_consoles; ++ci)
         {
-            const int fs = 20, lh = 22, hx = 10, hy = win_h + 8;
+            console_t *c = consoles + ci;
+            const pnes_state_t *s = c->inst;
+            const int px = (ci % grid_cols) * win_w;
+            const int py = (ci / grid_cols) * (win_h + HUD_PANEL_H);
+
+            UpdateTexture(c->texture, c->back);
+
+            DrawTexturePro(c->texture,
+                (Rectangle){ 0.0f, 0.0f, (float)c->texture.width, (float)c->texture.height },
+                (Rectangle){ (float)px, (float)py, (float)win_w, (float)win_h },
+                (Vector2){ 0.0f, 0.0f },
+                0.0f,
+                WHITE);
+
+            // Stats panel: a fixed-height black frame below the game (never over it). Lines are
+            // a uniform size. During replay, Input is the controller-0 state at the current
+            // cursor read live from the recording (FM2 style RLDUTSBA), so F3/F4 update it at once.
+            const int fs = 20, lh = 22, hx = px + 10, hy = py + win_h + 8;
             char frame_text[64], lag_text[64], input_text[16];
             const char *lines[8];
             Color colors[8];
             int n = 0;
 
+            if(num_consoles > 1)
+            {
+                // Which movie this is, red while its picture is not the first console's.
+                const bool differs = 0 != memcmp(c->back, consoles[0].back, BACK_WIDTH * BACK_HEIGHT * sizeof(*c->back));
+                lines[n] = c->name; colors[n++] = differs ? RED : WHITE;
+            }
+
             // replay_frame matches FCEUX's currFrameCounter exactly: both are incremented
             // when the frame's input is applied (before the frame renders), so no offset.
             snprintf(frame_text, sizeof(frame_text), "Frame: %llu",
-                replay_path ? (unsigned long long)pnes->replay_frame : (unsigned long long)ui_frame);
-            snprintf(lag_text, sizeof(lag_text), "Lag: %u", pnes->lag_frames);
+                num_replays ? (unsigned long long)s->replay_frame : (unsigned long long)ui_frame);
+            snprintf(lag_text, sizeof(lag_text), "Lag: %u", s->lag_frames);
 
             lines[n] = frame_text; colors[n++] = YELLOW;
             lines[n] = fps_text;   colors[n++] = GREEN;
             lines[n] = lag_text;   colors[n++] = ORANGE;
 
-            if(replay_path)
+            if(num_replays)
             {
                 // The input applied for the frame being drawn (matches FCEUX's
                 // cur_input_display: records[currFrameCounter-1] at draw time).
-                const u8 pad = pnes->pad_input_0;
+                const u8 pad = s->pad_input_0;
                 const char *names = "RLDUTSBA";
                 for(int i = 0; i < 8; ++i)
                 {
@@ -428,11 +492,13 @@ static void run_pnes(void)
                 lines[n] = "PAUSED"; colors[n++] = RED;
             }
 
-            DrawRectangle(0, win_h, win_w, HUD_PANEL_H, BLACK);
+            DrawRectangle(px, py + win_h, win_w, HUD_PANEL_H, BLACK);
+            BeginScissorMode(px, py + win_h, win_w, HUD_PANEL_H); // a long name stays in its own panel
             for(int i = 0; i < n; ++i)
             {
                 DrawText(lines[i], hx, hy + i * lh, fs, colors[i]);
             }
+            EndScissorMode();
         }
 
         EndDrawing();
@@ -539,11 +605,11 @@ static void *gogo_worker(void *arg)
         return NULL;
     }
 
-    if(replay_path)
+    if(num_replays)
     {
         // Each worker replays independently (its own TLS pnes cursor). The recording
         // leaks when the worker exits, which is fine: workers run for the process life.
-        pnes_recording_t *rec = pnes_recording_load_fm2(replay_path);
+        pnes_recording_t *rec = pnes_recording_load(replay_paths[0]);
         if(rec)
         {
             rec->repeat = replay_repeat;
@@ -668,6 +734,12 @@ int main(int argc, const char *argv[])
         return 1;
     }
 
+    // There are never more movies than arguments.
+    if(NULL == (replay_paths = calloc((size_t)argc, sizeof(*replay_paths))))
+    {
+        pnes_fatal("Out of memory\n");
+    }
+
     for(int i = 2; i < argc; ++i)
     {
         if(0 == strcmp(argv[i], "--emu"))
@@ -718,9 +790,9 @@ int main(int argc, const char *argv[])
         {
             if(i + 1 >= argc)
             {
-                pnes_fatal("--replay requires an FM2 file\n");
+                pnes_fatal("--replay requires a movie file (FM2 or BK2)\n");
             }
-            replay_path = argv[++i];
+            replay_paths[num_replays++] = argv[++i];
         }
         else if(0 == strcmp(argv[i], "--repeat"))
         {
@@ -786,6 +858,12 @@ int main(int argc, const char *argv[])
 
     const char *rom = argv[1];
 
+    // The workers and the JIT statistics are per thread: they know one console.
+    if((num_replays > 1) && ((stats_frames > 0) || (bench_seconds > 0) || gogo || blockmap_path || graphs_dir))
+    {
+        pnes_fatal("Several --replay run side by side: not with --stats, --bench, --gogo, --blockmap or --graphs\n");
+    }
+
     if(stats_frames > 0)
     {
         run_stats(rom);
@@ -803,54 +881,108 @@ int main(int argc, const char *argv[])
         // return 0;
     }
 
-    if(!pnes_initialize(NULL, NULL))
+    //
+    // One console per --replay, or a single one for the keyboard. Side by side up to three,
+    // from there a grid that is about as wide as it is high.
+    //
+    num_consoles = (num_replays > 0) ? num_replays : 1;
+    if(NULL == (consoles = calloc((size_t)num_consoles, sizeof(*consoles))))
     {
-        printf("Unable to initialize libpnes...\n");
-        return 1;
+        pnes_fatal("Out of memory\n");
     }
 
-    //
-    // --blockmap <file>: write every compiled block (host range, guest address, code) for
-    // host profiling. stats=yes builds only.
-    //
-    if(blockmap_path)
+    grid_cols = (num_consoles <= 3) ? num_consoles : 2;
+    while((grid_cols * grid_cols) < num_consoles)
     {
+        ++grid_cols;
+    }
+    grid_rows = (num_consoles + grid_cols - 1) / grid_cols;
+
+    for(int i = 0; i < num_consoles; ++i)
+    {
+        console_t *c = consoles + i;
+
+        pnes = NULL; // pnes_initialize makes a console and leaves it selected
+        if(!pnes_initialize(NULL, NULL))
+        {
+            printf("Unable to initialize libpnes...\n");
+            return 1;
+        }
+        c->inst = pnes;
+
+        //
+        // --blockmap <file>: write every compiled block (host range, guest address, code) for
+        // host profiling. stats=yes builds only.
+        //
+        if(blockmap_path)
+        {
 #ifdef PNES_STATS
-        if(!pnes_stats_block_map(blockmap_path))
-        {
-            printf("Unable to open block map: %s\n", blockmap_path);
-            return 1;
-        }
+            if(!pnes_stats_block_map(blockmap_path))
+            {
+                printf("Unable to open block map: %s\n", blockmap_path);
+                return 1;
+            }
 #else
-        printf("Built without stats, rebuild with: make-windows.bat stats=yes\n");
-        return 1;
+            printf("Built without stats, rebuild with: make-windows.bat stats=yes\n");
+            return 1;
 #endif
-    }
+        }
 
-    if(!pnes_load_rom(rom))
-    {
-        printf("Unable to load rom: %s\n", argv[1]);
-        return 1;
-    }
-
-    //
-    // --replay <file.fm2>: validate against the loaded ROM, then feed its input each frame.
-    //
-    if(replay_path)
-    {
-        if(NULL == (g_rec = pnes_recording_load_fm2(replay_path)))
+        if(!pnes_load_rom(rom))
         {
-            printf("Unable to load replay: %s\n", replay_path);
+            printf("Unable to load rom: %s\n", argv[1]);
             return 1;
         }
-        g_rec->repeat = replay_repeat;
-        // A movie only stays in sync on the JIT if its frames take the time the console's do.
-        pnes_jit_set_exact_timing(true);
-        pnes_play_recording(g_rec);
+
+        //
+        // --replay <file>: validate against the loaded ROM, then feed its input each frame.
+        //
+        if(i < num_replays)
+        {
+            const char *path = replay_paths[i];
+            if(NULL == (c->rec = pnes_recording_load(path)))
+            {
+                printf("Unable to load replay: %s\n", path);
+                return 1;
+            }
+
+            c->name = path;
+            for(const char *p = path; *p; ++p)
+            {
+                if(('/' == *p) || ('\\' == *p))
+                {
+                    c->name = p + 1;
+                }
+            }
+
+            // A movie only stays in sync on the JIT if its frames take the time the console's do.
+            pnes_jit_set_exact_timing(true);
+            pnes_play_recording(c->rec);
+        }
     }
-    else if(replay_repeat)
+
+    if(replay_repeat)
     {
-        pnes_fatal("--repeat is only valid together with --replay\n");
+        if(!num_replays)
+        {
+            pnes_fatal("--repeat is only valid together with --replay\n");
+        }
+
+        // Every movie starts over when the longest has ended (a shorter one idles until then),
+        // so they stay on the same frame.
+        u32 longest = 0;
+        for(int i = 0; i < num_consoles; ++i)
+        {
+            if(consoles[i].rec->num_frames > longest)
+            {
+                longest = consoles[i].rec->num_frames;
+            }
+        }
+        for(int i = 0; i < num_consoles; ++i)
+        {
+            consoles[i].rec->num_frames = longest;
+            consoles[i].rec->repeat = true;
+        }
     }
 
     //
@@ -874,18 +1006,11 @@ int main(int argc, const char *argv[])
 
     if(dump_path)
     {
-        pnes_set_end_of_frame_callback(on_frame, 0);
+        enable_rendering();
         for(int f = 0; f < dump_frames; ++f)
         {
             pnes_set_input(0, ((start_frame >= 0) && (f >= start_frame) && (f < (start_frame + 8))) ? 0x08 : 0x00);
-            if(emulate)
-            {
-                pnes_emu_run_frame();
-            }
-            else
-            {
-                pnes_jit_run_frame();
-            }
+            run_frame();
         }
 
         FILE *fp = fopen(dump_path, "wb");
@@ -893,10 +1018,17 @@ int main(int argc, const char *argv[])
         {
             pnes_fatal("Unable to write %s\n", dump_path);
         }
-        fprintf(fp, "P6\n%d %d\n255\n", BACK_WIDTH, BACK_HEIGHT);
-        for(int i = 0; i < (BACK_WIDTH * BACK_HEIGHT); ++i)
+
+        // The consoles in the grid the window shows them in (an empty cell is black).
+        fprintf(fp, "P6\n%d %d\n255\n", grid_cols * BACK_WIDTH, grid_rows * BACK_HEIGHT);
+        for(int y = 0; y < (grid_rows * BACK_HEIGHT); ++y)
         {
-            fwrite(back + i, 1, 3, fp); // rgb_u32 is R, G, B, A in memory
+            for(int x = 0; x < (grid_cols * BACK_WIDTH); ++x)
+            {
+                const int ci = ((y / BACK_HEIGHT) * grid_cols) + (x / BACK_WIDTH);
+                const u32 px = (ci < num_consoles) ? consoles[ci].back[((y % BACK_HEIGHT) * BACK_WIDTH) + (x % BACK_WIDTH)] : 0;
+                fwrite(&px, 1, 3, fp); // rgb_u32 is R, G, B, A in memory
+            }
         }
         fclose(fp);
         printf("Wrote frame %d to %s\n", dump_frames, dump_path);
@@ -914,14 +1046,7 @@ int main(int argc, const char *argv[])
                 getchar();
             }
 
-            if(emulate)
-            {
-                pnes_emu_run_frame();
-            }
-            else
-            {
-                pnes_jit_run_frame();
-            }
+            run_frame();
 
             ++frames;
 
@@ -937,19 +1062,23 @@ int main(int argc, const char *argv[])
     }
     else
     {
-        pnes_set_end_of_frame_callback(on_frame, 0);
+        enable_rendering();
 
-        InitWindow(win_w, win_h + HUD_PANEL_H, "PNESEMU");
+        InitWindow(grid_cols * win_w, grid_rows * (win_h + HUD_PANEL_H), "PNESEMU");
 
-        memset(back, 0, sizeof(back));
-
-        Image image = { (void *)back, BACK_WIDTH, BACK_HEIGHT, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 };
-        texture = LoadTextureFromImage(image);
+        for(int i = 0; i < num_consoles; ++i)
+        {
+            // A view of the console's picture: it stays ours, there is no image to unload.
+            const Image image = { (void *)consoles[i].back, BACK_WIDTH, BACK_HEIGHT, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 };
+            consoles[i].texture = LoadTextureFromImage(image);
+        }
 
         run_pnes();
 
-        UnloadImage(image);
-        UnloadTexture(texture);
+        for(int i = 0; i < num_consoles; ++i)
+        {
+            UnloadTexture(consoles[i].texture);
+        }
         CloseWindow();
     }
 

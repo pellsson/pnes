@@ -1,7 +1,7 @@
 {
   "mcpServers": {
     "pnes-tas": {
-      "command": "python3",
+      "command": "python",
       "args": [
         "mcp/server.py"
       ]

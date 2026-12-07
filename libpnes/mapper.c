@@ -2,6 +2,7 @@
 #include "mapper.h"
 #include "mappers/uxrom.h"
 #include "mappers/mmc1.h"
+#include "mappers/mmc2.h"
 
 static pnes_tls const mapper_ops_t *ops = NULL;
 
@@ -11,12 +12,15 @@ static pnes_tls const mapper_ops_t *ops = NULL;
 static void nrom_write_fixed(pnes_state_t *s, u8 v)
 {
 	(void)s;
+	(void)v;
 	pnes_fatal("WRITING TO ROM, value %02X", v);
 }
 
 static void nrom_write(pnes_state_t *s, u16 addr, u8 v)
 {
 	(void)s;
+	(void)addr;
+	(void)v;
 	pnes_fatal("WRITING TO ROM, %04X = %02X", addr, v);
 }
 
@@ -35,13 +39,11 @@ static io_handler_t nrom_direct_write(u16 addr)
 
 static const mapper_ops_t nrom_ops = { NULL, nrom_apply, nrom_write, nrom_direct_write };
 
-void mapper_map_prg16(u32 slot, u32 bank16, bool fixed)
+// size bytes of PRG at addr come from data. bank is what those pages are known by (addr_to_bank_id).
+static void map_prg(u32 addr, u32 size, u8 *data, u32 bank, bool fixed)
 {
-	page_info_t *pg = pnes->page_table + pnes_page_idx(ROM_BASE + (slot * 0x4000));
+	page_info_t *pg = pnes->page_table + pnes_page_idx(addr);
 	const u64 flags = (u64)PAGE_FLAG_IO_WRITE | (fixed ? (u64)PAGE_FLAG_FIXED : 0);
-
-	bank16 %= pnes->num_prg_banks;
-	u8 *data = pnes->rom + (bank16 * 0x4000);
 
 	if((pg->data == data) && (pg->flags == flags))
 	{
@@ -51,30 +53,41 @@ void mapper_map_prg16(u32 slot, u32 bank16, bool fixed)
 	// What is fixed decides what the JIT bakes: a change makes every translation suspect.
 	if(pg->data && ((pg->flags ^ flags) & PAGE_FLAG_FIXED))
 	{
-		pnes_logf("PRG slot %u fixedness changed, dropping translations\n", slot);
+		pnes_logf("PRG at $%04X: fixedness changed, dropping translations\n", addr);
 		jit_clear_all();
 	}
 
-	for(u32 i = 0; i < (0x4000 / PAGE_SIZE); ++i, ++pg)
+	for(u32 i = 0; i < (size / PAGE_SIZE); ++i, ++pg)
 	{
 		pg->flags = flags;
 		pg->io_read = 0;
 		pg->io_write = ops->write;
 		pg->data = data + (i * PAGE_SIZE);
-		pnes->addr_to_bank_id[pnes_page_idx(ROM_BASE + (slot * 0x4000)) + i] = (u8)bank16;
+		pnes->addr_to_bank_id[pnes_page_idx(addr) + i] = (u8)bank;
 	}
 
 	// The lowest switchable slot names the bank domain of translations (jit_cur_bank).
 	pnes->prg_switch_page = 0;
-	for(u32 s = 0; s < 2; ++s)
+	for(u32 a = ROM_BASE; a < 0x10000; a += 0x2000)
 	{
-		const u32 page = pnes_page_idx(ROM_BASE + (s * 0x4000));
-		if(!(pnes->page_table[page].flags & PAGE_FLAG_FIXED))
+		if(!(pnes->page_table[pnes_page_idx(a)].flags & PAGE_FLAG_FIXED))
 		{
-			pnes->prg_switch_page = (u8)page;
+			pnes->prg_switch_page = (u8)pnes_page_idx(a);
 			break;
 		}
 	}
+}
+
+void mapper_map_prg16(u32 slot, u32 bank16, bool fixed)
+{
+	bank16 %= pnes->num_prg_banks;
+	map_prg(ROM_BASE + (slot * 0x4000), 0x4000, pnes->rom + (bank16 * 0x4000), bank16, fixed);
+}
+
+void mapper_map_prg8(u32 slot, u32 bank8, bool fixed)
+{
+	bank8 %= pnes->num_prg_banks * 2;
+	map_prg(ROM_BASE + (slot * 0x2000), 0x2000, pnes->rom + (bank8 * 0x2000), bank8, fixed);
 }
 
 void mapper_map_chr(u32 first_1k, u32 count, u32 bank_1k)
@@ -114,6 +127,7 @@ bool mapper_initialize(u16 mapper_id, u8 sub_mapper)
 		case 0:		ops = &nrom_ops; break;
 		case 1:		ops = &mmc1_ops; break;
 		case 2:		ops = &uxrom_ops; break;
+		case 9:		ops = &mmc2_ops; break;
 		default:
 			pnes_errorf("Mapper %d not supported.\n", mapper_id);
 			return false;

@@ -2,7 +2,7 @@
 #include "search.h"
 #include "test.h"
 
-#include <unistd.h>
+#include "plat.h"
 
 //
 // Bank switching mappers, on ROMs assembled here (no commercial ROM needed).
@@ -94,6 +94,10 @@ static bool write_rom(const char *path, u32 mapper)
 	{
 		EMIT(0x8D, 0xF0, 0xFF);								// STA $FFF0
 	}
+	else if(9 == mapper)
+	{
+		EMIT(0x0A, 0x8D, 0x00, 0xA0);						// ASL A / STA $A000 (8K banks: the 16K bank's first half)
+	}
 	else
 	{
 		for(u32 i = 0; i < 5; ++i)
@@ -143,6 +147,9 @@ static void test_one(const char *path, u32 mapper, const char *name)
 	static u8 inputs[FRAMES];
 	model_t m;
 	u32 bad = 0, nmis = 0, switches = 0;
+	// Bank numbers are the mapper's own: 8K ones on MMC2, where the 16K bank n starts at 8K bank 2n.
+	const u8 unit = (9 == mapper) ? 2 : 1;
+	const u16 reg = (1 == mapper) ? 0xE000 : (9 == mapper) ? 0xA000 : 0xFFF0;
 
 	printf("=== Mapper %u (%s) ===\n", mapper, name);
 
@@ -264,7 +271,7 @@ static void test_one(const char *path, u32 mapper, const char *name)
 		{
 			writes += (PNES_DEBUG_WRITE == r.hits[h].kind);
 			reads += (PNES_DEBUG_READ == r.hits[h].kind);
-			wrong += (PNES_DEBUG_WRITE == r.hits[h].kind) && ((r.hits[h].watch != id) || (r.hits[h].addr != ((1 == mapper) ? 0xE000 : 0xFFF0)));
+			wrong += (PNES_DEBUG_WRITE == r.hits[h].kind) && ((r.hits[h].watch != id) || (r.hits[h].addr != reg));
 		}
 	}
 	CHECK(writes == want_writes, "%u mapper register writes seen, expected %u", writes, want_writes);
@@ -296,8 +303,8 @@ static void test_one(const char *path, u32 mapper, const char *name)
 			if((pnes_debug_stop_watch == r.reason) && (PNES_DEBUG_EXEC == r.hits[0].kind))
 			{
 				const u8 bank = pnes_debug_bank(0x8000);
-				wrong_bank += (bank != r.hits[0].pc_bank) || (bank != r.hits[0].bank) || (bank > 3);
-				++ran[bank & 3];
+				wrong_bank += (bank != r.hits[0].pc_bank) || (bank != r.hits[0].bank) || (bank > (3 * unit)) || (bank % unit);
+				++ran[(bank / unit) & 3];
 				++total;
 			}
 		}
@@ -310,8 +317,8 @@ static void test_one(const char *path, u32 mapper, const char *name)
 		for(int bank = 0; bank < 4; ++bank)
 		{
 			u32 hits = 0, other = 0;
-			w = pnes_debug_watch_add_bank(0x8000, 0x8000, PNES_DEBUG_EXEC, bank);
-			CHECK(bank == pnes_debug_watch_bank(w), "the watch does not remember its bank");
+			w = pnes_debug_watch_add_bank(0x8000, 0x8000, PNES_DEBUG_EXEC, bank * unit);
+			CHECK((bank * unit) == pnes_debug_watch_bank(w), "the watch does not remember its bank");
 			tas_seek(&t, 200, tas_engine_emu);
 			while(t.frame < 400)
 			{
@@ -319,7 +326,7 @@ static void test_one(const char *path, u32 mapper, const char *name)
 				if(pnes_debug_stop_watch == r.reason)
 				{
 					++hits;
-					other += (r.hits[0].pc_bank != bank) || (pnes_debug_bank(0x8000) != bank) || (0x8000 != pnes->pc);
+					other += (r.hits[0].pc_bank != (bank * unit)) || (pnes_debug_bank(0x8000) != (bank * unit)) || (0x8000 != pnes->pc);
 				}
 			}
 			CHECK(hits == ran[bank], "breakpoint on bank %d: %u stops, the routine ran there %u times", bank, hits, ran[bank]);
@@ -341,7 +348,7 @@ static void test_one(const char *path, u32 mapper, const char *name)
 					for(u32 h = 0; (h < r.num_hits) && (h < PNES_DEBUG_MAX_HITS); ++h)
 					{
 						*(pass ? &banked : &plain) += 1;
-						from_other += (PNES_DEBUG_NO_BANK != r.hits[h].bank) || (r.hits[h].pc_bank > 3) || (r.hits[h].pc < 0x8000) || (r.hits[h].pc >= 0xC000);
+						from_other += (PNES_DEBUG_NO_BANK != r.hits[h].bank) || (r.hits[h].pc_bank > (3 * unit)) || (r.hits[h].pc < 0x8000) || (r.hits[h].pc >= 0xC000);
 					}
 				}
 				pnes_debug_watch_clear();
@@ -367,19 +374,20 @@ static void test_one(const char *path, u32 mapper, const char *name)
 		}
 		pnes_debug_set_coverage(NULL);
 		CHECK(0 == memcmp(map, want, sizeof(map)), "coverage differs from single stepping");
-		for(u8 bank = 0; bank < 4; ++bank)
+		for(u8 n = 0; n < 4; ++n)
 		{
+			const u8 bank = (u8)(n * unit);
 			const u8 v = map[pnes_debug_coverage_index(0x8000, bank)];
-			CHECK((0 != v) == (0 != ran[bank]), "coverage of $8000 in bank %u is %u, it ran %u times", bank, v, ran[bank]);
+			CHECK((0 != v) == (0 != ran[n]), "coverage of $8000 in bank %u is %u, it ran %u times", bank, v, ran[n]);
 			CHECK(!v || (0x8000 == pnes_debug_coverage_addr(pnes_debug_coverage_index(0x8000, bank), v)), "coverage entry of bank %u gives another address", bank);
 			CHECK(pnes_debug_coverage_bank(pnes_debug_coverage_index(0x8000, bank)) == bank, "coverage index of bank %u", bank);
 		}
 		// Each bank's routine is a different length: the bytes after the shortest one only ran where there is code.
-		CHECK((0 != map[pnes_debug_coverage_index(0x8009, 3)]) == (0 != ran[3]), "bank 3's second INC");
+		CHECK((0 != map[pnes_debug_coverage_index(0x8009, (u8)(3 * unit))]) == (0 != ran[3]), "the last bank's second INC");
 		CHECK(0 == map[pnes_debug_coverage_index(0x8009, 0)], "bank 0 has no code at $8009");
-		// The interrupt handler is in the last bank, at $C200: slot 2.
-		CHECK(2 == map[pnes_debug_coverage_index(0xC200, 3)], "the handler at $C200 (bank 3) is not covered");
-		CHECK(0xC200 == pnes_debug_coverage_addr(pnes_debug_coverage_index(0xC200, 3), 2), "the handler's entry gives another address");
+		// The interrupt handler is in the last 16K, at $C200: slot 2.
+		CHECK(2 == map[pnes_debug_coverage_index(0xC200, (u8)(3 * unit))], "the handler at $C200 (bank %u) is not covered", 3 * unit);
+		CHECK(0xC200 == pnes_debug_coverage_addr(pnes_debug_coverage_index(0xC200, (u8)(3 * unit)), 2), "the handler's entry gives another address");
 		CHECK(0 == map[pnes_debug_coverage_index(0xC200, 0)], "bank 0 was never mapped at $C000");
 	}
 
@@ -730,7 +738,7 @@ void test_real_roms(const char *list)
 // For the server test: the same ROM as a file.
 bool test_mapper_write_rom(const char *path, u32 mapper)
 {
-	return ((1 == mapper) || (2 == mapper)) && write_rom(path, mapper);
+	return ((1 == mapper) || (2 == mapper) || (9 == mapper)) && write_rom(path, mapper);
 }
 
 void test_mapper(const char *tmp_dir)
@@ -749,5 +757,9 @@ void test_mapper(const char *tmp_dir)
 
 	snprintf(path, sizeof(path), "%s/mmc1.nes", tmp_dir);
 	test_one(path, 1, "MMC1");
+	remove(path);
+
+	snprintf(path, sizeof(path), "%s/mmc2.nes", tmp_dir);
+	test_one(path, 9, "MMC2");
 	remove(path);
 }

@@ -1,4 +1,6 @@
 #include "pnes.h"
+#include "mapper.h"
+#include "mappers/mmc2.h"
 
 //
 // Software renderer: draws the frame that just finished into a 256x240 buffer of
@@ -30,6 +32,12 @@ static pnes_inline u8 chr_read8(const pnes_state_t *inst, u16 addr)
 {
     const u32 idx = chr_page_idx(addr);
     return inst->chr_table[idx].data[ chr_page_off(addr) ];
+}
+
+// Pattern data: through the CHR mapping, or from the two 4K tables given (MMC2, see below).
+static pnes_inline u8 pattern_read8(const pnes_state_t *inst, const u8 *const *tables, u16 addr)
+{
+    return tables ? tables[addr >> 12][addr & 0x0FFF] : chr_read8(inst, addr);
 }
 
 static pnes_inline u16 ciram_index_for_nt_addr(const pnes_state_t *inst, u16 nt_addr)
@@ -95,8 +103,33 @@ void pnes_render_frame(const pnes_state_t *inst, u32 *out)
         }
     }
 
+    /* ===== MMC2 (mapper 9) =====
+       Its CHR changes while the picture is drawn: fetching tile $FD or $FE sets a latch, and
+       the latch picks which of two 4K banks the pattern table shows from the next fetch on
+       (for the table at $0000 only when the tile's first row is fetched). The latches are
+       followed here in the PPU's order: the 34 background tiles of a scanline, two of them
+       past the right edge of the picture, then the sprites of the next scanline. The first
+       scanline is gone over once before it is drawn, for the pre-render line.
+       latch_after has the latches after each scanline, for the sprites of the next. */
+    const bool mmc2 = (9 == inst->mapper_id);
+    const u8 *tables[2] = { NULL, NULL };
+    u8 latch[2] = { 0, 0 };
+    u8 latch_first[2] = { 0, 0 };
+    u8 latch_after[240][2];
+    if (mmc2) {
+        for (u32 t = 0; t < 2; ++t) {
+            latch[t] = (u8)mmc2_latch(inst, t);
+            tables[t] = mmc2_pattern_table(inst, t, latch[t]);
+        }
+    }
+
     /* ===== Background pass: tile-based ===== */
-    for (u32 sy = 0; sy < 240; ++sy) {
+    for (u32 pass = mmc2 ? 0 : 1; pass < 2; ++pass)
+    for (u32 sy = 0; sy < (pass ? 240u : 1u); ++sy) {
+        if (0 == sy) {
+            latch_first[0] = latch[0];
+            latch_first[1] = latch[1];
+        }
         u32 *row_back = out + sy * PNES_NES_WIDTH;
         u8 *row_opaque = bg_opaque + sy * 256;
 
@@ -106,6 +139,8 @@ void pnes_render_frame(const pnes_state_t *inst, u32 *out)
                 row_back[sx] = bg_color;
                 row_opaque[sx] = 0;
             }
+            latch_after[sy][0] = latch[0];
+            latch_after[sy][1] = latch[1];
             continue;
         }
 
@@ -147,7 +182,7 @@ void pnes_render_frame(const pnes_state_t *inst, u32 *out)
 
         u32 sx = 0;
 
-        for (u32 tile_col = 0; sx < 256; ++tile_col) {
+        for (u32 tile_col = 0; (sx < 256) || (mmc2 && (tile_col < 34)); ++tile_col) {
             /* Current nametable address */
             const u8  nt_sel  = (u8)((nt_y << 1) | nt_x);
             const u16 nt_base = (u16)(0x2000 + (u16)nt_sel * 0x400);
@@ -164,8 +199,14 @@ void pnes_render_frame(const pnes_state_t *inst, u32 *out)
 
             /* Pattern row fetch */
             const u16 pat_row = (u16)(bg_base + tile_id * 16 + pat_fine_y);
-            const u8  lo = chr_read8(inst, pat_row);
-            const u8  hi = chr_read8(inst, (u16)(pat_row + 8));
+            const u8  lo = pattern_read8(inst, mmc2 ? tables : NULL, pat_row);
+            const u8  hi = pattern_read8(inst, mmc2 ? tables : NULL, (u16)(pat_row + 8));
+
+            if (mmc2 && (tile_id >= 0xFD) && (tile_id <= 0xFE) && (bg_base || (0 == pat_fine_y))) {
+                const u32 t = bg_base >> 12;
+                latch[t] = (u8)(tile_id - 0xFD);
+                tables[t] = mmc2_pattern_table(inst, t, latch[t]);
+            }
 
             /* Determine which pixel columns of this tile to emit */
             u32 px_start = (tile_col == 0) ? fx0 : 0;
@@ -190,6 +231,25 @@ void pnes_render_frame(const pnes_state_t *inst, u32 *out)
                 nt_x ^= 1;
             }
         }
+
+        if (mmc2) {
+            /* The sprites of the next scanline, in OAM order (more than the PPU's eight). */
+            for (u32 i = 0; i < 64; ++i) {
+                const u8 tile = inst->ppu.oam[i].tile;
+                const u32 row = sy - inst->ppu.oam[i].y;
+                if (sprite_8x16 || (tile < 0xFD) || (tile > 0xFE) || (row > 7))
+                    continue;
+                const u32 t = spr_base8 >> 12;
+                const u32 row_in_tile = (inst->ppu.oam[i].attr & 0x80) ? (7 - row) : row;
+                if (t || (0 == row_in_tile))
+                    latch[t] = (u8)(tile - 0xFD);
+            }
+            tables[0] = mmc2_pattern_table(inst, 0, latch[0]);
+            tables[1] = mmc2_pattern_table(inst, 1, latch[1]);
+        }
+
+        latch_after[sy][0] = latch[0];
+        latch_after[sy][1] = latch[1];
     }
 
     /* ===== Sprite pass (OAM order, lowest index on top) ===== */
@@ -233,8 +293,14 @@ void pnes_render_frame(const pnes_state_t *inst, u32 *out)
                 }
 
                 const u16 pat_row = (u16)(base + tile_index * 16 + row_in_tile);
-                const u8 lo = chr_read8(inst, pat_row);
-                const u8 hi = chr_read8(inst, (u16)(pat_row + 8));
+                if (mmc2) {
+                    /* Fetched at the end of the scanline above. */
+                    const u8 *at = (dy > 0) ? latch_after[dy - 1] : latch_first;
+                    tables[0] = mmc2_pattern_table(inst, 0, at[0]);
+                    tables[1] = mmc2_pattern_table(inst, 1, at[1]);
+                }
+                const u8 lo = pattern_read8(inst, mmc2 ? tables : NULL, pat_row);
+                const u8 hi = pattern_read8(inst, mmc2 ? tables : NULL, (u16)(pat_row + 8));
 
                 u32 *spr_row_back = out + dy * PNES_NES_WIDTH;
 

@@ -8,11 +8,10 @@
 
 #include "tas.h"
 #include "search.h"
+#include "plat.h"
 
 #include <decode.h>
 #include <stdarg.h>
-#include <time.h>
-#include <unistd.h>
 #include <stdatomic.h>
 
 #define SCREEN_W 256
@@ -340,7 +339,7 @@ static bool cmd_load(void)
 
 	if(!tas_load(&g.t, rom, (fm2 && *fm2) ? fm2 : NULL))
 	{
-		return fail("unable to load %s%s%s (mappers 0, 1 and 2 only; an FM2 must match the ROM)", rom, fm2 ? " with " : "", fm2 ? fm2 : "");
+		return fail("unable to load %s%s%s (mappers 0, 1, 2 and 9 only; a movie must match the ROM)", rom, fm2 ? " with " : "", fm2 ? fm2 : "");
 	}
 	snprintf(g.rom, sizeof(g.rom), "%s", rom);
 
@@ -590,9 +589,10 @@ static bool cmd_state(void)
 	memcpy(&t, &pnes->ppu.t, sizeof(t));
 	jb("{\"ok\":true");
 	jb_cpu();
-	// The 16K PRG banks mapped at $8000 and $C000.
-	jb(",\"mapper\":%u,\"prg_banks\":%u,\"prg\":[%u,%u]", (unsigned)pnes->mapper_id, (unsigned)pnes->num_prg_banks,
-		(unsigned)pnes_debug_bank(0x8000), (unsigned)pnes_debug_bank(0xC000));
+	// The PRG banks mapped at $8000 and $C000, in the mapper's own bank size: 16K, 8K on MMC2.
+	const unsigned bank_k = (9 == pnes->mapper_id) ? 8 : 16;
+	jb(",\"mapper\":%u,\"bank_k\":%u,\"prg_banks\":%u,\"prg\":[%u,%u]", (unsigned)pnes->mapper_id, bank_k,
+		(unsigned)pnes->num_prg_banks * (16 / bank_k), (unsigned)pnes_debug_bank(0x8000), (unsigned)pnes_debug_bank(0xC000));
 	jb(",\"cpuclk\":%llu,\"ppu\":{\"ctrl\":%u,\"mask\":%u,\"status\":%u,\"oam_addr\":%u,\"v\":%u,\"t\":%u,\"x\":%u,\"oam\":",
 		(unsigned long long)pnes->cpuclk, pnes->ppu.ctrl, pnes->ppu.mask, pnes->ppu.status, pnes->ppu.oam_addr, v, t, (unsigned)pnes->ppu.x);
 	jb_hex((const u8 *)pnes->ppu.oam, 256);
@@ -1006,7 +1006,7 @@ static bool cmd_screenshot(void)
 static bool build_spec(void)
 {
 	search_spec_t *s = &g.spec;
-	s64 frame, tail, any, minimize, max;
+	s64 frame, tail, any, minimize, max, presses, hold;
 	const char *text;
 	u32 depth = 0;
 
@@ -1014,7 +1014,8 @@ static bool build_spec(void)
 	g.have_search = false;
 
 	if(!num("frame", g.t.frame, 0, 100000000, &frame) || !num("tail", 0, 0, SEARCH_MAX_TAIL, &tail) || !num("any", 0, 0, 1, &any)
-		|| !num("minimize", 0, 0, 1, &minimize) || !num("max", 0, 0, (s64)1 << 62, &max))
+		|| !num("minimize", 0, 0, 1, &minimize) || !num("max", 0, 0, (s64)1 << 62, &max) || !num("presses", 0, 0, SEARCH_MAX_DEPTH, &presses)
+		|| !num("hold", 0, 0, SEARCH_MAX_DEPTH, &hold))
 	{
 		return false;
 	}
@@ -1048,6 +1049,8 @@ static bool build_spec(void)
 
 	char err[160];
 	s->tail_frames = (u32)tail;
+	s->max_presses = (u32)presses;
+	s->press_frames = (u32)hold;
 	if(0 == search_total(s, err, sizeof(err)))
 	{
 		return fail("%s", err);
@@ -1632,16 +1635,18 @@ static bool cmd_coverage(void)
 // Commands: beam search (state space, breadth first with dedup)
 // ---------------------------------------------------------------------------------------
 
-#define BEAM_MAX_WIDTH	4096
+#define BEAM_MAX_WIDTH	(1 << 18)
 #define BEAM_MAX_DEPTH	3600
 #define BEAM_MAX_INPUTS	64
 #define BEAM_MAX_HITS	16
-#define BEAM_MAX_NODES	(4u << 20)
+#define BEAM_MAX_NODES	(64u << 20)
 
 typedef struct beam_cand
 {
 	u64 key;
 	s64 objective;
+	s64 bucket;
+	u32 rank;					// place within its bucket (0 = best); 0 for all without buckets
 	u32 parent;
 	u8 input;
 	u8 hit;
@@ -1665,12 +1670,12 @@ g_beam;
 
 static bool g_beam_minimize;
 
-static int cand_by_key(const void *pa, const void *pb)
+static int cand_by_objective(const void *pa, const void *pb)
 {
 	const beam_cand_t *a = pa, *b = pb;
-	if(a->key != b->key)
+	if(a->rank != b->rank)
 	{
-		return (a->key < b->key) ? -1 : 1;
+		return (a->rank < b->rank) ? -1 : 1;
 	}
 	if(a->objective != b->objective)
 	{
@@ -1683,18 +1688,50 @@ static int cand_by_key(const void *pa, const void *pb)
 	return (int)a->input - (int)b->input;
 }
 
-static int cand_by_objective(const void *pa, const void *pb)
+static int cand_by_bucket(const void *pa, const void *pb)
 {
 	const beam_cand_t *a = pa, *b = pb;
-	if(a->objective != b->objective)
+	if(a->bucket != b->bucket)
 	{
-		return ((a->objective > b->objective) != g_beam_minimize) ? -1 : 1;
+		return (a->bucket < b->bucket) ? -1 : 1;
 	}
-	if(a->parent != b->parent)
+	return cand_by_objective(pa, pb);
+}
+
+// Afterwards a[0..k) are the k best by cand_by_objective, in no particular order.
+static void cand_select(beam_cand_t *a, u32 n, u32 k)
+{
+	s64 lo = 0, hi = (s64)n - 1;
+	while(lo < hi)
 	{
-		return (a->parent < b->parent) ? -1 : 1;
+		const beam_cand_t p = a[lo + ((hi - lo) / 2)];
+		s64 i = lo, j = hi;
+		while(i <= j)
+		{
+			while(cand_by_objective(&a[i], &p) < 0) ++i;
+			while(cand_by_objective(&a[j], &p) > 0) --j;
+			if(i <= j)
+			{
+				const beam_cand_t t = a[i];
+				a[i] = a[j];
+				a[j] = t;
+				++i;
+				--j;
+			}
+		}
+		if((s64)k <= (j + 1))
+		{
+			hi = j;
+		}
+		else if((s64)k >= i)
+		{
+			lo = i;
+		}
+		else
+		{
+			break;
+		}
 	}
-	return (int)a->input - (int)b->input;
 }
 
 //
@@ -1717,7 +1754,7 @@ typedef struct beam_job
 	beam_cand_t *cand;			// expand: slot state * num_inputs + input; survivors: who to run
 	u8 *pruned;
 	expr_ctx_t ctx;				// frame, prev and controller 2 are the same for all
-	const expr_t *prune, *key;
+	const expr_t *prune, *key, *bucket;
 	atomic_uint next;
 	atomic_ullong frames;
 }
@@ -1777,6 +1814,8 @@ static void beam_work(void *arg, u32 thread, u32 threads)
 			c->hit = g_beam.has_cond && (0 != expr_eval(&g_beam.cond, &ctx));
 			c->objective = g_beam.has_objective ? expr_eval(&g_beam.objective_expr, &ctx) : 0;
 			c->key = j->key ? (u64)expr_eval(j->key, &ctx) : ram_key();
+			c->bucket = j->bucket ? expr_eval(j->bucket, &ctx) : 0;
+			c->rank = 0;
 		}
 	}
 	atomic_fetch_add(&j->frames, frames);
@@ -1792,6 +1831,12 @@ static void beam_run(beam_job_t *j, u32 threads)
 	}
 }
 
+// Bytes left out of the default state key (ignore=lo-hi,addr,... in hex). What a game rewrites
+// every frame without reading it back (controller latches, sprite and name table buffers, sound)
+// only tells apart states that play on identically, and those copies use up the width.
+static u8 g_key_mask[sizeof(((pnes_state_t *)0)->ram)];
+static bool g_key_masked;
+
 static u64 ram_key(void)
 {
 	u64 h = 0xcbf29ce484222325ULL;
@@ -1799,6 +1844,12 @@ static u64 ram_key(void)
 	{
 		u64 v;
 		memcpy(&v, pnes->ram + i, 8);
+		if(g_key_masked)
+		{
+			u64 m;
+			memcpy(&m, g_key_mask + i, 8);
+			v &= m;
+		}
 		h = (h ^ v) * 0x100000001b3ULL;
 		h ^= h >> 32;
 	}
@@ -1812,20 +1863,20 @@ static u64 ram_key(void)
 //
 static bool cmd_beam(void)
 {
-	static expr_t prune, key;
+	static expr_t prune, key, bucket;
 	static pnes_snapshot_t **pool[2];
 	static u32 pool_size;
-	s64 frame, depth, width, minimize, budget, threads, seconds;
+	s64 frame, depth, width, minimize, budget, threads, seconds, keep_ref;
 	const char *text;
 	search_status_t running;
 	u8 inputs[BEAM_MAX_INPUTS];
 	u32 num_inputs = 0;
-	bool has_prune = false, has_key = false;
+	bool has_prune = false, has_key = false, has_bucket = false;
 
 	if(!need_loaded() || !num("frame", g.t.frame, 0, 100000000, &frame) || !num("depth", 60, 1, BEAM_MAX_DEPTH, &depth)
 		|| !num("width", 512, 1, BEAM_MAX_WIDTH, &width) || !num("minimize", 0, 0, 1, &minimize)
-		|| !num("budget", 3000000, 1000, 100000000, &budget) || !num("threads", 0, 0, SEARCH_MAX_THREADS, &threads)
-		|| !num("seconds", 120, 1, 3600, &seconds))
+		|| !num("budget", 3000000, 1000, 1000000000000LL, &budget) || !num("threads", 0, 0, SEARCH_MAX_THREADS, &threads)
+		|| !num("seconds", 120, 1, 3600, &seconds) || !num("keep_ref", 1, 0, 1, &keep_ref))
 	{
 		return false;
 	}
@@ -1861,6 +1912,32 @@ static bool cmd_beam(void)
 	if(g_beam.has_objective && !parse_arg_expr(&g_beam.objective_expr, "objective", text)) return false;
 	if((NULL != (text = arg("prune"))) && !(has_prune = parse_arg_expr(&prune, "prune", text))) return false;
 	if((NULL != (text = arg("key"))) && !(has_key = parse_arg_expr(&key, "key", text))) return false;
+	if((NULL != (text = arg("bucket"))) && !(has_bucket = parse_arg_expr(&bucket, "bucket", text))) return false;
+	g_key_masked = false;
+	if(NULL != (text = arg("ignore")))
+	{
+		memset(g_key_mask, 0xff, sizeof(g_key_mask));
+		for(const char *p = text; *p; )
+		{
+			char *end;
+			const unsigned long lo = strtoul(p, &end, 16);
+			unsigned long hi = lo;
+			bool ok = (end != p);
+			if(ok && ('-' == *end))
+			{
+				p = end + 1;
+				hi = strtoul(p, &end, 16);
+				ok = (end != p);
+			}
+			if(!ok || (hi < lo) || (hi >= sizeof(g_key_mask)) || (*end && (',' != *end)))
+			{
+				return fail("ignore must be hex addresses or ranges inside the RAM: lo-hi,addr,...");
+			}
+			memset(g_key_mask + lo, 0, (size_t)(hi - lo) + 1);
+			p = *end ? (end + 1) : end;
+		}
+		g_key_masked = true;
+	}
 	if(!g_beam.has_cond && !g_beam.has_objective)
 	{
 		return fail("beam needs cond, objective or both");
@@ -1886,6 +1963,7 @@ static bool cmd_beam(void)
 	u32 *lag[2] = { malloc(sizeof(u32) * (size_t)width), malloc(sizeof(u32) * (size_t)width) };
 	beam_cand_t *cand = malloc(sizeof(beam_cand_t) * (size_t)width * num_inputs);
 	u8 *pruned = malloc((size_t)width * num_inputs);
+	u32 *slots = malloc(sizeof(u32) * 4 * (size_t)width * num_inputs);
 	struct timespec began, now;
 	clock_gettime(CLOCK_MONOTONIC, &began);
 
@@ -1907,6 +1985,30 @@ static bool cmd_beam(void)
 	expr_ctx_t ctx;
 	ctx.state = pnes;
 	ctx.prev = g.start->data;
+
+	// The reference path: the branch's own inputs from here. Its key at every level tells
+	// whether the search still holds that path, how far down the ranking it was, and lets
+	// it be kept when the width would drop it (keep_ref).
+	u64 *ref_key = malloc(sizeof(u64) * (size_t)depth);
+	bool ref_alive = true;
+	s64 ref_lost_level = -1, ref_lost_rank = -1, ref_lost_objective = 0, ref_lost_cutoff = 0;
+	s64 ref_worst_rank = 0, ref_worst_level = 0;
+	u32 ref_rescued = 0;
+	pnes_snapshot_load(g.start);
+	pnes->lag_frames = lag[0][0];
+	for(u32 l = 0; l < (u32)depth; ++l)
+	{
+		const u8 in0 = tas_branch_get(&g.t, pos.branch, (u32)frame + l, 0);
+		const u8 in1 = tas_branch_get(&g.t, pos.branch, (u32)frame + l, 1);
+		pnes_set_input(0, in0);
+		pnes_set_input(1, in1);
+		pnes_jit_run_frame();
+		ctx.frame = frame + l + 1;
+		ctx.input[0] = in0;
+		ctx.input[1] = in1;
+		ctx.lag = pnes->lag_frames;
+		ref_key[l] = has_key ? (u64)expr_eval(&key, &ctx) : ram_key();
+	}
 
 	for(level = 0; (level < (u32)depth) && count && !num_hits; ++level)
 	{
@@ -1944,6 +2046,7 @@ static bool cmd_beam(void)
 		job.ctx = ctx;
 		job.prune = has_prune ? &prune : NULL;
 		job.key = has_key ? &key : NULL;
+		job.bucket = has_bucket ? &bucket : NULL;
 		atomic_store(&job.frames, 0);
 		beam_run(&job, (u32)threads);
 
@@ -1955,30 +2058,135 @@ static bool cmd_beam(void)
 			}
 		}
 
-		// One per key (the best), then the best `width`.
-		qsort(cand, n, sizeof(*cand), cand_by_key);
+		// One per key (the best), then the best `width`. A hash table and a selection: sorting
+		// every candidate here, on one thread, is what the whole search would wait for.
 		u32 uniq = 0;
-		for(u32 i = 0; i < n; ++i)
 		{
-			if((0 == i) || (cand[i].key != cand[i - 1].key))
+			u32 mask = 1;
+			while(mask < (2 * n)) mask <<= 1;
+			--mask;
+			memset(slots, 0xff, sizeof(u32) * ((size_t)mask + 1));
+			for(u32 i = 0; i < n; ++i)
 			{
-				cand[uniq++] = cand[i];
+				u64 h = cand[i].key * 0x9e3779b97f4a7c15ULL;
+				u32 at = (u32)(h >> 32) & mask;
+				while((UINT32_MAX != slots[at]) && (cand[slots[at]].key != cand[i].key))
+				{
+					at = (at + 1) & mask;
+				}
+				if(UINT32_MAX == slots[at])
+				{
+					slots[at] = uniq;
+					cand[uniq++] = cand[i];
+				}
+				else if(cand_by_objective(&cand[i], &cand[slots[at]]) < 0)
+				{
+					cand[slots[at]] = cand[i];
+				}
 			}
 		}
-		qsort(cand, uniq, sizeof(*cand), cand_by_objective);
 
-		for(u32 i = 0; (i < uniq) && (num_hits < BEAM_MAX_HITS); ++i)
+		// The hits, best first.
+		for(u32 i = 0; i < uniq; ++i)
 		{
-			if(cand[i].hit)
+			if(!cand[i].hit)
 			{
-				hits[num_hits++] = cand[i];
+				continue;
+			}
+			u32 at = num_hits;
+			while(at && (cand_by_objective(&cand[i], &hits[at - 1]) < 0))
+			{
+				if(at < BEAM_MAX_HITS)
+				{
+					hits[at] = hits[at - 1];
+				}
+				--at;
+			}
+			if(at < BEAM_MAX_HITS)
+			{
+				hits[at] = cand[i];
+				num_hits += (num_hits < BEAM_MAX_HITS) ? 1 : 0;
+			}
+		}
+
+		// With buckets the width is shared out: the best of every bucket first, then every
+		// bucket's second best, and so on. One bucket full of high objectives cannot push
+		// the others out, which is what keeps the slow setup of a trick alive.
+		if(has_bucket && (uniq > (u32)width))
+		{
+			qsort(cand, uniq, sizeof(*cand), cand_by_bucket);
+			u32 rank = 0;
+			for(u32 i = 0; i < uniq; ++i)
+			{
+				rank = (i && (cand[i].bucket == cand[i - 1].bucket)) ? (rank + 1) : 0;
+				cand[i].rank = rank;
+			}
+		}
+
+		// Where the reference path is in the ranking.
+		bool ref_here = false, ref_rescue = false;
+		beam_cand_t ref_cand = { 0 };
+		if(ref_alive)
+		{
+			for(u32 i = 0; i < uniq; ++i)
+			{
+				if(cand[i].key == ref_key[level])
+				{
+					ref_cand = cand[i];
+					ref_here = true;
+					break;
+				}
+			}
+			if(!ref_here)
+			{
+				// Not among the candidates at all: these inputs cannot follow it, or prune took it.
+				ref_alive = false;
+				ref_lost_level = level;
+			}
+			else
+			{
+				u32 rank = 0;
+				for(u32 i = 0; i < uniq; ++i)
+				{
+					rank += (cand_by_objective(&cand[i], &ref_cand) < 0) ? 1 : 0;
+				}
+				if((s64)rank > ref_worst_rank)
+				{
+					ref_worst_rank = rank;
+					ref_worst_level = level;
+				}
+				if(rank >= (u32)width)
+				{
+					if(keep_ref)
+					{
+						ref_rescue = true;
+						++ref_rescued;
+					}
+					else
+					{
+						ref_alive = false;
+						ref_lost_level = level;
+						ref_lost_rank = rank;
+						ref_lost_objective = ref_cand.objective;
+					}
+				}
 			}
 		}
 
 		if(uniq > (u32)width)
 		{
 			truncated = true;
+			cand_select(cand, uniq, (u32)width);
 			uniq = (u32)width;
+		}
+		qsort(cand, uniq, sizeof(*cand), cand_by_objective);
+		if(ref_here && !ref_alive && (ref_lost_rank >= 0))
+		{
+			ref_lost_cutoff = cand[uniq - 1].objective;
+		}
+		if(ref_rescue)
+		{
+			cand[uniq - 1] = ref_cand;
 		}
 		max_states = (uniq > max_states) ? uniq : max_states;
 
@@ -2029,6 +2237,8 @@ static bool cmd_beam(void)
 	}
 	g_beam.have = true;
 
+	free(ref_key);
+	free(slots);
 	free(parents);
 	free(via);
 	free(lag[0]);
@@ -2065,7 +2275,9 @@ static bool cmd_beam(void)
 		jb_hex(g_beam.path[h], g_beam.len[h]);
 		jb("}");
 	}
-	jb("]");
+	jb("],\"ref\":{\"alive\":%s,\"lost_level\":%lld,\"lost_rank\":%lld,\"lost_objective\":%lld,\"cutoff_objective\":%lld,\"worst_rank\":%lld,\"worst_level\":%lld,\"rescued\":%u}",
+		ref_alive ? "true" : "false", (long long)ref_lost_level, (long long)ref_lost_rank, (long long)ref_lost_objective, (long long)ref_lost_cutoff,
+		(long long)ref_worst_rank, (long long)ref_worst_level, ref_rescued);
 	pos_restore(pos);
 	jb_where();
 	return true;
@@ -2544,6 +2756,8 @@ int main(void)
 		fprintf(stderr, "pnes_initialize failed.\n");
 		return 1;
 	}
+	plat_binary_stream(stdin);
+	plat_binary_stream(g.out);
 	pnes_set_end_of_frame_callback(on_end_of_frame, NULL);
 	g.start = pnes_snapshot_create();
 	g.scratch = pnes_snapshot_create();

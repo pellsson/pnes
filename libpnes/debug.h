@@ -51,7 +51,8 @@ pnes_debug_result_t;
 #define PNES_DEBUG_NO_BANK	0xFF
 #define PNES_DEBUG_ANY_BANK	(-1)
 
-// The 16K PRG bank mapped at addr right now, PNES_DEBUG_NO_BANK below $8000.
+// The PRG bank mapped at addr right now, PNES_DEBUG_NO_BANK below $8000. Banks are numbered the
+// way the mapper switches them: 16K ones, 8K ones on MMC2.
 u8 pnes_debug_bank(u16 addr);
 
 // Watch [first, last] for the given kinds of access. Returns the watch id, or -1.

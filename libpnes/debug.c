@@ -195,7 +195,7 @@ static void install_hooks(void)
 			continue;
 		}
 
-		for(u32 p = pnes_page_idx(w->first); p <= pnes_page_idx(w->last); ++p)
+		for(u32 p = (u32)pnes_page_idx(w->first); p <= (u32)pnes_page_idx(w->last); ++p)
 		{
 			if(!dbg.hooked[p])
 			{

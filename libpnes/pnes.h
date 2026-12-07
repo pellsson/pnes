@@ -167,12 +167,17 @@ typedef void (*pnes_on_frame)(struct pnes_state *inst, void *context);
 	#define PNES_WITH_LOGGING
 #endif
 
+#define PNES_WITH_LOGGING
+
 #ifdef PNES_WITH_LOGGING
 	#define pnes_logf(...)		printf("[LOG] " __VA_ARGS__)
+	#define pnes_warnf(...)		printf("[WRN] " __VA_ARGS__)
+	#define pnes_errorf(...)	printf("[ERR] " __VA_ARGS__)
 #else
 	#define pnes_logf(...)
+	#define pnes_warnf(...)
+	#define pnes_errorf(...)
 #endif
-#define pnes_errorf(...)	printf("[ERR] " __VA_ARGS__)
 
 #define pnes_page_idx(addr) ((addr) >> PAGE_SHIFT)
 #define pnes_page_off(addr) ((addr) & PAGE_OFFSET_MASK)

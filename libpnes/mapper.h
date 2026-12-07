@@ -25,13 +25,16 @@ void mapper_set_mirroring(mirroring_t mirr);
 io_handler_t mapper_direct_write(const page_info_t *pg, u16 addr);
 
 //
-// Helpers for the mappers. Both compare with the current mapping and do nothing when equal.
-// PRG slot 0 is $8000, 1 is $C000. A fixed slot never changes while the game runs in this
-// configuration; the JIT bakes its code and data unconditionally. A slot changing fixedness
-// drops every translation. CHR maps count 1K pages at first_1k from 1K bank bank_1k: CHR
-// ROM, or the 8K chr_ram when the ROM has no CHR.
+// Helpers for the mappers. They compare with the current mapping and do nothing when equal.
+// PRG slot 0 is $8000, the next is $C000 (16K slots) or $A000 (8K slots). A fixed slot never
+// changes while the game runs in this configuration; the JIT bakes its code and data
+// unconditionally. A slot changing fixedness drops every translation. Translations are kept
+// per bank mapped in the lowest switchable slot: a mapper stays with one slot size, and what
+// its other switchable slots hold has to follow from that bank. CHR maps count 1K pages at
+// first_1k from 1K bank bank_1k: CHR ROM, or the 8K chr_ram when the ROM has no CHR.
 //
 void mapper_map_prg16(u32 slot, u32 bank16, bool fixed);
+void mapper_map_prg8(u32 slot, u32 bank8, bool fixed);
 void mapper_map_chr(u32 first_1k, u32 count, u32 bank_1k);
 
 #endif // __PNES_MAPPER_H_DEF__

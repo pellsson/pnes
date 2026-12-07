@@ -1,8 +1,8 @@
 #include "expr.h"
+#include "plat.h"
 
 #include <stddef.h>
 #include <stdarg.h>
-#include <sys/mman.h>
 
 enum
 {
@@ -648,8 +648,9 @@ s64 expr_eval(const expr_t *e, const expr_ctx_t *ctx)
 }
 
 // ---------------------------------------------------------------------------------------
-// x64 (System V): a stack machine on the native stack.
+// x64 (System V and Windows): a stack machine on the native stack.
 //   rbx = state, r12 = context. Operands live on the stack; binary ops pop rcx then rax.
+//   Only entry and the helper calls depend on the calling convention.
 // ---------------------------------------------------------------------------------------
 
 typedef struct emitter
@@ -700,20 +701,25 @@ static void pop_rcx(emitter_t *m)
 	--m->depth;
 }
 
-// call fn with the stack 16 byte aligned (it is aligned when depth is even).
+// call fn with the stack 16 byte aligned (it is aligned when depth is even). Windows
+// also wants 32 bytes of shadow space for the callee.
 static void call_helper(emitter_t *m, void *fn)
 {
-	const bool pad = (m->depth & 1);
-	if(pad)
+#ifdef PNES_WIN
+	const u8 frame = (m->depth & 1) ? 0x28 : 0x20;
+#else
+	const u8 frame = (m->depth & 1) ? 0x08 : 0x00;
+#endif
+	if(frame)
 	{
-		PUT(m, 0x48, 0x83, 0xEC, 0x08);			// sub rsp, 8
+		PUT(m, 0x48, 0x83, 0xEC, frame);		// sub rsp, frame
 	}
 	PUT(m, 0x48, 0xB8);							// mov rax, imm64
 	put_u64(m, (u64)(uptr)fn);
 	PUT(m, 0xFF, 0xD0);							// call rax
-	if(pad)
+	if(frame)
 	{
-		PUT(m, 0x48, 0x83, 0xC4, 0x08);			// add rsp, 8
+		PUT(m, 0x48, 0x83, 0xC4, frame);		// add rsp, frame
 	}
 }
 
@@ -758,10 +764,17 @@ static void compile_op(emitter_t *m, const expr_op_t *o)
 		case x_dyn16:
 		case x_dynprev8:
 		case x_dynprev16:
+#ifdef PNES_WIN
+			PUT(m, 0x5A);						// pop rdx (address)
+			--m->depth;
+			PUT(m, 0x4C, 0x89, 0xE1);			// mov rcx, r12
+			PUT(m, 0x41, 0xB8);					// mov r8d, kind
+#else
 			PUT(m, 0x5E);						// pop rsi (address)
 			--m->depth;
 			PUT(m, 0x4C, 0x89, 0xE7);			// mov rdi, r12
 			PUT(m, 0xBA);						// mov edx, kind
+#endif
 			put_u32(m, (u32)(o->op - x_dyn8));
 			call_helper(m, (void *)dyn_read);
 			push_rax(m);
@@ -799,8 +812,13 @@ static void compile_op(emitter_t *m, const expr_op_t *o)
 		case x_mul:		PUT(m, 0x48, 0x0F, 0xAF, 0xC1); break;			// imul rax, rcx
 		case x_div:
 		case x_mod:
+#ifdef PNES_WIN
+			PUT(m, 0x48, 0x89, 0xCA);									// mov rdx, rcx
+			PUT(m, 0x48, 0x89, 0xC1);									// mov rcx, rax
+#else
 			PUT(m, 0x48, 0x89, 0xC7);									// mov rdi, rax
 			PUT(m, 0x48, 0x89, 0xCE);									// mov rsi, rcx
+#endif
 			call_helper(m, (x_div == o->op) ? (void *)safe_div : (void *)safe_mod);
 			break;
 		case x_and:		PUT(m, 0x48, 0x21, 0xC8); break;				// and rax, rcx
@@ -842,8 +860,8 @@ bool expr_compile(expr_t *e)
 
 	memset(&m, 0, sizeof(m));
 	m.cap = 64 + ((size_t)e->num_ops * 32);
-	m.code = mmap(NULL, m.cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-	if(MAP_FAILED == m.code)
+	m.code = plat_code_alloc(m.cap);
+	if(NULL == m.code)
 	{
 		return false;
 	}
@@ -852,8 +870,13 @@ bool expr_compile(expr_t *e)
 	PUT(&m, 0x53);					// push rbx
 	PUT(&m, 0x41, 0x54);			// push r12
 	PUT(&m, 0x41, 0x55);			// push r13
+#ifdef PNES_WIN
+	PUT(&m, 0x48, 0x89, 0xCB);		// mov rbx, rcx
+	PUT(&m, 0x49, 0x89, 0xD4);		// mov r12, rdx
+#else
 	PUT(&m, 0x48, 0x89, 0xFB);		// mov rbx, rdi
 	PUT(&m, 0x49, 0x89, 0xF4);		// mov r12, rsi
+#endif
 
 	for(u32 i = 0; i < e->num_ops; ++i)
 	{
@@ -866,9 +889,9 @@ bool expr_compile(expr_t *e)
 	PUT(&m, 0x5B);					// pop rbx
 	PUT(&m, 0xC3);					// ret
 
-	if((m.size > m.cap) || (1 != m.depth) || (0 != mprotect(m.code, m.cap, PROT_READ | PROT_EXEC)))
+	if((m.size > m.cap) || (1 != m.depth) || !plat_code_seal(m.code, m.cap))
 	{
-		munmap(m.code, m.cap);
+		plat_code_free(m.code, m.cap);
 		return false;
 	}
 
@@ -882,7 +905,7 @@ void expr_free(expr_t *e)
 {
 	if(e->code)
 	{
-		munmap(e->code, e->code_size);
+		plat_code_free(e->code, e->code_size);
 	}
 	e->code = NULL;
 	e->code_size = 0;

@@ -5,6 +5,7 @@
 #include "decode.h"
 #include "ppu.h"
 #include "md5.h"
+#include "sha1.h"
 
 pnes_tls pnes_state_t *pnes = NULL;
 
@@ -338,6 +339,22 @@ bool pnes_load_rom_mem(const void *data, size_t size)
 		MD5_Init(&md5);
 		MD5_Update(&md5, hashed, n);
 		MD5_Final(pnes->rom_md5, &md5);
+	}
+
+	//
+	// BizHawk movies name their ROM by the SHA-1 of the whole file, header included, so the same
+	// game dumped with another header has another one. Kept here: the file as it is, the file
+	// with a plain iNES header (flags 6 and the mapper bits of flags 7, the rest zero), and the
+	// file without its header.
+	//
+	{
+		const u8 *bytes = data;
+		u8 plain[sizeof(*h)] = { 0 };
+		memcpy(plain, bytes, 7);
+		plain[7] = bytes[7] & 0xF0;
+		sha1(NULL, 0, bytes, size, pnes->rom_sha1);
+		sha1(plain, sizeof(plain), bytes + sizeof(*h), size - sizeof(*h), pnes->rom_sha1 + 20);
+		sha1(NULL, 0, bytes + sizeof(*h), size - sizeof(*h), pnes->rom_sha1 + 40);
 	}
 
 	//
