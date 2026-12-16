@@ -4,6 +4,8 @@
 #include <graph.h>
 #include <recording.h>
 
+#include "session.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -258,8 +260,7 @@ typedef struct console
     const char *name;           // the movie's file name
     u32 *back;                  // its picture (BACK_WIDTH * BACK_HEIGHT), NULL while nothing draws
     Texture2D texture;
-    pnes_snapshot_t *snap;      // F1 save state, NULL until the first save
-    u32 snap_replay_frame;
+    session_t session;          // the window's: rewind, save states, the keyboard's input log
 }
 console_t;
 
@@ -275,6 +276,14 @@ static int grid_rows = 1;
 static int dump_frames = 0;
 static const char *dump_path = NULL;
 static int start_frame = -1;
+
+// --resume <movie> [--at <frame>]: the keyboard console starts where the movie is at that frame
+// (at its end without --at), with the movie's inputs as its own so far.
+static const char *resume_path = NULL;
+static s64 resume_at = -1;
+
+// --session-test <dir>: see run_session_test.
+static const char *session_test_dir = NULL;
 
 static u64 nes_fps = 0;
 
@@ -315,6 +324,61 @@ static void run_frame(void)
     }
 }
 
+// One frame on every console of the window, the keyboard console with this input.
+static void play_frame(u8 pad)
+{
+    for(int i = 0; i < num_consoles; ++i)
+    {
+        pnes = consoles[i].inst;
+        session_run_frame(&consoles[i].session, pad);
+    }
+    ++nes_fps;
+}
+
+static u8 read_pad(void)
+{
+    u8 pad = 0;
+    if(IsKeyDown(KEY_X))      pad |= 0x01;
+    if(IsKeyDown(KEY_Z))      pad |= 0x02;
+    if(IsKeyDown(KEY_A))      pad |= 0x04;
+    if(IsKeyDown(KEY_S))      pad |= 0x08;
+    if(IsKeyDown(KEY_UP))     pad |= 0x10;
+    if(IsKeyDown(KEY_DOWN))   pad |= 0x20;
+    if(IsKeyDown(KEY_LEFT))   pad |= 0x40;
+    if(IsKeyDown(KEY_RIGHT))  pad |= 0x80;
+    return pad;
+}
+
+// FM2 style: RLDUTSBA.
+static void pad_text(char *out, u8 pad)
+{
+    const char *names = "RLDUTSBA";
+    for(int i = 0; i < 8; ++i)
+    {
+        out[i] = (pad & (1 << (7 - i))) ? names[i] : '.';
+    }
+    out[8] = 0;
+}
+
+// A key that repeats while held: when pressed, then every call from 300 ms on.
+static bool key_repeats(int key, u64 now, u64 *next)
+{
+    if(IsKeyPressed(key))
+    {
+        *next = now + 300;
+        return true;
+    }
+    return IsKeyDown(key) && (now >= *next);
+}
+
+//
+// Keys: Space pauses. '.' runs one frame while paused. ',' goes back a frame (a second with
+// Shift), paused or not. F1-F10 load a save state, with Shift they save it. Hold F to fast forward.
+//
+// The keyboard console also has: the input for the next frame while paused (the buttons pressed
+// add up until '.' runs the frame, Esc clears them), and B, which bookmarks the frame for the
+// TAS tools under a name typed in.
+//
 static void run_pnes(void)
 {
     uint64_t next_fps = get_ms();
@@ -322,8 +386,19 @@ static void run_pnes(void)
     double time_acc = 0.0;
     double last_time_at = (double)next_fps;
     const double frame_time = (1000.0 / 60.0);
-    u64 ui_frame = 0;
+    const bool live = (0 == num_replays);
     bool paused = false;
+    input_lock_t lock = {0};
+    u64 step_next = 0, rewind_next = 0, erase_next = 0;
+
+    char message[96] = {0}; // what just happened, shown for a while
+    u64 message_until = 0;
+
+    bool naming = false; // the bookmark's name is being typed: nothing else gets keys
+    char name[80] = {0};
+    int name_len = 0;
+
+    SetExitKey(KEY_NULL); // Esc clears the input, it does not close the window
 
     for(;;)
     {
@@ -333,90 +408,128 @@ static void run_pnes(void)
             break;
         }
 
-        // Space toggles pause; '.' steps one frame while paused (TASeditor groundwork).
-        if(IsKeyPressed(KEY_SPACE))  paused = !paused;
-        const bool do_step = IsKeyPressed(KEY_PERIOD);
+        const u64 now = get_ms();
+        const bool shift = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+        const u8 held = (live && !naming) ? read_pad() : 0;
+        bool do_step = false;
+        bool rewinding = false;
 
-        // Shift+F1 saves the single snapshot of every console, F1 restores it. replay_frame
-        // lives outside the snapshot, so it is stashed alongside to keep replay in sync
-        // across a load.
-        if(IsKeyPressed(KEY_F1))
+        if(naming)
         {
-            const bool save = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
-            for(int i = 0; i < num_consoles; ++i)
+            for(int ch = GetCharPressed(); ch; ch = GetCharPressed())
             {
-                console_t *c = consoles + i;
-                pnes = c->inst;
-                if(save)
+                if((ch >= 0x20) && (ch < 0x7F) && (name_len < (int)sizeof(name) - 1))
                 {
-                    if(!c->snap)
-                    {
-                        c->snap = pnes_snapshot_create();
-                    }
-                    if(c->snap)
-                    {
-                        pnes_snapshot_save(c->snap);
-                        c->snap_replay_frame = pnes->replay_frame;
-                    }
-                }
-                else if(c->snap)
-                {
-                    pnes_snapshot_load(c->snap);
-                    pnes->replay_frame = c->snap_replay_frame;
+                    name[name_len++] = (char)ch;
+                    name[name_len] = 0;
                 }
             }
-        }
-
-        // TEMP TEST: F4/F3 nudge the replay cursor by +/-1 to check the "input is one frame
-        // late" theory. Remove after testing.
-        for(int i = 0; i < num_consoles; ++i)
-        {
-            pnes_state_t *s = consoles[i].inst;
-            if(IsKeyPressed(KEY_F4))
+            if(key_repeats(KEY_BACKSPACE, now, &erase_next) && name_len)
             {
-                s->replay_frame++;
+                name[--name_len] = 0;
             }
-            if(IsKeyPressed(KEY_F3) && s->replay_frame > 0)
+
+            if(IsKeyPressed(KEY_ENTER))
             {
-                s->replay_frame--;
+                pnes = consoles[0].inst;
+                const int id = session_bookmark(&consoles[0].session, name);
+                if(id > 0)
+                {
+                    snprintf(message, sizeof(message), "Bookmark %d at frame %u", id, consoles[0].session.frame);
+                }
+                else
+                {
+                    snprintf(message, sizeof(message), "Unable to write the bookmark");
+                }
+                message_until = now + 2000;
+                naming = false;
+            }
+            else if(IsKeyPressed(KEY_ESCAPE))
+            {
+                naming = false;
             }
         }
-
-        if(!num_replays) // during replay the start-of-frame callback drives input.
+        else
         {
-            u8 pad = 0;
-            if(IsKeyDown(KEY_X))      pad |= 0x01;
-            if(IsKeyDown(KEY_Z))      pad |= 0x02;
-            if(IsKeyDown(KEY_A))      pad |= 0x04;
-            if(IsKeyDown(KEY_S))      pad |= 0x08;
-            if(IsKeyDown(KEY_UP))     pad |= 0x10;
-            if(IsKeyDown(KEY_DOWN))   pad |= 0x20;
-            if(IsKeyDown(KEY_LEFT))   pad |= 0x40;
-            if(IsKeyDown(KEY_RIGHT))  pad |= 0x80;
-            pnes_set_input(0, pad);
-        }
+            if(IsKeyPressed(KEY_SPACE))
+            {
+                paused = !paused;
+                lock = (input_lock_t){0};
+            }
 
-        u64 now = get_ms();
+            for(int slot = 1; slot <= SESSION_SLOTS; ++slot)
+            {
+                if(!IsKeyPressed(KEY_F1 + slot - 1))
+                {
+                    continue;
+                }
+
+                bool ok = true;
+                for(int i = 0; i < num_consoles; ++i)
+                {
+                    pnes = consoles[i].inst;
+                    ok = (shift ? session_save_slot(&consoles[i].session, slot) : session_load_slot(&consoles[i].session, slot)) && ok;
+                }
+                snprintf(message, sizeof(message), shift ? (ok ? "Saved slot %d" : "Unable to save slot %d") : (ok ? "Loaded slot %d" : "Slot %d is empty"), slot);
+                message_until = now + 2000;
+            }
+
+            // Going back holds the game still, paused or not.
+            rewinding = IsKeyDown(KEY_COMMA);
+            if(key_repeats(KEY_COMMA, now, &rewind_next))
+            {
+                const u32 back = shift ? 60 : 1;
+                for(int i = 0; i < num_consoles; ++i)
+                {
+                    session_t *se = &consoles[i].session;
+                    pnes = consoles[i].inst;
+                    session_rewind(se, (se->frame > back) ? (se->frame - back) : 0);
+                }
+            }
+
+            if(paused)
+            {
+                if(live)
+                {
+                    input_lock_poll(&lock, held);
+                    if(IsKeyPressed(KEY_ESCAPE))
+                    {
+                        input_lock_clear(&lock, held);
+                    }
+                }
+                do_step = key_repeats(KEY_PERIOD, now, &step_next);
+            }
+
+            if(live && IsKeyPressed(KEY_B))
+            {
+                naming = true;
+                name[0] = 0;
+                name_len = 0;
+                while(GetCharPressed()) // the B itself
+                {
+                }
+            }
+        }
 
         // How many frames to emulate this iteration: none while paused (one on '.'),
         // otherwise free-run (jit / emu+ffwd) or wall-clock paced (emu).
         // Holding F fast-forwards whatever mode was started: frames are run for most of a
         // display frame's time before each draw, so it is fast even when the swap waits for vsync.
-        const bool hold_ffwd = IsKeyDown(KEY_F);
-        u32 frames_to_run;
-        if(paused)
+        u32 frames_to_run = 0;
+        if(naming || rewinding || paused)
         {
-            frames_to_run = do_step ? 1 : 0;
-            last_time_at = (double)now; // don't accumulate a catch-up burst while paused
+            if(do_step && !naming && !rewinding)
+            {
+                play_frame(input_lock_take(&lock)); // what is still held is locked again next time round
+            }
+            last_time_at = (double)now; // don't accumulate a catch-up burst
+            time_acc = 0.0;
         }
-        else if(hold_ffwd)
+        else if(IsKeyDown(KEY_F))
         {
-            frames_to_run = 0;
             do
             {
-                run_frame();
-                ++nes_fps;
-                ++ui_frame;
+                play_frame(held);
             }
             while(get_ms() - now < 12);
             last_time_at = (double)get_ms(); // no catch-up burst on release
@@ -426,7 +539,6 @@ static void run_pnes(void)
         {
             time_acc += (double)now - last_time_at;
             last_time_at = (double)now;
-            frames_to_run = 0;
             while(time_acc >= frame_time)
             {
                 ++frames_to_run;
@@ -440,9 +552,7 @@ static void run_pnes(void)
 
         for(u32 f = 0; f < frames_to_run; ++f)
         {
-            run_frame();
-            ++nes_fps;
-            ++ui_frame;
+            play_frame(held);
         }
 
         BeginDrawing();
@@ -465,10 +575,9 @@ static void run_pnes(void)
                 WHITE);
 
             // Stats panel: a fixed-height black frame below the game (never over it). Lines are
-            // a uniform size. During replay, Input is the controller-0 state at the current
-            // cursor read live from the recording (FM2 style RLDUTSBA), so F3/F4 update it at once.
+            // a uniform size.
             const int fs = 20, lh = 22, hx = px + 10, hy = py + win_h + 8;
-            char frame_text[64], lag_text[64], input_text[16];
+            char frame_text[64], lag_text[64], input_text[32];
             const char *lines[8];
             Color colors[8];
             int n = 0;
@@ -482,30 +591,31 @@ static void run_pnes(void)
 
             // replay_frame matches FCEUX's currFrameCounter exactly: both are incremented
             // when the frame's input is applied (before the frame renders), so no offset.
-            snprintf(frame_text, sizeof(frame_text), "Frame: %llu",
-                num_replays ? (unsigned long long)s->replay_frame : (unsigned long long)ui_frame);
+            snprintf(frame_text, sizeof(frame_text), "Frame: %u%s",
+                live ? c->session.frame : s->replay_frame, rewinding ? "  REWIND" : (paused ? "  PAUSED" : ""));
             snprintf(lag_text, sizeof(lag_text), "Lag: %u", s->lag_frames);
 
-            lines[n] = frame_text; colors[n++] = YELLOW;
+            lines[n] = frame_text; colors[n++] = (rewinding || paused) ? RED : YELLOW;
             lines[n] = fps_text;   colors[n++] = GREEN;
             lines[n] = lag_text;   colors[n++] = ORANGE;
 
-            if(num_replays)
+            // The input applied for the frame being drawn (matches FCEUX's cur_input_display:
+            // records[currFrameCounter-1] at draw time). Paused on the keyboard: the input the
+            // next frame gets.
+            if(live && paused)
             {
-                // The input applied for the frame being drawn (matches FCEUX's
-                // cur_input_display: records[currFrameCounter-1] at draw time).
-                const u8 pad = s->pad_input_0;
-                const char *names = "RLDUTSBA";
-                for(int i = 0; i < 8; ++i)
-                {
-                    input_text[i] = (pad & (1 << (7 - i))) ? names[i] : '.';
-                }
-                input_text[8] = 0;
-                lines[n] = input_text; colors[n++] = SKYBLUE;
+                memcpy(input_text, "Next: ", 6);
+                pad_text(input_text + 6, lock.locked);
             }
-            if(paused)
+            else
             {
-                lines[n] = "PAUSED"; colors[n++] = RED;
+                pad_text(input_text, s->pad_input_0);
+            }
+            lines[n] = input_text; colors[n++] = SKYBLUE;
+
+            if(now < message_until)
+            {
+                lines[n] = message; colors[n++] = WHITE;
             }
 
             DrawRectangle(px, py + win_h, win_w, HUD_PANEL_H, BLACK);
@@ -517,6 +627,17 @@ static void run_pnes(void)
             EndScissorMode();
         }
 
+        if(naming)
+        {
+            // Over the bottom of the picture, with a cursor that blinks.
+            char box[160];
+            snprintf(box, sizeof(box), "Bookmark at frame %u: %s%s", consoles[0].session.frame, name, ((now / 400) & 1) ? "_" : "");
+            DrawRectangle(0, win_h - 64, win_w, 64, (Color){ 0, 0, 0, 230 });
+            DrawRectangleLines(0, win_h - 64, win_w, 64, YELLOW);
+            DrawText(box, 10, win_h - 56, 20, WHITE);
+            DrawText("Enter saves it, Esc does not", 10, win_h - 28, 20, GRAY);
+        }
+
         EndDrawing();
 
         if(now > next_fps)
@@ -526,6 +647,140 @@ static void run_pnes(void)
             next_fps = now + 1000;
         }
     }
+}
+
+// --session-test <dir>: what the window does to a console, without the window. The keyboard
+// console is played from a script, sent back, saved and bookmarked, and every state it comes
+// back to has to be the one it was. Files go to <dir>. Prints the bookmark for the TAS tools' test.
+static u8 test_pad(u32 frame)
+{
+    // Start now and then to get into a game, then a lot of right, some jumps, some left.
+    if((frame % 90) < 6)
+    {
+        return 0x08;
+    }
+    u32 r = (frame / 7) * 2654435761u;
+    r ^= r >> 13;
+    return (u8)(((r & 7) ? 0x80 : 0x40) | ((r & 0x30) ? 0 : 0x01) | ((r & 0x40) ? 0x02 : 0));
+}
+
+static bool test_same(const char *what, const pnes_snapshot_t *want, u32 want_lag, u32 want_frame, const session_t *se)
+{
+    pnes_snapshot_t *have = pnes_snapshot_create();
+    pnes_snapshot_save(have);
+    // The interpreter comes back to the very same state. The JIT leaves flags nobody reads and
+    // takes the frame interrupt a few cycles off: what it has to come back to is the game's memory.
+    const pnes_state_t *w = (const pnes_state_t *)(const void *)want->data;
+    const bool exact = (0 == memcmp(have->data, want->data, want->size));
+    const bool ram = (0 == memcmp(pnes->ram, w->ram, sizeof(pnes->ram))) && (0 == memcmp(pnes->ex_ram, w->ex_ram, sizeof(pnes->ex_ram)));
+    const bool ok = (emulate ? exact : ram) && (pnes->lag_frames == want_lag) && (se->frame == want_frame);
+    free(have);
+    printf("%s: %s%s\n", ok ? "ok  " : "FAIL", what, (ok && !exact) ? " (memory only)" : "");
+    return ok;
+}
+
+static int run_session_test(const char *rom, const char *dir)
+{
+    static session_t se, again;
+    const u32 mark = 463, end = 600;
+    bool ok = true;
+
+    session_dir = dir;
+    pnes = NULL;
+    if(!pnes_initialize(NULL, NULL) || !pnes_load_rom(rom))
+    {
+        printf("Unable to initialize / load rom: %s\n", rom);
+        return 1;
+    }
+    if(!emulate)
+    {
+        pnes_jit_set_exact_timing(true);
+    }
+    if(!session_init(&se, true, emulate))
+    {
+        printf("Unable to start a session\n");
+        return 1;
+    }
+
+    // The input lock.
+    input_lock_t lock = {0};
+    input_lock_poll(&lock, 0x80);
+    input_lock_poll(&lock, 0x01);
+    bool lock_ok = (0x81 == lock.locked);
+    input_lock_clear(&lock, 0x01);       // Esc with A still down
+    input_lock_poll(&lock, 0x01);
+    lock_ok = lock_ok && (0 == lock.locked);
+    input_lock_poll(&lock, 0x00);        // A let go
+    input_lock_poll(&lock, 0x41);        // A again, with left
+    lock_ok = lock_ok && (0x41 == lock.locked) && (0x41 == input_lock_take(&lock)) && (0 == lock.locked);
+    input_lock_poll(&lock, 0x40);        // left still down after the frame
+    lock_ok = lock_ok && (0x40 == lock.locked);
+    printf("%s: input lock\n", lock_ok ? "ok  " : "FAIL");
+    ok = ok && lock_ok;
+
+    // Play, keeping the state at the mark.
+    pnes_snapshot_t *ref = pnes_snapshot_create();
+    u32 ref_lag = 0;
+    for(u32 f = 0; f < end; ++f)
+    {
+        if(mark == f)
+        {
+            pnes_snapshot_save(ref);
+            ref_lag = pnes->lag_frames;
+        }
+        session_run_frame(&se, test_pad(f));
+    }
+
+    ok = session_rewind(&se, mark) && test_same("rewind 137 frames", ref, ref_lag, mark, &se) && ok;
+    ok = session_rewind(&se, mark - 1) && ok;
+    session_run_frame(&se, test_pad(mark - 1));
+    ok = test_same("back one frame and forward again", ref, ref_lag, mark, &se) && ok;
+    ok = !session_rewind(&se, mark) && ok; // nowhere to go
+
+    ok = session_save_slot(&se, 1) && ok;
+    for(u32 f = mark; f < (mark + 100); ++f)
+    {
+        session_run_frame(&se, (u8)(test_pad(f) ^ 0xC1)); // another timeline
+    }
+    ok = session_load_slot(&se, 1) && test_same("save state", ref, ref_lag, mark, &se) && ok;
+    ok = session_rewind(&se, 200) && session_load_slot(&se, 1) && test_same("save state from further back", ref, ref_lag, mark, &se) && ok;
+    ok = !session_load_slot(&se, 2) && ok; // empty
+
+    const int id = session_bookmark(&se, "self test \"with quotes\"");
+    char movie[600];
+    snprintf(movie, sizeof(movie), "%s/%s-bm-%d.fm2", dir, se.rom_id, id);
+    pnes_recording_t *rec = (id > 0) ? pnes_recording_load(movie) : NULL;
+    const bool movie_ok = rec && (mark == rec->num_frames) && rec->controllers[0] && (0 == memcmp(rec->controllers[0]->input_frame, se.log, mark));
+    printf("%s: bookmark %d is the movie so far\n", movie_ok ? "ok  " : "FAIL", id);
+    ok = ok && movie_ok;
+
+    printf("bookmark %d frame %u ram ", id, se.frame);
+    for(u32 i = 0; i < 0x800; ++i)
+    {
+        printf("%02x", pnes->ram[i]);
+    }
+    printf("\n");
+
+    // A new window: the save state comes from its file.
+    pnes_power_on();
+    pnes->lag_frames = 0;
+    if(!session_init(&again, true, emulate))
+    {
+        printf("Unable to start a second session\n");
+        return 1;
+    }
+    ok = session_load_slot(&again, 1) && test_same("save state file", ref, ref_lag, mark, &again) && ok;
+    ok = !session_rewind(&again, mark - 10) && ok; // this is as far back as it goes
+    session_run_frame(&again, 0);
+    ok = session_rewind(&again, mark) && test_same("rewind to a loaded save state", ref, ref_lag, mark, &again) && ok;
+
+    // A save state of another build is rebuilt from its inputs.
+    again.slots[0].stale = true;
+    memset(again.slots[0].snap->data, 0xEE, again.slots[0].snap->size);
+    ok = session_load_slot(&again, 1) && test_same("save state rebuilt from its inputs", ref, ref_lag, mark, &again) && ok;
+
+    printf(ok ? "=== SESSION TEST PASSED ===\n" : "=== SESSION TEST FAILED ===\n");
+    return ok ? 0 : 1;
 }
 
 static u64 total_frames = 0;
@@ -858,6 +1113,30 @@ int main(int argc, const char *argv[])
             dump_frames = atoi(argv[++i]);
             dump_path = argv[++i];
         }
+        else if(0 == strcmp(argv[i], "--resume"))
+        {
+            if((i + 1) >= argc)
+            {
+                pnes_fatal("--resume requires a movie file (FM2 or BK2)\n");
+            }
+            resume_path = argv[++i];
+        }
+        else if(0 == strcmp(argv[i], "--at"))
+        {
+            if((i + 1) >= argc)
+            {
+                pnes_fatal("--at requires a frame number\n");
+            }
+            resume_at = atoi(argv[++i]);
+        }
+        else if(0 == strcmp(argv[i], "--session-test"))
+        {
+            if((i + 1) >= argc)
+            {
+                pnes_fatal("--session-test requires a directory for its files\n");
+            }
+            session_test_dir = argv[++i];
+        }
         else if(0 == strcmp(argv[i], "--start"))
         {
             if((i + 1) >= argc)
@@ -878,6 +1157,16 @@ int main(int argc, const char *argv[])
     if((num_replays > 1) && ((stats_frames > 0) || (bench_seconds > 0) || gogo || blockmap_path || graphs_dir))
     {
         pnes_fatal("Several --replay run side by side: not with --stats, --bench, --gogo, --blockmap or --graphs\n");
+    }
+
+    if(resume_path && (!gui || num_replays))
+    {
+        pnes_fatal("--resume is for the keyboard console: with --gui, without --replay\n");
+    }
+
+    if(session_test_dir)
+    {
+        return run_session_test(rom, session_test_dir);
     }
 
     if(stats_frames > 0)
@@ -1079,6 +1368,27 @@ int main(int argc, const char *argv[])
     else
     {
         enable_rendering();
+
+        for(int i = 0; i < num_consoles; ++i)
+        {
+            pnes = consoles[i].inst;
+            if(!num_replays && !emulate)
+            {
+                // What is played here has to play the same again: after a rewind, and as a movie.
+                pnes_jit_set_exact_timing(true);
+            }
+            if(!session_init(&consoles[i].session, 0 == num_replays, emulate))
+            {
+                pnes_fatal("Out of memory for the session of console %d\n", i);
+            }
+            consoles[i].session.can_rewind = !replay_repeat; // a movie that starts over has no one timeline
+        }
+
+        if(resume_path && !session_resume(&consoles[0].session, resume_path, resume_at))
+        {
+            printf("Unable to resume from %s (a movie of this ROM, one controller, no resets)\n", resume_path);
+            return 1;
+        }
 
         InitWindow(grid_cols * win_w, grid_rows * (win_h + HUD_PANEL_H), "PNESEMU");
 

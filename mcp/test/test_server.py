@@ -145,7 +145,7 @@ def test_protocol(data):
 
     tools = c.rpc("tools/list")["result"]["tools"]
     names = [t["name"] for t in tools]
-    check(len(names) == len(set(names)) == 40, "40 tools, got %d" % len(names))
+    check(len(names) == len(set(names)) == 44, "44 tools, got %d" % len(names))
     for want in ("load", "seek", "step", "run_until", "read_ram", "watch_add", "branch_set_input", "export_fm2", "series",
                  "search_estimate", "search_start", "search_status", "search_cancel", "search_results", "screenshot", "label_set", "note_add"):
         check(want in names, "tool %s is missing" % want)
@@ -867,6 +867,41 @@ def test_gui(data, tmp):
             xvfb.wait(timeout=10)
 
 
+# Bookmarks: what the window's console is on a frame is what the engine is on that frame of the
+# bookmark's movie. The window's session code is run headless by bin/pnes --session-test.
+def test_bookmarks(data, tmp):
+    print("=== Bookmarks ===")
+    save = os.path.join(tmp, "save")
+    os.makedirs(save)
+    out = subprocess.run([os.path.join(ROOT, "bin", "pnes" + EXE), ROM, "--emu", "--session-test", save], cwd=ROOT, capture_output=True, text=True).stdout
+    m = re.search(r"^bookmark (\d+) frame (\d+) ram ([0-9a-f]{4096})$", out, re.M)
+    check("=== SESSION TEST PASSED ===" in out and m is not None, "bin/pnes --session-test: %s" % out[-300:])
+    if not m:
+        return
+    mark, frame, ram = int(m.group(1)), int(m.group(2)), list(bytes.fromhex(m.group(3)))
+
+    c = Client(data, {"PNES_TAS_SAVE": save})
+    check("no ROM loaded" in c.err("bookmark_list"), "bookmarks before load")
+    c.call("load", rom=ROM)
+    listed = c.call("bookmark_list")
+    check(listed.startswith("#%d  frame %d, lag " % (mark, frame)) and 'self test "with quotes"' in listed, "bookmark_list: %s" % listed)
+    check("no bookmark #99" in c.err("bookmark_import", ids=[99]), "import of a missing bookmark")
+    text = c.call("bookmark_import")
+    b = re.search(r"#%d -> branch (\d+), frame %d  self test" % (mark, frame), text)
+    check(b is not None, "bookmark_import: %s" % text)
+    if b:
+        where = c.call("branch_select", branch=int(b.group(1)), frame=frame)
+        check(frame_of(where) == (frame, False) and "(%d frames)" % frame in where, "the bookmark is the end of its branch: %s" % where)
+        check(ram_bytes(c.call("read_ram", addr=0, n=2048)) == ram, "the engine is where the window was on the bookmarked frame")
+        check(any(ram[0x700:0x710]) and len(set(ram)) > 40, "the game was doing something there")
+    played = c.call("play", branch=int(b.group(1)) if b else 0, frame=100)
+    check("from frame 100 of branch" in played and "Shift+F1-F10" in played, "play: %s" % played)
+    check("give an id, or all" in c.err("bookmark_delete"), "delete of nothing")
+    check("Deleted 1 bookmark." == c.call("bookmark_delete", id=mark) and "No bookmarks" in c.call("bookmark_list")
+          and not [f for f in os.listdir(save) if f.endswith(".fm2")], "bookmark_delete")
+    c.close()
+
+
 def main():
     if not os.path.exists(os.path.join(ROOT, ROM)) or not os.path.exists(os.path.join(ROOT, MOVIE)):
         print("SKIPPED: %s and %s are needed in the repo root." % (ROM, MOVIE))
@@ -877,6 +912,7 @@ def main():
         c = test_protocol(os.path.join(tmp, "data"))
         test_session(c, os.path.join(tmp, "data"), tmp)
         test_gui(os.path.join(tmp, "datagui"), tmp)
+        test_bookmarks(os.path.join(tmp, "datamarks"), tmp)
         test_banked(os.path.join(tmp, "data2"), tmp, 2, "uxrom")
         test_banked(os.path.join(tmp, "data1"), tmp, 1, "mmc1")
         for i, rom in enumerate(r for r in os.environ.get("TAS_ROMS", "").split(";") if r):

@@ -44,4 +44,10 @@ void pnes_recording_free(pnes_recording_t *rec);
 //
 bool pnes_play_recording(const pnes_recording_t *rec);
 
+//
+// Write a movie of the loaded ROM as FM2: one byte per frame and stream, a NULL stream is all
+// zero. Frame f's input is the one applied when frame f starts, counted from power-on.
+//
+bool pnes_recording_save_fm2(const char *path, const u8 *pad0, const u8 *pad1, const u8 *cmd, u32 num_frames);
+
 #endif // __PNES_RECORDING_H_DEF__

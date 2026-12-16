@@ -3,6 +3,7 @@
 message per line) and drives bin/pnes-tas over a pipe. See MCPPLAN.md."""
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -18,6 +19,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = ".exe" if os.name == "nt" else ""
 ENGINE = os.environ.get("PNES_TAS_ENGINE", os.path.join(ROOT, "bin", "pnes-tas" + EXE))
 DATA = os.environ.get("PNES_TAS_DATA", os.path.join(ROOT, "mcp", "data"))
+SAVE = os.environ.get("PNES_TAS_SAVE", os.path.join(ROOT, "save"))  # where the pnes window keeps save states and bookmarks
 
 BUTTONS = "RLDUTSBA"  # FM2 order; bit 7 .. bit 0
 ALIASES = {"<": "L", ">": "R", "^": "U", "V": "D"}
@@ -187,6 +189,7 @@ class Session:
         self.md5 = None
         self.banked = False     # the cartridge switches PRG banks: code addresses need a bank
         self.rom = None
+        self.sha1 = None
         self.labels = {}
         self.search = None  # what the last search asked for, to label its results
 
@@ -301,6 +304,8 @@ def t_load(a):
     S.md5 = r["md5"]
     S.banked = bool(r.get("mapper"))
     S.rom = os.path.abspath(os.path.join(ROOT, a["rom"]))
+    with open(S.rom, "rb") as f:
+        S.sha1 = hashlib.sha1(f.read()).hexdigest()  # what the pnes window names the ROM's files by
     S.search = None
     S.load_labels()
     return "Loaded %s (md5 %s%s), %d frames of movie, %d search threads, %d labels.\n%s" % (
@@ -951,12 +956,112 @@ def t_open_gui(a):
     branch = a.get("branch", status["branch"])
     path = os.path.join(S.dir(), "gui-branch%d.fm2" % branch)
     S.engine.call("export", b=branch, path=path)
+    subprocess.Popen(gui_command() + [S.rom, "--gui", "--replay", path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, cwd=ROOT)
+    return "Opened branch %d in the pnes window (movie written to %s)." % (branch, path)
+
+
+def gui_command():
     cmd = os.environ.get("PNES_TAS_GUI")
     cmd = cmd.split() if cmd else [os.path.join(ROOT, "bin", "pnes" + EXE)]
     if not (os.path.exists(cmd[0]) or shutil_which(cmd[0])):
         raise ToolError("%s is missing: run `make` in %s" % (cmd[0], ROOT))
-    subprocess.Popen(cmd + [S.rom, "--gui", "--replay", path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, cwd=ROOT)
-    return "Opened branch %d in the pnes window (movie written to %s)." % (branch, path)
+    return cmd
+
+
+PLAY_KEYS = """Keys: arrows = d-pad, X = A, Z = B, S = Start, A = Select.
+Space pauses. While paused the buttons you press add up as the input of the next frame (shown as Next:), '.' runs that frame, Esc clears them.
+',' goes back a frame, Shift+',' a second (hold to repeat). Hold F to fast forward.
+F1-F10 load a save state, Shift+F1-F10 save one (kept in save/).
+B bookmarks the frame: type a note, Enter. Bookmarks are what the TAS tools pick up (bookmark_list)."""
+
+
+def t_play(a):
+    rom = os.path.abspath(os.path.join(ROOT, a["rom"])) if a.get("rom") else S.rom
+    if not rom:
+        raise ToolError("give a rom, or load one first")
+    if not os.path.exists(rom):
+        raise ToolError("%s does not exist" % rom)
+    args = [rom, "--gui", "--emu"]
+    start = "power-on"
+    if "branch" in a or "frame" in a:
+        if rom != S.rom:
+            raise ToolError("branch and frame are of the loaded ROM")
+        status = S.engine.call("status")
+        branch = a.get("branch", status["branch"])
+        frame = a.get("frame", status["frame"])
+        path = os.path.join(S.dir(), "play-branch%d.fm2" % branch)
+        S.engine.call("export", b=branch, path=path)
+        args += ["--resume", path, "--at", str(frame)]
+        start = "frame %d of branch %d" % (frame, branch)
+    subprocess.Popen(gui_command() + args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, cwd=ROOT)
+    return "The pnes window is open on %s, from %s. It runs on its own: play, bookmark with B, then come back here.\n%s" % (os.path.basename(rom), start, PLAY_KEYS)
+
+
+def bookmarks_path():
+    if not S.sha1:
+        raise ToolError("no ROM loaded")
+    return os.path.join(SAVE, "%s-bookmarks.jsonl" % S.sha1)
+
+
+def read_bookmarks():
+    try:
+        with open(bookmarks_path()) as f:
+            return [json.loads(l) for l in f if l.strip()]
+    except OSError:
+        return []
+
+
+def t_bookmark_list(a):
+    marks = read_bookmarks()
+    if not marks:
+        return "No bookmarks for this ROM. They are made in the pnes window (play), with B."
+    return "\n".join("#%d  frame %d, lag %d  [%s]  %s" % (m["id"], m["frame"], m["lag"], m["time"], m["text"] or "(no note)") for m in marks)
+
+
+def t_bookmark_import(a):
+    marks = read_bookmarks()
+    want = a.get("ids")
+    if want is not None:
+        missing = [i for i in want if i not in [m["id"] for m in marks]]
+        if missing:
+            raise ToolError("no bookmark %s" % ", ".join("#%d" % i for i in missing))
+        marks = [m for m in marks if m["id"] in want]
+    if not marks:
+        raise ToolError("no bookmarks to import")
+    lines = []
+    for m in marks:
+        try:
+            r = S.engine.call("branch_import", path=os.path.join(SAVE, m["fm2"]))
+        except ToolError as e:
+            lines.append("#%d: not imported: %s" % (m["id"], e))
+            continue
+        lines.append("#%d -> branch %d, frame %d  %s" % (m["id"], r["new_branch"], m["frame"], m["text"]))
+    return ("Each bookmark is the last frame of a branch of its own: the movie that was played to get there. "
+            "Go to one with branch_select(branch, frame); searches start from the frame given on the selected branch.\n" + "\n".join(lines))
+
+
+def t_bookmark_delete(a):
+    marks = read_bookmarks()
+    if a.get("all"):
+        gone = marks
+    elif "id" in a:
+        gone = [m for m in marks if m["id"] == a["id"]]
+        if not gone:
+            raise ToolError("no bookmark #%d" % a["id"])
+    else:
+        raise ToolError("give an id, or all")
+    path = bookmarks_path()
+    with open(path + ".tmp", "w") as f:
+        for m in marks:
+            if m not in gone:
+                f.write(json.dumps(m) + "\n")
+    os.replace(path + ".tmp", path)
+    for m in gone:
+        try:
+            os.remove(os.path.join(SAVE, m["fm2"]))
+        except OSError:
+            pass
+    return "Deleted %d bookmark%s." % (len(gone), "" if len(gone) == 1 else "s")
 
 
 def shutil_which(name):
@@ -1098,6 +1203,14 @@ TOOLS = [
       "branches": {"type": "array", "items": {"type": "integer"}, "description": "Branches to compare (default: 0 and the selected one)"},
       "from": INT("Frame to start looking from (default 0)"), "fast": BOOL("Use the JIT: faster, same results")}, ["marks"], t_milestones),
     ("open_gui", "Open a branch in the pnes window to watch it.", {"branch": INT("Branch (default: selected)")}, [], t_open_gui),
+    ("play", "Open the pnes window for the user to play in, on the keyboard: rewind, save states, frame advance, and B to bookmark a frame with a note. "
+             "From power-on, or from a frame of a branch. Returns at once; the user says when they are done. Then: bookmark_list, bookmark_import.",
+     {"rom": STR("ROM path (default: the loaded ROM)"), "branch": INT("Start from this branch (default: selected, if frame is given)"),
+      "frame": INT("Start from this frame of the branch (default: where the session is, if branch is given)")}, [], t_play),
+    ("bookmark_list", "The bookmarks the user made in the pnes window for the loaded ROM: id, frame, note.", {}, [], t_bookmark_list),
+    ("bookmark_import", "Make a branch out of each bookmark: the inputs that were played from power-on up to the bookmarked frame. Reports the branch and frame of each.",
+     {"ids": {"type": "array", "items": {"type": "integer"}, "description": "Bookmark ids (default: all)"}}, [], t_bookmark_import),
+    ("bookmark_delete", "Delete a bookmark, or all of the loaded ROM's.", {"id": INT("Bookmark id"), "all": BOOL("Delete every bookmark")}, [], t_bookmark_delete),
     ("label_set", "Name an address for this ROM (kept on disk). Labels work in expressions and wherever an address is expected.",
      {"name": STR("Label"), "addr": ADDR("Address"), "note": STR("What it is"), "delete": BOOL("Remove the label")}, ["name"], t_label_set),
     ("label_list", "List this ROM's labels.", {}, [], t_label_list),

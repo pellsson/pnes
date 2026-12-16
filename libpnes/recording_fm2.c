@@ -236,3 +236,53 @@ fail:
 	free(cmd);
 	return rec;
 }
+
+static void fm2_buttons(char *out, u8 v)
+{
+	static const char names[] = "RLDUTSBA";
+	for(int i = 0; i < 8; ++i)
+	{
+		out[i] = (v & (1 << (7 - i))) ? names[i] : '.';
+	}
+	out[8] = 0;
+}
+
+bool pnes_recording_save_fm2(const char *path, const u8 *pad0, const u8 *pad1, const u8 *cmd, u32 num_frames)
+{
+	static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	char sum[32];
+	u32 n = 0;
+
+	FILE *fp = fopen(path, "wb");
+	if(!fp)
+	{
+		return false;
+	}
+
+	for(u32 i = 0; i < 16; i += 3)
+	{
+		const u32 left = 16 - i;
+		const u32 v = ((u32)pnes->rom_md5[i] << 16)
+			| ((left > 1) ? ((u32)pnes->rom_md5[i + 1] << 8) : 0)
+			| ((left > 2) ? (u32)pnes->rom_md5[i + 2] : 0);
+		sum[n++] = b64[(v >> 18) & 63];
+		sum[n++] = b64[(v >> 12) & 63];
+		sum[n++] = (left > 1) ? b64[(v >> 6) & 63] : '=';
+		sum[n++] = (left > 2) ? b64[v & 63] : '=';
+	}
+	sum[n] = 0;
+
+	fprintf(fp, "version 3\nemuVersion 20600\nrerecordCount 0\npalFlag 0\nromFilename pnes\n"
+		"romChecksum base64:%s\nguid 00000000-0000-0000-0000-000000000000\nfourscore 0\n"
+		"microphone 0\nport0 1\nport1 1\nport2 0\nFDS 0\nNewPPU 0\n", sum);
+
+	for(u32 f = 0; f < num_frames; ++f)
+	{
+		char p0[9], p1[9];
+		fm2_buttons(p0, pad0 ? pad0[f] : 0);
+		fm2_buttons(p1, pad1 ? pad1[f] : 0);
+		fprintf(fp, "|%u|%s|%s||\n", cmd ? cmd[f] : 0, p0, p1);
+	}
+
+	return 0 == fclose(fp);
+}

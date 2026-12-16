@@ -112,6 +112,8 @@ bool tas_branch_set(tas_t *t, int b, u32 frame, int what, u8 value); // what: 0/
 u8 tas_branch_get(const tas_t *t, int b, u32 frame, int what);
 
 bool tas_export_fm2(const tas_t *t, int b, const char *path);
+// A new branch holding a movie file (FM2 or BK2) of the loaded ROM. Returns the branch, or -1.
+int tas_branch_import(tas_t *t, const char *path);
 
 void tas_canon(const tas_t *t, tas_canon_t *out);
 u64 tas_canon_hash(const tas_canon_t *c);

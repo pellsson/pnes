@@ -10,3 +10,4 @@ obj/
 *.nes
 /pnes-v*.exe
 __pycache__/
+save/

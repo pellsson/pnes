@@ -77,6 +77,23 @@ static void branch_free(tas_branch_t *b)
 	memset(b, 0, sizeof(*b));
 }
 
+// The movie's streams into a branch that has room for them.
+static void branch_fill(tas_branch_t *b, const pnes_recording_t *rec)
+{
+	for(u32 c = 0; c < 2; ++c)
+	{
+		if(rec->controllers[c])
+		{
+			memcpy(b->pad[c], rec->controllers[c]->input_frame, rec->num_frames);
+		}
+	}
+	if(rec->commands)
+	{
+		memcpy(b->cmd, rec->commands->input_frame, rec->num_frames);
+	}
+	b->num_frames = rec->num_frames;
+}
+
 static bool branch_valid(const tas_t *t, int b)
 {
 	return (b >= 0) && (b < TAS_MAX_BRANCHES) && t->br[b].used;
@@ -385,18 +402,7 @@ bool tas_load(tas_t *t, const char *rom, const char *fm2)
 			pnes_recording_free(rec);
 			return false;
 		}
-		for(u32 c = 0; c < 2; ++c)
-		{
-			if(rec->controllers[c])
-			{
-				memcpy(b->pad[c], rec->controllers[c]->input_frame, rec->num_frames);
-			}
-		}
-		if(rec->commands)
-		{
-			memcpy(b->cmd, rec->commands->input_frame, rec->num_frames);
-		}
-		b->num_frames = rec->num_frames;
+		branch_fill(b, rec);
 		pnes_recording_free(rec);
 	}
 	else if(!branch_reserve(b, 1))
@@ -439,60 +445,54 @@ void tas_free(tas_t *t)
 	memset(t, 0, sizeof(*t));
 }
 
-static void fm2_buttons(char *out, u8 v)
-{
-	static const char names[] = "RLDUTSBA";
-	for(int i = 0; i < 8; ++i)
-	{
-		out[i] = (v & (1 << (7 - i))) ? names[i] : '.';
-	}
-	out[8] = 0;
-}
-
 bool tas_export_fm2(const tas_t *t, int bi, const char *path)
 {
-	static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-	char sum[32];
-	u32 n = 0;
-
 	if(!branch_valid(t, bi))
 	{
 		return false;
 	}
-
-	FILE *fp = fopen(path, "wb");
-	if(!fp)
-	{
-		return false;
-	}
-
-	for(u32 i = 0; i < 16; i += 3)
-	{
-		const u32 left = 16 - i;
-		const u32 v = ((u32)pnes->rom_md5[i] << 16)
-			| ((left > 1) ? ((u32)pnes->rom_md5[i + 1] << 8) : 0)
-			| ((left > 2) ? (u32)pnes->rom_md5[i + 2] : 0);
-		sum[n++] = b64[(v >> 18) & 63];
-		sum[n++] = b64[(v >> 12) & 63];
-		sum[n++] = (left > 1) ? b64[(v >> 6) & 63] : '=';
-		sum[n++] = (left > 2) ? b64[v & 63] : '=';
-	}
-	sum[n] = 0;
-
-	fprintf(fp, "version 3\nemuVersion 20600\nrerecordCount 0\npalFlag 0\nromFilename pnes\n"
-		"romChecksum base64:%s\nguid 00000000-0000-0000-0000-000000000000\nfourscore 0\n"
-		"microphone 0\nport0 1\nport1 1\nport2 0\nFDS 0\nNewPPU 0\n", sum);
-
 	const tas_branch_t *b = &t->br[bi];
-	for(u32 f = 0; f < b->num_frames; ++f)
+	return pnes_recording_save_fm2(path, b->pad[0], b->pad[1], b->cmd, b->num_frames);
+}
+
+int tas_branch_import(tas_t *t, const char *path)
+{
+	pnes_recording_t *rec = pnes_recording_load(path);
+	if(!rec)
 	{
-		char p0[9], p1[9];
-		fm2_buttons(p0, b->pad[0][f]);
-		fm2_buttons(p1, b->pad[1][f]);
-		fprintf(fp, "|%u|%s|%s||\n", b->cmd[f], p0, p1);
+		return -1;
 	}
 
-	return 0 == fclose(fp);
+	for(int i = 1; i < TAS_MAX_BRANCHES; ++i)
+	{
+		tas_branch_t *b = &t->br[i];
+		const tas_branch_t *src = &t->br[0];
+
+		if(b->used)
+		{
+			continue;
+		}
+
+		memset(b, 0, sizeof(*b));
+		if(!branch_reserve(b, rec->num_frames ? rec->num_frames : 1) || !branch_reserve_kf(b, 0)
+			|| (NULL == (b->kf[0].snap = pnes_snapshot_create())))
+		{
+			branch_free(b);
+			break;
+		}
+		branch_fill(b, rec);
+
+		// Frame 0 is the console after loading the ROM, whatever the movie.
+		memcpy(b->kf[0].snap, src->kf[0].snap, sizeof(u32) + src->kf[0].snap->size);
+		b->kf[0].lag = src->kf[0].lag;
+		b->kf[0].owned = 1;
+		b->used = true;
+		pnes_recording_free(rec);
+		return i;
+	}
+
+	pnes_recording_free(rec);
+	return -1;
 }
 
 void tas_canon(const tas_t *t, tas_canon_t *c)

@@ -858,6 +858,23 @@ static bool cmd_branch_delete(void)
 	return true;
 }
 
+static bool cmd_branch_import(void)
+{
+	const char *path = arg("path");
+	if(!need_loaded())
+	{
+		return false;
+	}
+	const int b = path ? tas_branch_import(&g.t, path) : -1;
+	if(b < 0)
+	{
+		return fail("unable to import %s (a movie of this ROM, and a free branch out of %d, are needed)", path ? path : "(no path)", TAS_MAX_BRANCHES);
+	}
+	jb("{\"ok\":true,\"new_branch\":%d,\"length\":%u", b, g.t.br[b].num_frames);
+	jb_where();
+	return true;
+}
+
 static bool cmd_export(void)
 {
 	s64 b;
@@ -2732,7 +2749,7 @@ g_commands[] =
 	{ "disasm", cmd_disasm }, { "inputs", cmd_inputs },
 	{ "watch_add", cmd_watch_add }, { "watch_remove", cmd_watch_remove }, { "watch_list", cmd_watch_list },
 	{ "branch_new", cmd_branch_new }, { "branch_select", cmd_branch_select }, { "branch_set", cmd_branch_set },
-	{ "branch_list", cmd_branch_list }, { "branch_delete", cmd_branch_delete }, { "export", cmd_export },
+	{ "branch_list", cmd_branch_list }, { "branch_delete", cmd_branch_delete }, { "export", cmd_export }, { "branch_import", cmd_branch_import },
 	{ "series", cmd_series }, { "screenshot", cmd_screenshot },
 	{ "search_estimate", cmd_search_estimate }, { "search_start", cmd_search_start }, { "search_status", cmd_search_status },
 	{ "search_cancel", cmd_search_cancel }, { "search_results", cmd_search_results }, { "search_apply", cmd_search_apply },
