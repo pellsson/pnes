@@ -63,39 +63,6 @@ global jit_exit_requested
 	_divmul_by_pow2shift shl, %1, %2
 %endmacro
 
-%macro create_branch_template 2
-	global bcc_epilogue_%1
-	global bcc_epilogue_%1_end
-	bcc_epilogue_%1:
-		mov ecx, 0xB00BFACE
-		mov transfer_reg32, 0xB00BFACE
-		%2 transfer_reg32, ecx
-		jmp [pnes_reg + pnes_state_t.jit_find_branch]
-	bcc_epilogue_%1_end
-%endmacro
-
-global bcc_epilogue_size
-
-bcc_epilogue_size: dd (bcc_epilogue_bne_end - bcc_epilogue_bne)
-
-create_branch_template bne, cmovnz
-create_branch_template beq, cmovz
-create_branch_template bcc, cmovnc
-create_branch_template bcs, cmovc
-create_branch_template bpl, cmovns
-create_branch_template bmi, cmovs
-create_branch_template bvc, cmovno
-create_branch_template bvs, cmovo
-
-global jmp_epilogue
-global jmp_epilogue_size
-
-jmp_epilogue:
-		jmp [pnes_reg + pnes_state_t.jit_find_branch]
-jmp_epilogue_end:
-
-jmp_epilogue_size: dd (jmp_epilogue_end - jmp_epilogue)
-
 jit_exit_requested:
 		mov eax, JIT_EXIT_REQUESTED
 		jmp jit_exit_no_pc

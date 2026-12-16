@@ -283,6 +283,7 @@ static void add_instruction_with_flags(block_t** block, il_op_t op,
 	p->ctx = b->cur_ctx;
 	p->flags = flags;
 	p->emit_offset = 0;
+	p->pending = 0;
 	memcpy(&p->state, cs, sizeof(p->state));
 
 	++b->num_instr;
@@ -330,6 +331,7 @@ static void insert_instruction(block_t **block, u32 index, il_op_t op,
 	p->ctx = ctx;
 	p->flags = 0;
 	p->emit_offset = 0;
+	p->pending = 0;
 	memcpy(&p->state, cs, sizeof(p->state));
 
 	++b->num_instr;
@@ -750,7 +752,13 @@ static bool try_trivial_merge(instruction_t *a, instruction_t *b)
 
 static bool can_feed_branch_in_host(const instruction_t *w, u8 flag)
 {
-	if(!w->org_op || !(w->org_op->wflags & flag) || !(flag & (PNES_FLAG_N | PNES_FLAG_Z)))
+	if(!w->org_op || !(w->org_op->wflags & flag) || !(flag & (PNES_FLAG_N | PNES_FLAG_Z | PNES_FLAG_C)))
+	{
+		return false;
+	}
+
+	// rol / ror test the value for N and Z, which clears the host carry.
+	if((flag & PNES_FLAG_C) && ((op_rol == w->operation) || (op_ror == w->operation)))
 	{
 		return false;
 	}
@@ -832,31 +840,40 @@ static void optimize_block(block_t *b, const graph_t *g, u16 gctx)
 	pnes_trap_assert(0 != b->num_instr, "Empty block...?");
 
 	{
+		// The tracked state holds up to the first branch target; a clc / sec in the same run of instructions always does.
 		bool seen_target = false;
+		s32 set_c = -1;
 		for(u32 i = 0; i < n; ++i)
 		{
 			it = b->instr + i;
 			if(it->flags & JIT_IFLAG_BRANCH_TARGET)
 			{
 				seen_target = true;
-			}
-			if(seen_target || (0 == i))
-			{
-				continue;
+				set_c = -1;
 			}
 
-			const il_regcontent_t *c = b->instr[i - 1].state.reg + il_oper_flag_c;
-			if(il_regstate_const != c->state)
+			s32 c = set_c;
+			if(!seen_target && (i > 0) && (il_regstate_const == b->instr[i - 1].state.reg[il_oper_flag_c].state))
 			{
-				continue;
+				c = b->instr[i - 1].state.reg[il_oper_flag_c].value;
 			}
-			if((op_adc == it->operation) && (0 == c->value))
+
+			if((op_adc == it->operation) && (0 == c))
 			{
 				it->flags |= JIT_IFLAG_KNOWN_C0;
 			}
-			else if((op_sbc == it->operation) && (il_oper_imm == it->operand[1].type) && (1 == c->value))
+			else if((op_sbc == it->operation) && (1 == c))
 			{
 				it->flags |= JIT_IFLAG_KNOWN_C1;
+			}
+
+			if(((op_cflag == it->operation) || (op_sflag == it->operation)) && (il_oper_flag_c == it->operand[0].type))
+			{
+				set_c = (op_sflag == it->operation) ? 1 : 0;
+			}
+			else if(it->org_op && (it->org_op->wflags & PNES_FLAG_C))
+			{
+				set_c = -1;
 			}
 		}
 	}
@@ -877,12 +894,12 @@ static void optimize_block(block_t *b, const graph_t *g, u16 gctx)
 		it = b->instr + i;
 		target[i] = -1;
 
-		if(op_jcc != it->operation)
+		if((op_jcc != it->operation) && (op_ccend != it->operation))
 		{
 			continue;
 		}
 
-		for(u32 t = 0; t < n; ++t)
+		for(u32 t = 0; (op_jcc == it->operation) && (t < n); ++t)
 		{
 			if((b->instr[t].org_addr == it->operand[0].addr) && (b->instr[t].ctx == it->ctx))
 			{
@@ -890,14 +907,24 @@ static void optimize_block(block_t *b, const graph_t *g, u16 gctx)
 				break;
 			}
 		}
-		pnes_trap_assert(target[i] >= 0, "In-block branch without target?\n");
+		pnes_trap_assert((target[i] >= 0) || (op_ccend == it->operation), "In-block branch without target?\n");
+
+		// A collapsed RTS only moves the stack pointer, which keeps the host flags.
+		instruction_t *w = it - ((i > 0) ? 1 : 0);
+		while((w > b->instr) && (op_drop == w->operation))
+		{
+			--w;
+		}
 
 		u8 r = it->org_op->rflags & FLAGS_NVZC;
-		if((i > 0) && can_feed_branch_in_host(it - 1, r))
+		if((i > 0) && can_feed_branch_in_host(w, r))
 		{
 			pnes_logf("Host fed branch at $%04X\n", it->org_addr);
 			host_read[i] = 1;
-			(it - 1)->host_flags = r;
+			for(instruction_t *k = w; k < it; ++k)
+			{
+				k->host_flags = r;
+			}
 		}
 	}
 
@@ -965,6 +992,17 @@ static void optimize_block(block_t *b, const graph_t *g, u16 gctx)
 	free(need_in);
 	free(target);
 	free(host_read);
+
+	// A clc / sec that only the add / sub after it reads, which knows it: no code.
+	for(u32 i = 0; (i + 1) < n; ++i)
+	{
+		it = b->instr + i;
+		if(((op_cflag == it->operation) || (op_sflag == it->operation)) && (il_oper_flag_c == it->operand[0].type)
+		&& !(it->commit_flags & PNES_FLAG_C) && ((it + 1)->flags & (JIT_IFLAG_KNOWN_C0 | JIT_IFLAG_KNOWN_C1)))
+		{
+			it->flags |= JIT_IFLAG_DONT_ASSEMBLE;
+		}
+	}
 
 	//
 	// Merge trivial neighbours.
@@ -1179,7 +1217,6 @@ static void insert_cycle_counts(block_t **block)
 	{
 		instruction_t *p = (*block)->instr + i;
 
-		p->pending = 0;
 		if(!pnes->jit_exact_timing)
 		{
 			continue;
@@ -1252,6 +1289,10 @@ restart:
 	u32 num_calls = 0;
 	u16 num_ctx = 0;
 	u16 gctx = GRAPH_ROOT_CTX;
+
+	// The graph context of each inlined call, for the context the block ends in once it is cut.
+	u16 gctx_of[JIT_MAX_INLINE_INSTRS + 1];
+	gctx_of[0] = GRAPH_ROOT_CTX;
 
 	struct { u16 addr; u16 ctx; } fwd_pending[JIT_MAX_FWD_BRANCHES];
 	u32 num_fwd = 0;
@@ -1411,6 +1452,7 @@ restart:
 					c->collapse = (gverdict_collapsible == call_verdict(g, gctx, d.addr.addr, &callee_gctx));
 					gctx = callee_gctx;
 					b->cur_ctx = ++num_ctx;
+					gctx_of[num_ctx] = gctx;
 					pnes_logf("Inlined JSR...\n");
 					continue;
 				}
@@ -1575,6 +1617,7 @@ end_of_block:
 		p->operand[1].type = il_oper_jmp;
 		p->operand[1].value = (u16)(p->org_addr + 2);
 		b->num_instr = cut + 1;
+		gctx = gctx_of[p->ctx];
 	}
 	for(u32 i = 0; i < b->num_instr; ++i)
 	{
@@ -1759,6 +1802,8 @@ static void reset_exec_heap(void)
 		pnes_fatal("Unable to recreate exec heap while clearing translations.\n");
 	}
 	memset(&pnes->emitter, 0, sizeof(pnes->emitter));
+	memset(&pnes->hot_code, 0, sizeof(pnes->hot_code));
+	memset(&pnes->cold_code, 0, sizeof(pnes->cold_code));
 }
 
 void jit_clear_all(void)

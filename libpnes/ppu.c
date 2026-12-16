@@ -474,6 +474,15 @@ static pnes_inline void update_2002(pnes_state_t *s, s64 clks)
 	}
 	if(0 == (FLAG_SPRITE_HIT_EVAL & PPU.flags))
 	{
+		// No hit before sprite 0's first pixel: only a poll loop needs the hit clock that early.
+		const u64 first = s->frame_start_clk + (s64)PNES_PPU_TO_MASTER(((u64)PPU.oam[0].x) + (((u64)PPU.oam[0].y) * PPU_W));
+		if((s->cpuclk < first) && !((FLAG_IS_WAIT_HIT & PPU.flags) && (s->pc == PPU.wait_hit_pc)))
+		{
+			PPU.wait_hit_pc = s->pc;
+			PPU.flags |= FLAG_IS_WAIT_HIT;
+			return;
+		}
+
 		bool hit;
 		const u64 eval_spr0 = spr0_hit_clk(s, &hit);
 

@@ -11,31 +11,6 @@ static void emit_new_block(void)
 	pnes->valid_flags = 0;
 }
 
-static u8 *emit_finish_block(u64 *size)
-{
-	u8 *code;
-	code_emitter_t *ce = &pnes->emitter;
-
-	pnes_trap_assert(0 == ce->error && 0 != ce->code, "Bad state.");
-	//
-	// Shrink to minimum size.
-	//
-	if(ce->code != pheap_realloc(pnes->exec, ce->code, ce->offset))
-	{
-		pnes_fatal("pheap borked itself :(\n");
-	}
-
-	code = ce->code;
-
-	if(NULL != size)
-	{
-		*size = ce->offset;
-	}
-
-	memset(&pnes->emitter, 0, sizeof(pnes->emitter));
-	return code;
-}
-
 #define EMIT_GROW_BY 32
 
 static bool realloc_emitter(u64 n)

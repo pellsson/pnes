@@ -197,13 +197,10 @@ jit_bank_table_t;
 
 typedef struct jit_patch_site
 {
-	u8 *epilogue_addr;
-	u16 taken_addr;
-	u16 fallthrough_addr;
-	u8 cc;
-	u8 epilogue_size;
-	u8 is_conditional;
+	u8 *rel32;		// of a jump that goes through the dispatcher until its target is translated
+	u16 addr;
 	u8 domain;
+	bool after_jcc;	// a jmp right behind a jcc: may trade places with it
 }
 jit_patch_site_t;
 
