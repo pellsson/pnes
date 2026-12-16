@@ -243,6 +243,10 @@ void emu_step(void)
 
 void emu_raise_nmi(void)
 {
+	// The interrupt sequence takes 7 cycles. B is only set in what BRK and PHP push.
+	pnes->cpuclk += PNES_CPU_TO_MASTER(7);
+	pnes->emuclk += PNES_CPU_TO_MASTER(7);
+	pnes->status &= (u8)~PNES_FLAG_B;
 	interrupt(int_type_nmi);
 	emu_sync_from_status();	
 }

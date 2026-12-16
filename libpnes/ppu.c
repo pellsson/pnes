@@ -231,14 +231,40 @@ static u32 mmc2_sprite_latch(const pnes_state_t *s, u32 table, u32 line)
 	return latch;
 }
 
+// Sprite 0 as it is drawn: its top 8 rows, flipped as its attributes say.
 static u64 get_spr_coll(const pnes_state_t *s, u8 pattern)
 {
-	const u32 table = (s->ppu.ctrl & 0x08) ? 1 : 0;
+	const u8 attr = PPU.oam[0].attr;
+	u32 table = (s->ppu.ctrl & 0x08) ? 1 : 0;
+	u64 coll;
+
+	if(s->ppu.ctrl & 0x20)
+	{
+		// 8x16: the tile number picks the table, and a vertical flip puts the lower tile on top.
+		table = pattern & 1;
+		pattern = (u8)((pattern & 0xFE) | ((attr & 0x80) ? 1 : 0));
+	}
+
 	if(9 == s->mapper_id)
 	{
-		return tile_coll(mmc2_pattern_table(s, table, mmc2_sprite_latch(s, table, PPU.oam[0].y)) + (((u32)pattern) * 16));
+		coll = tile_coll(mmc2_pattern_table(s, table, mmc2_sprite_latch(s, table, PPU.oam[0].y)) + (((u32)pattern) * 16));
 	}
-	return get_coll(s, (u16)((table * 0x1000) + (((u16)pattern) * 16)));
+	else
+	{
+		coll = get_coll(s, (u16)((table * 0x1000) + (((u16)pattern) * 16)));
+	}
+
+	if(attr & 0x80)
+	{
+		coll = pnes_bswap64(coll);
+	}
+	if(attr & 0x40)
+	{
+		coll = ((coll & 0xF0F0F0F0F0F0F0F0ULL) >> 4) | ((coll & 0x0F0F0F0F0F0F0F0FULL) << 4);
+		coll = ((coll & 0xCCCCCCCCCCCCCCCCULL) >> 2) | ((coll & 0x3333333333333333ULL) << 2);
+		coll = ((coll & 0xAAAAAAAAAAAAAAAAULL) >> 1) | ((coll & 0x5555555555555555ULL) << 1);
+	}
+	return coll;
 }
 
 static u64 get_bg_coll(const pnes_state_t *s, ppu_addr_t t, u32 col, u32 row)
@@ -303,6 +329,12 @@ static pnes_inline u64 spr0_collision(const pnes_state_t *s, u64 *out_clk)
 	const u64 clk = s->frame_start_clk + (s64)PNES_PPU_TO_MASTER(((u64)PPU.oam[0].x) + (((u64)PPU.oam[0].y) * PPU_W));
 	*out_clk = clk;
 
+	// No hit without both layers, nor from a sprite below the picture.
+	if(((MASK_BACKGROUND | MASK_SPRITES) != (PPU.mask & (MASK_BACKGROUND | MASK_SPRITES))) || (PPU.oam[0].y >= 239))
+	{
+		return 0;
+	}
+
 	//
 	// TODO XXX - This is probably wrong if sprite 0 is cut at the left edge of the screen.
 	//
@@ -318,6 +350,12 @@ static pnes_inline u64 spr0_collision(const pnes_state_t *s, u64 *out_clk)
 	if(PPU.oam[0].x > 247)
 	{
 		spr_coll &= ~left_x_coll_mask[255 - PPU.oam[0].x];
+	}
+
+	// Nor in the left 8 pixels while either layer is hidden there.
+	if((0x06 != (PPU.mask & 0x06)) && (PPU.oam[0].x < 8))
+	{
+		spr_coll &= left_x_coll_mask[8 - PPU.oam[0].x];
 	}
 
 	return bg_coll & spr_coll;
@@ -365,7 +403,7 @@ static pnes_inline void update_2002(pnes_state_t *s, s64 clks)
 			{
 				ffwd_cpuclk(s, s->frame_start_clk);
 			}
-			PPU.status &= ~(STATUS_SPROVF | STATUS_SPRHIT);
+			PPU.status &= ~(STATUS_SPROVF | STATUS_SPRHIT | NMI_BIT); // vblank is over too
 			PPU.flags &= ~(FLAG_IS_WAIT_PRE | FLAG_RESET_AT_PRE);
 			PPU.flags |= FLAG_PRE_SKIP;
 		}
@@ -378,7 +416,7 @@ static pnes_inline void update_2002(pnes_state_t *s, s64 clks)
 				//
 				if(clks >= -PPU_SCANLINE_CLKS)
 				{
-					PPU.status &= ~(STATUS_SPROVF | STATUS_SPRHIT);
+					PPU.status &= ~(STATUS_SPROVF | STATUS_SPRHIT | NMI_BIT); // vblank is over too
 					PPU.flags &= ~FLAG_RESET_AT_PRE;
 				}
 
