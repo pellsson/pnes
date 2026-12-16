@@ -221,7 +221,7 @@ fail:
 	return rec;
 }
 
-static void fm2_buttons(char *out, u8 v)
+void pnes_recording_buttons(char out[9], u8 v)
 {
 	static const char names[] = "RLDUTSBA";
 	for(int i = 0; i < 8; ++i)
@@ -263,8 +263,8 @@ bool pnes_recording_save_fm2(const char *path, const u8 *pad0, const u8 *pad1, c
 	for(u32 f = 0; f < num_frames; ++f)
 	{
 		char p0[9], p1[9];
-		fm2_buttons(p0, pad0 ? pad0[f] : 0);
-		fm2_buttons(p1, pad1 ? pad1[f] : 0);
+		pnes_recording_buttons(p0, pad0 ? pad0[f] : 0);
+		pnes_recording_buttons(p1, pad1 ? pad1[f] : 0);
 		fprintf(fp, "|%u|%s|%s||\n", cmd ? cmd[f] : 0, p0, p1);
 	}
 

@@ -26,7 +26,6 @@ typedef struct tas_keyframe
 {
 	pnes_snapshot_t *snap;
 	u32 lag;
-	u8 owned;
 }
 tas_keyframe_t;
 

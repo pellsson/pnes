@@ -61,9 +61,6 @@
 
 #define PPU_W 341
 
-#define PNES_PAGE_RW 0x01
-#define PNES_PAGE_IO 0x02
-
 #define PNES_FLAG_N 0x80
 #define PNES_FLAG_V 0x40
 #define PNES_FLAG_X 0x20 // always 1
@@ -77,12 +74,6 @@
 #define PNES_REG_X 0x02
 #define PNES_REG_Y 0x04
 #define PNES_REG_SP 0x08
-
-typedef u8 (*page_read_u8_proto)(u16);
-typedef void (*page_write_u8_proto)(u16, u8);
-
-#define PT_IDX(v) ((v) / PNES_PAGE_SIZE)
-#define PT_OFF(v) ((v) & (PNES_PAGE_SIZE - 1))
 
 #define pnes_offsetof(t, m) ((u32)(uptr)(&(((const t *)0)->m)))
 #define pnes_countof(x) ((u32)(sizeof((x)) / sizeof(x[0])))
@@ -172,9 +163,6 @@ typedef void (*pnes_on_frame)(struct pnes_state *inst, void *context);
 #define chr_page_off(addr)	((addr) & (CHR_PAGE_SIZE-1))
 
 #define pnes_page(addr) pnes->page_table[pnes_page_idx((addr))]
-#define pnes_page_is_simple_r(addr) \
-	(PAGE_FLAG_FIXED == (pnes_page((addr)).flags & (PAGE_FLAG_FIXED | PAGE_FLAG_IO_READ)))
-
 #define pnes_addr_is_jit_rom(addr) \
 	(((addr) >= ROM_BASE) && !(pnes_page((addr)).flags & (PAGE_FLAG_IO_READ | PAGE_FLAG_VOLATILE)))
 

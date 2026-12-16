@@ -239,11 +239,6 @@ static void finish_frame(void)
 	}
 }
 
-static u8 packed_status(void)
-{
-	return (u8)pnes->status;
-}
-
 static void jb_where(void)
 {
 	jb(",\"frame\":%u,\"branch\":%d,\"mid\":%s,\"frames\":%u,\"lag\":%u,\"jammed\":%s,\"hash\":\"%016llx\"",
@@ -407,7 +402,7 @@ static const char *reason_name(const pnes_debug_result_t *r)
 static void jb_cpu(void)
 {
 	u32 size;
-	jb(",\"pc\":%u,\"a\":%u,\"x\":%u,\"y\":%u,\"sp\":%u,\"p\":%u,\"next\":", pnes->pc, pnes->a, pnes->x, pnes->y, pnes->sp, packed_status());
+	jb(",\"pc\":%u,\"a\":%u,\"x\":%u,\"y\":%u,\"sp\":%u,\"p\":%u,\"next\":", pnes->pc, pnes->a, pnes->x, pnes->y, pnes->sp, (u8)pnes->status);
 	jb_disasm_line(pnes->pc, &size);
 }
 
@@ -1406,7 +1401,6 @@ static bool cmd_search_results(void)
 	const u32 count = search_results(g_hits, SEARCH_MAX_RESULTS);
 	const u32 shown = (count < (u32)n) ? count : (u32)n;
 	const pos_t pos = pos_save();
-	const bool was_mid = g.t.mid;
 	u32 verified = 0, differ = 0;
 
 	jb("{\"ok\":true,");
@@ -1453,7 +1447,6 @@ static bool cmd_search_results(void)
 	{
 		pos_restore(pos);
 	}
-	(void)was_mid;
 	jb_where();
 	return true;
 }

@@ -578,22 +578,10 @@ static void emit_inc_r32(u8 dst)
 	emit_enc_op(0xFF, 0, &rm, 0, EMIT_USE_GROUP);
 }
 
-static void emit_inc_r64(u8 dst)
-{
-	create_rm_b(rm, dst);
-	emit_enc_op(0xFF, 0, &rm, 0, EMIT_OPERAND_64 | EMIT_USE_GROUP);
-}
-
 static void emit_dec_r32(u8 dst)
 {
 	create_rm_b(rm, dst);
 	emit_enc_op(0xFF, 1, &rm, 0, EMIT_USE_GROUP);
-}
-
-static void emit_dec_r64(u8 dst)
-{
-	create_rm_b(rm, dst);
-	emit_enc_op(0xFF, 1, &rm, 0, EMIT_OPERAND_64 | EMIT_USE_GROUP);
 }
 
 static void emit_shl_r32_i8(u8 dst, u8 imm)
@@ -682,37 +670,6 @@ static void emit_add_r32_i32(u8 dst, u32 src)
 static u32 len_add_r32_i32(u8 dst)
 {
 	return (dst >= 0x08) ? 7 : 6;
-}
-
-static void emit_sub_m32_i32(const rm_operand_t *rm, u32 src)
-{
-	emit_enc_op(0x81, 0x05, rm, src, EMIT_IMM32 | EMIT_MEM);
-}
-
-static void emit_sub_r64_i32(u8 dst, u32 src)
-{
-	create_rm_b(rm, dst);
-	emit_enc_op(0x81, 0x05, &rm, src, EMIT_OPERAND_64 | EMIT_IMM32);
-}
-
-static void emit_pop_r64(u8 reg)
-{
-	if(reg >= 8)
-	{
-		pnes_fatal("emit some rex prefix.");
-	}
-	emit_u8(0x58 + reg);
-}
-
-static void emit_add_r64_i32(u8 dst, u32 src)
-{
-	create_rm_b(rm, dst);
-	emit_enc_op(0x81, 0x00, &rm, src, EMIT_OPERAND_64 | EMIT_IMM32);
-}
-
-static void emit_add_m64_i32(const rm_operand_t *rm, u32 src)
-{
-	emit_enc_op(0x81, 0x00, rm, src, EMIT_OPERAND_64 | EMIT_IMM32 | EMIT_MEM);
 }
 
 static void emit_mov_r64_i64(u8 dst, u64 imm)
@@ -815,11 +772,6 @@ static void emit_seto_m8(const rm_operand_t *rm)
 	emit_enc_op(0x90, 0, rm, 0, EMIT_MEM | EMIT_USE_GROUP | EMIT_OP_EXT);
 }
 
-static void emit_seto_r8(const rm_operand_t *rm)
-{
-	emit_enc_op(0x90, 0, rm, 0, EMIT_USE_GROUP | EMIT_OP_EXT);
-}
-
 
 static void emit_stc(void)
 {
@@ -837,18 +789,6 @@ static void emit_cmc(void)
 {
 	pnes->emitted_instructions += 1;
 	emit_u8(0xF5);
-}
-
-static void emit_sahf(void)
-{
-	++pnes->emitted_instructions;
-	emit_u8(0x9E);
-}
-
-static void emit_lahf(void)
-{
-	++pnes->emitted_instructions;
-	emit_u8(0x9F);
 }
 
 static void emit_jmp_m64(const rm_operand_t *rm)
@@ -1107,7 +1047,6 @@ static void load_flags(const instruction_t *p)
 }
 
 typedef void (*enc_nomem)(u8, u8);
-typedef void (*enc_nomem)(u8, u8);
 typedef void (*enc_dstmem)(const rm_operand_t *rm, u8);
 typedef void (*enc_srcmem)(u8, const rm_operand_t *rm);
 typedef void (*enc_iomem)(const instruction_t *inst, u8);
@@ -1242,24 +1181,6 @@ static void emit_mapper_write_check(const instruction_t *p, u16 next_pc, bool ch
 
 	patch_rel32_here(to_done);
 	pnes->valid_flags = 0;
-}
-
-extern void jit_read_page_table(void);
-extern void jit_read_page_table_end(void);
-extern void jit_write_page_table(void);
-extern void jit_write_page_table_end(void);
-
-static void quick_save_flags_rax(void)
-{
-	emit_lahf();
-	create_rm_b(rm, rax);
-	emit_seto_r8(&rm);
-}
-
-static void quick_load_flags_rax(void)
-{
-	emit_ror_r8_i8(rax, 1); // sets overflow
-	emit_sahf();
 }
 
 // intclk lives in rbp; handlers may read and change it.
@@ -1846,11 +1767,6 @@ static void set_all_valid(void)
 static void clear_nz_valid(void)
 {
 	pnes->valid_flags &= ~(PNES_FLAG_N | PNES_FLAG_Z);
-}
-
-static void clear_valid(void)
-{
-	pnes->valid_flags = 0;
 }
 
 static void mov_io(const instruction_t *p, u8 arg)

@@ -11,7 +11,6 @@ pnes_tls pnes_state_t *pnes = NULL;
 
 extern void jit_find_branch(void);
 extern void jit_not_translated(void);
-extern void jit_exit_requested(void);
 extern void jit_exit(void);
 extern void jit_exit_int_reason(void);
 

@@ -9,14 +9,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-typedef int (*thread_entrypoint)(uint32_t cpu_id, void *param);
-
 #ifdef PNES_LNX
 #include <sys/time.h>
-#include <sys/mman.h>
 #include <unistd.h>
 #include <pthread.h>
-#include <sched.h>
 
 extern __thread pnes_state_t *pnes;
 
@@ -27,7 +23,6 @@ uint64_t get_ms(void)
     return (uint64_t)tv.tv_sec * 1000 + (uint64_t)tv.tv_usec / 1000;
 }
 
-#define lock_inc64(v) __sync_fetch_and_add(&v, 1)
 #define sleep_ms(ms) usleep((useconds_t)(ms) * 1000)
 #define PNESEMU_ALIGN64 __attribute__((aligned(64)))
 typedef void *(*pt_ep)(void *);
@@ -38,190 +33,20 @@ typedef void *(*pt_ep)(void *);
     pthread_create(&bleed, 0, ((pt_ep)(void *)(addr)), (void *)arg); \
 }
 
-static void *alloc_numa(size_t n, int exec)
-{
-    int prot = PROT_READ | PROT_WRITE;
-    if (exec) prot |= PROT_EXEC;
-    return mmap(NULL, n, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-}
-
-static void numa_free(void *p, size_t n)
-{
-    munmap(p, n);
-}
-
-struct linux_thread_ctx {
-    uint32_t cpu_id;
-    thread_entrypoint ep;
-    void *arg;
-};
-
-static void *linux_thread_trampoline(void *p)
-{
-    struct linux_thread_ctx *ctx = (struct linux_thread_ctx *)p;
-    uint32_t cpu_id = ctx->cpu_id;
-    thread_entrypoint ep = ctx->ep;
-    void *arg = ctx->arg;
-    free(ctx);
-
-    cpu_set_t cpuset;
-    CPU_ZERO(&cpuset);
-    CPU_SET(cpu_id, &cpuset);
-    pthread_setaffinity_np(pthread_self(), sizeof(cpuset), &cpuset);
-
-    ep(cpu_id, arg);
-    return NULL;
-}
-
-static void for_each_cpu(thread_entrypoint ep, void *arg)
-{
-    long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
-    for (uint32_t i = 0; i < (uint32_t)ncpus; i++)
-    {
-        struct linux_thread_ctx *ctx = malloc(sizeof(*ctx));
-        ctx->cpu_id = i;
-        ctx->ep = ep;
-        ctx->arg = arg;
-        pthread_t t;
-        pthread_create(&t, NULL, linux_thread_trampoline, ctx);
-        pthread_detach(t);
-    }
-}
-
 #elif defined(PNES_WIN)
 
 typedef void *(*start_addr)(void *);
 
-typedef struct _SYSTEM_INFO {
-  union {
-    uint32_t dwOemId;
-    struct {
-      uint16_t wProcessorArchitecture;
-      uint16_t wReserved;
-    } DUMMYSTRUCTNAME;
-  } DUMMYUNIONNAME;
-  uint32_t     dwPageSize;
-  void *    lpMinimumApplicationAddress;
-  void *    lpMaximumApplicationAddress;
-  uintptr_t dwActiveProcessorMask;
-  uint32_t  dwNumberOfProcessors;
-  uint32_t  dwProcessorType;
-  uint32_t  dwAllocationGranularity;
-  uint16_t  wProcessorLevel;
-  uint16_t  wProcessorRevision;
-} SYSTEM_INFO, *LPSYSTEM_INFO;
-
-typedef struct _GROUP_AFFINITY {
-  uint64_t  Mask;
-  uint16_t  Group;
-  uint16_t  Reserved[3];
-} GROUP_AFFINITY, *PGROUP_AFFINITY;
-
-typedef struct _PROCESSOR_NUMBER {
-  uint16_t Group;
-  uint8_t Number;
-  uint8_t Reserved;
-} PROCESSOR_NUMBER, *PPROCESSOR_NUMBER;
-
-__declspec(dllimport) int GetNumaProcessorNodeEx(PPROCESSOR_NUMBER Processor, uint16_t *NodeNumber);
-__declspec(dllimport) void GetCurrentProcessorNumberEx(PPROCESSOR_NUMBER proc);
-__declspec(dllimport) void *VirtualAllocExNuma(void *hProcess, void *lpAddress, size_t dwSize, uint32_t flAllocationType, uint32_t flProtect, uint32_t nndPreferred);
-__declspec(dllimport) int VirtualFree(void *lpAddress, size_t dwSize, uint32_t dwFreeType);
-
 __declspec(dllimport) uint16_t GetActiveProcessorGroupCount(void);
 __declspec(dllimport) uint32_t GetActiveProcessorCount(uint16_t group);
-__declspec(dllimport) void *GetCurrentProcess();
-__declspec(dllimport) void *GetCurrentThread();
-__declspec(dllimport) void CloseHandle(void *handle);
-__declspec(dllimport) int GetSystemInformation(SYSTEM_INFO *si);
-__declspec(dllimport) int SetThreadGroupAffinity(void *thread, const GROUP_AFFINITY *group, PGROUP_AFFINITY prev_group);
-
 __declspec(dllimport) u64 GetTickCount64(void);
 __declspec(dllimport) void *CreateThread(void *, void *, start_addr, void *, void *, void *);
 __declspec(dllimport) void Sleep(uint32_t ms);
 
-#define lock_inc64(v) _InterlockedIncrement64(&v)
 #define sleep_ms(ms) Sleep((uint32_t)(ms))
 #define PNESEMU_ALIGN64 __declspec(align(64))
 #define create_thread(addr, arg) CreateThread(0, 0, addr, (void *)arg, 0, 0)
 #define get_ms GetTickCount64
-
-typedef struct thread_ctx
-{
-    uint32_t cpu_id;
-    uint16_t group;
-    uint32_t cpu;
-    thread_entrypoint ep;
-    void *arg;
-}
-thread_ctx_t;
-
-static void *thread_trampoline(void *param)
-{
-    GROUP_AFFINITY affinity = {0};
-    thread_ctx_t *ctx = param;
-
-    affinity.Group = ctx->group;
-    affinity.Mask = 1ULL << ctx->cpu;
-
-    SetThreadGroupAffinity(GetCurrentThread(), &affinity, NULL);
-
-    uint32_t cpu_id = ctx->cpu_id;
-    void *arg = ctx->arg;
-    thread_entrypoint ep = ctx->ep;
-    
-    free(ctx);
-
-    return (void *)(uintptr_t)ep(cpu_id, arg);
-}
-
-static void for_each_cpu(thread_entrypoint ep, void *arg)
-{
-    uint16_t group_count = GetActiveProcessorGroupCount();
-    uint32_t cpu_id = 0;
-
-    for (uint16_t group = 0; group < group_count; group++)
-    {
-        uint32_t cpu_count = GetActiveProcessorCount(group);
-        for (uint32_t cpu = 0; cpu < cpu_count; cpu++)
-        {
-            struct thread_ctx *ctx = malloc(sizeof(*ctx));
-            ctx->cpu_id = cpu_id;
-            ctx->group = group;
-            ctx->cpu = cpu;
-            ctx->ep = ep;
-            ctx->arg = arg;
-            CloseHandle(CreateThread(NULL, 0, thread_trampoline, ctx, 0, NULL));
-        }
-    }
-}
-
-typedef uint32_t numa_node_t;
-
-static uint32_t get_numa_node(void)
-{
-    PROCESSOR_NUMBER proc;
-
-    uint32_t node = 0;
-    GetCurrentProcessorNumberEx(&proc);
-    GetNumaProcessorNodeEx(&proc, (uint16_t *)&node);
-
-    return node;
-}
-
-static void *alloc_numa(size_t n, int exec)
-{
-    // PAGE_EXECUTE_READWRITE : PAGE_READWRITE
-    uint32_t protect = exec ? 0x40 : 0x04;
-    // COMMIT | RESERVE, 
-    return VirtualAllocExNuma(GetCurrentProcess(), NULL, n, 0x00001000 | 0x00002000, protect, get_numa_node());
-}
-
-static void numa_free(void *p, size_t n)
-{
-    // MEM_RELEASE
-    VirtualFree(p, n, 0x8000);
-}
 
 #endif
 
@@ -328,16 +153,6 @@ static u8 read_pad(void)
     if(IsKeyDown(KEY_LEFT))   pad |= 0x40;
     if(IsKeyDown(KEY_RIGHT))  pad |= 0x80;
     return pad;
-}
-
-static void pad_text(char *out, u8 pad)
-{
-    const char *names = "RLDUTSBA";
-    for(int i = 0; i < 8; ++i)
-    {
-        out[i] = (pad & (1 << (7 - i))) ? names[i] : '.';
-    }
-    out[8] = 0;
 }
 
 static bool key_repeats(int key, u64 now, u64 *next)
@@ -582,11 +397,11 @@ static void run_pnes(void)
             if(live && paused)
             {
                 memcpy(input_text, "Next: ", 6);
-                pad_text(input_text + 6, lock.locked);
+                pnes_recording_buttons(input_text + 6, lock.locked);
             }
             else
             {
-                pad_text(input_text, s->pad_input_0);
+                pnes_recording_buttons(input_text, s->pad_input_0);
             }
             lines[n] = input_text; colors[n++] = SKYBLUE;
 
@@ -749,7 +564,6 @@ static int run_session_test(const char *rom, const char *dir)
     return ok ? 0 : 1;
 }
 
-static u64 total_frames = 0;
 static bool gogo = false;
 
 #define MAX_WORKERS 1024
@@ -1296,8 +1110,6 @@ int main(int argc, const char *argv[])
                 next_fps = get_ms() + 1000;
                 frames = 0;
             }
-
-            ++total_frames;
         }
     }
     else

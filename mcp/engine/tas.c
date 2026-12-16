@@ -59,7 +59,7 @@ static void branch_drop_kf_after(tas_branch_t *b, u32 first_idx)
 {
 	for(u32 i = first_idx; i < b->num_kf; ++i)
 	{
-		if(b->kf[i].snap && b->kf[i].owned)
+		if(b->kf[i].snap)
 		{
 			free(b->kf[i].snap);
 		}
@@ -129,7 +129,6 @@ static void save_keyframe(tas_t *t)
 	}
 	pnes_snapshot_save(b->kf[idx].snap);
 	b->kf[idx].lag = pnes->lag_frames;
-	b->kf[idx].owned = 1;
 }
 
 static void begin_frame(tas_t *t)
@@ -199,7 +198,6 @@ void tas_run_frame(tas_t *t, tas_engine_t engine)
 	else
 	{
 		pnes_emu_run_frame();
-		emu_sync_from_status();
 	}
 
 	end_frame(t);
@@ -294,7 +292,6 @@ int tas_branch_new(tas_t *t, int from)
 			}
 			memcpy(b->kf[k].snap, src->kf[k].snap, sizeof(u32) + src->kf[k].snap->size);
 			b->kf[k].lag = src->kf[k].lag;
-			b->kf[k].owned = 1;
 		}
 
 		b->used = true;
@@ -479,7 +476,6 @@ int tas_branch_import(tas_t *t, const char *path)
 
 		memcpy(b->kf[0].snap, src->kf[0].snap, sizeof(u32) + src->kf[0].snap->size);
 		b->kf[0].lag = src->kf[0].lag;
-		b->kf[0].owned = 1;
 		b->used = true;
 		pnes_recording_free(rec);
 		return i;

@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -787,16 +788,7 @@ def t_beam_search(a):
             line += ", %s = %d" % (objective, h["objective"])
         line += "  [verified on the interpreter]" if h["verified"] else "  [NOT confirmed by the interpreter (objective there: %d)]" % h["interpreter_objective"]
         lines.append(line)
-        data = bytes.fromhex(h["inputs"])
-        runs = []
-        i = 0
-        while i < len(data):
-            j = i
-            while j + 1 < len(data) and data[j + 1] == data[i]:
-                j += 1
-            runs.append("%s%s" % (show_input(data[i]), " x%d" % (j - i + 1) if j > i else ""))
-            i = j + 1
-        lines.append("     " + ", ".join(runs))
+        lines.append("     " + fold_inputs(bytes.fromhex(h["inputs"])))
     if r["results"]:
         lines.append("beam_apply(index) puts a result in a new branch.")
     return "\n".join(lines)
@@ -956,7 +948,7 @@ def t_open_gui(a):
 def gui_command():
     cmd = os.environ.get("PNES_TAS_GUI")
     cmd = cmd.split() if cmd else [os.path.join(ROOT, "bin", "pnes" + EXE)]
-    if not (os.path.exists(cmd[0]) or shutil_which(cmd[0])):
+    if not (os.path.exists(cmd[0]) or shutil.which(cmd[0])):
         raise ToolError("%s is missing: run `make` in %s" % (cmd[0], ROOT))
     return cmd
 
@@ -1073,11 +1065,6 @@ def t_bookmark_delete(a):
         except OSError:
             pass
     return "Deleted %d bookmark%s." % (len(gone), "" if len(gone) == 1 else "s")
-
-
-def shutil_which(name):
-    import shutil
-    return shutil.which(name)
 
 
 EXPR_HELP = ("Expressions: ram[addr] ram16[addr] (addr may be computed), prev(...) = the same against the reference state, "

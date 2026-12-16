@@ -17,10 +17,8 @@
 #define PPU						s->ppu
 #define PPU_SCANLINE_CLKS		PNES_PPU_TO_MASTER(PPU_W)
 #define PPU_FRAME_CLKS			(PPU_SCANLINE_CLKS * 262)
-#define PPU_START_TO_VIS_CLKS	PPU_SCANLINE_CLKS
 #define PPU_START_TO_POST_CLKS	(PPU_SCANLINE_CLKS * 240)
 #define PPU_START_TO_NMI_CLKS	(PPU_SCANLINE_CLKS * 241)
-#define PPU_NMI_TO_PRE_CLKS		(PPU_SCANLINE_CLKS * (261-241))
 
 //
 // Internal Flags
@@ -53,11 +51,6 @@ static pnes_inline bool is_rendering(const pnes_state_t *s)
 static pnes_inline s64 clks_in_frame(const pnes_state_t *s)
 {
 	return (s64)(s->cpuclk - s->frame_start_clk);
-}
-
-static pnes_inline bool is_visible_scanline(s64 clock)
-{
-	return (clock >= 0) && (clock < PPU_START_TO_POST_CLKS);
 }
 
 static pnes_inline bool in_visible_scanline(const pnes_state_t *s)

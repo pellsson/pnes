@@ -29,6 +29,9 @@ void pnes_recording_free(pnes_recording_t *rec);
 bool pnes_play_recording(const pnes_recording_t *rec);
 
 // Frame f's input is the one applied when frame f starts, counted from power-on.
+// A controller byte as FM2 writes it: "RLDUTSBA", '.' for a button that is up.
+void pnes_recording_buttons(char out[9], u8 v);
+
 bool pnes_recording_save_fm2(const char *path, const u8 *pad0, const u8 *pad1, const u8 *cmd, u32 num_frames);
 
 #endif
