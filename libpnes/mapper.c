@@ -105,6 +105,7 @@ void mapper_map_chr(u32 first_1k, u32 count, u32 bank_1k)
 			pg->data = pnes->chr_ram + (bank * CHR_PAGE_SIZE);
 		}
 	}
+	pnes->spr0_chr_gen++;
 }
 
 bool mapper_initialize(u16 mapper_id, u8 sub_mapper)

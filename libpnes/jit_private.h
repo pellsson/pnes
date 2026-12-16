@@ -107,6 +107,22 @@ il_operand_t;
 #define JIT_IFLAG_LOOP_HEAD 0x40
 #define JIT_IFLAG_NO_CHAIN 0x80
 
+#define JIT_OFLAG_NO_RAM_WRAP 0x0001
+#define JIT_OFLAG_CONST_IDX 0x0002
+#define JIT_OFLAG_CONST_SRC 0x0004
+#define JIT_OFLAG_HOIST_LOOP 0x0008
+#define JIT_OFLAG_LOOP_HOST_C 0x0010
+#define JIT_OFLAG_LOOP_NOT_C 0x0020
+#define JIT_OFLAG_LOOP_COMMIT_C 0x0040
+#define JIT_OFLAG_INCDEC32 0x0080
+#define JIT_OFLAG_DEC32_BPL 0x0100
+#define JIT_OFLAG_TEST_MEM 0x0200
+#define JIT_OFLAG_CMP0_MEM 0x0400
+#define JIT_OFLAG_FWD_ZP_SAVE 0x0800
+#define JIT_OFLAG_FWD_ZP_USE 0x1000
+#define JIT_OFLAG_FWD_PHA 0x2000
+#define JIT_OFLAG_FWD_PLA 0x4000
+
 #define JIT_MAX_FWD_BRANCHES 8
 
 #define JIT_MAX_INLINE_DEPTH 8
@@ -119,11 +135,17 @@ typedef struct instruction
 	const opcode_t *org_op;
 	il_cpustate_t state;
 	u32 emit_offset;
+	u32 loop_max_clocks;
 	u16 org_addr;
 	u16 ctx;
+	u16 loop_back;
+	u16 opt_flags;
 	u8 flags;
 	u8 commit_flags;	// flags that must be stored to memory
 	u8 host_flags;		// flags the following in-block branch reads from host EFLAGS
+	u8 const_idx;
+	u8 const_src;
+	u8 dead_regs;
 	u16 pending;
 }
 instruction_t;

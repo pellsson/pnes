@@ -116,6 +116,16 @@ io_handler_t io_direct_write(const page_info_t *pg, u16 addr)
 	return (io_handler_t)OPEN(pg->io_write);
 }
 
+bool io_is_standard_read(const page_info_t *pg)
+{
+	return read_u8 == pg->io_read;
+}
+
+bool io_is_standard_write(const page_info_t *pg)
+{
+	return write_u8 == pg->io_write;
+}
+
 #undef FIXED
 #undef OPEN
 

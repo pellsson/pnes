@@ -66,7 +66,7 @@ static pnes_inline bool entered_visible_scanlines(s64 clks)
 
 #define mirror_addr(s, addr) pnes_ciram_index((s)->mirroring, (addr))
 
-static u8 read_u8(const pnes_state_t *s, u16 addr)
+static pnes_inline u8 read_u8(const pnes_state_t *s, u16 addr)
 {
 	if(addr < 0x2000)
 	{
@@ -93,7 +93,7 @@ static u8 read_u8(const pnes_state_t *s, u16 addr)
 	pnes_fatal("Reading PPU at 0x%04X\n?", addr);
 }
 
-static void write_u8(pnes_state_t *s, u16 addr, u8 val)
+static pnes_inline void write_u8(pnes_state_t *s, u16 addr, u8 val)
 {
 	if(addr < 0x2000)
 	{
@@ -101,6 +101,7 @@ static void write_u8(pnes_state_t *s, u16 addr, u8 val)
 		if(pg->flags & PAGE_FLAG_VOLATILE)
 		{
 			pg->data[chr_page_off(addr)] = val;
+			s->spr0_chr_gen++;
 		}
 	}
 	else if(addr < 0x3F00)
@@ -147,19 +148,19 @@ static pnes_inline void get_t_at(const pnes_state_t *s, u64 clk, ppu_addr_t *add
 }
 
 // Collision bits of an 8x8 tile: both planes or'ed, row r in bits 8*(7-r).
-static u64 tile_coll(const u8 *tile)
+static pnes_inline u64 tile_coll(const u8 *tile)
 {
 	u64 plane0;
 	u64 plane1;
 	memcpy(&plane0, tile, 8);
 	memcpy(&plane1, tile + 8, 8);
-	return pnes_bswap64(plane0) | pnes_bswap64(plane1);
+	return pnes_bswap64(plane0 | plane1);
 }
 
-static u64 get_coll(const pnes_state_t *s, u16 chr_addr)
+static pnes_inline u64 get_coll(const pnes_state_t *s, u16 chr_addr)
 {
 	u32 index = chr_page_idx(chr_addr);
-	if(s->chr_table[index].flags & PAGE_FLAG_IO_READ)
+	if(pnes_unlikely(s->chr_table[index].flags & PAGE_FLAG_IO_READ))
 	{
 		pnes_fatal("Fix me io chr?");
 	}
@@ -225,20 +226,20 @@ static u32 mmc2_sprite_latch(const pnes_state_t *s, u32 table, u32 line)
 }
 
 // Sprite 0 as it is drawn, flipped as its attributes say: its top 8 rows, or with half = 1 the lower tile of an 8x16 sprite.
-static u64 get_spr_coll(const pnes_state_t *s, u8 pattern, u32 half)
+static pnes_inline u64 get_spr_coll(const pnes_state_t *s, u8 pattern, u32 half)
 {
 	const u8 attr = PPU.oam[0].attr;
 	u32 table = (s->ppu.ctrl & 0x08) ? 1 : 0;
 	u64 coll;
 
-	if(s->ppu.ctrl & 0x20)
+	if(pnes_unlikely(s->ppu.ctrl & 0x20))
 	{
 		// 8x16: the tile number picks the table, and a vertical flip puts the lower tile on top.
 		table = pattern & 1;
 		pattern = (u8)((pattern & 0xFE) | (((attr & 0x80) ? 1 : 0) ^ half));
 	}
 
-	if(9 == s->mapper_id)
+	if(pnes_unlikely(9 == s->mapper_id))
 	{
 		coll = tile_coll(mmc2_pattern_table(s, table, mmc2_sprite_latch(s, table, PPU.oam[0].y)) + (((u32)pattern) * 16));
 	}
@@ -247,11 +248,11 @@ static u64 get_spr_coll(const pnes_state_t *s, u8 pattern, u32 half)
 		coll = get_coll(s, (u16)((table * 0x1000) + (((u16)pattern) * 16)));
 	}
 
-	if(attr & 0x80)
+	if(pnes_unlikely(attr & 0x80))
 	{
 		coll = pnes_bswap64(coll);
 	}
-	if(attr & 0x40)
+	if(pnes_unlikely(attr & 0x40))
 	{
 		coll = ((coll & 0xF0F0F0F0F0F0F0F0ULL) >> 4) | ((coll & 0x0F0F0F0F0F0F0F0FULL) << 4);
 		coll = ((coll & 0xCCCCCCCCCCCCCCCCULL) >> 2) | ((coll & 0x3333333333333333ULL) << 2);
@@ -260,11 +261,11 @@ static u64 get_spr_coll(const pnes_state_t *s, u8 pattern, u32 half)
 	return coll;
 }
 
-static u64 get_bg_coll(const pnes_state_t *s, ppu_addr_t t, u32 col, u32 row)
+static pnes_inline u64 get_bg_coll(const pnes_state_t *s, ppu_addr_t t, u32 col, u32 row)
 {
 	const u32 table = (s->ppu.ctrl & 0x10) ? 1 : 0;
-	const u8 pattern = read_u8(s, nt_addr_from(t, col, row));
-	if(9 == s->mapper_id)
+	const u8 pattern = PPU.ciram[mirror_addr(s, nt_addr_from(t, col, row))];
+	if(pnes_unlikely(9 == s->mapper_id))
 	{
 		return tile_coll(mmc2_pattern_table(s, table, mmc2_bg_latch(s, table, t, col, row)) + (((u32)pattern) * 16));
 	}
@@ -314,7 +315,7 @@ static pnes_inline u64 bg_collision_map(const pnes_state_t *s, ppu_addr_t t, u32
 	return (top << (8 * sy)) | (bottom >> (8 * (8 - sy)));
 }
 
-static pnes_inline u64 spr0_collision(const pnes_state_t *s, u32 half, u64 *out_clk)
+static pnes_no_inline u64 spr0_collision(const pnes_state_t *s, u32 half, u64 *out_clk)
 {
 	ppu_addr_t t;
 	u32 fx;
@@ -355,9 +356,103 @@ static pnes_inline u64 spr0_collision(const pnes_state_t *s, u32 half, u64 *out_
 	return bg_coll & spr_coll;
 }
 
-// The hit is at the first pixel where sprite 0 and background are both opaque; the sprite is drawn one line below its OAM y.
-static pnes_inline u64 spr0_hit_clk(const pnes_state_t *s, bool *out_hit)
+#define SPR0_HIT_BIT (1ULL << 63)
+
+static pnes_no_inline u64 spr0_hit_clk_slow(pnes_state_t *s)
 {
+	if(pnes_likely((0 == (PPU.ctrl & 0x20)) && (9 != s->mapper_id)))
+	{
+		const u32 top = (u32)PPU.oam[0].y;
+		if(pnes_likely(((MASK_BACKGROUND | MASK_SPRITES) == (PPU.mask & (MASK_BACKGROUND | MASK_SPRITES))) && (top < 239)))
+		{
+			ppu_addr_t t;
+			u32 fx;
+			const u32 base_off = (u32)PNES_PPU_TO_MASTER(((u64)PPU.oam[0].x) + (((u64)top) * PPU_W));
+			const u64 clk = s->frame_start_clk + base_off;
+			get_t_at(s, clk, &t, &fx);
+
+			u32 oam0;
+			memcpy(&oam0, &PPU.oam[0], 4);
+			const u32 key = ((u32)(PPU.ctrl & 0x38))
+				| (((u32)(PPU.mask & 0x1E)) << 5)
+				| (((u32)(s->mirroring & 3)) << 10)
+				| (((u32)(fx & 7)) << 12)
+				| (((u32)t.reg) << 16);
+
+			if(pnes_likely(s->spr0_cache_valid && (s->spr0_cache_gen == s->spr0_chr_gen)
+			&& (s->spr0_cache_oam == oam0) && (s->spr0_cache_key == key)))
+			{
+				const u32 bg = ((u32)PPU.ciram[s->spr0_cache_nt[0]])
+					| (((u32)PPU.ciram[s->spr0_cache_nt[1]]) << 8)
+					| (((u32)PPU.ciram[s->spr0_cache_nt[2]]) << 16)
+					| (((u32)PPU.ciram[s->spr0_cache_nt[3]]) << 24);
+				if(pnes_likely(bg == s->spr0_cache_bg))
+				{
+					return (s->frame_start_clk + s->spr0_cache_off) | (s->spr0_cache_hit ? SPR0_HIT_BIT : 0ULL);
+				}
+			}
+
+			const u32 x = fx + PPU.oam[0].x;
+			const u32 y = t.y + top;
+			const u32 col = x >> 3;
+			const u32 row = y >> 3;
+			const u32 sx = x & 7;
+			const u32 sy = y & 7;
+			const u16 nt0 = pnes_ciram_index(s->mirroring, nt_addr_from(t, col, row));
+			const u16 nt1 = sx ? pnes_ciram_index(s->mirroring, nt_addr_from(t, col + 1, row)) : nt0;
+			const u16 nt2 = sy ? pnes_ciram_index(s->mirroring, nt_addr_from(t, col, row + 1)) : nt0;
+			const u16 nt3 = (sx && sy) ? pnes_ciram_index(s->mirroring, nt_addr_from(t, col + 1, row + 1)) : (sy ? nt2 : nt1);
+
+			u64 bg_coll = bg_collision_map(s, t, col, row, sx, sy);
+			u64 spr_coll = get_spr_coll(s, PPU.oam[0].tile, 0);
+			if(PPU.oam[0].x > 247)
+			{
+				spr_coll &= ~left_x_coll_mask[255 - PPU.oam[0].x];
+			}
+			if((0x06 != (PPU.mask & 0x06)) && (PPU.oam[0].x < 8))
+			{
+				spr_coll &= left_x_coll_mask[8 - PPU.oam[0].x];
+			}
+			const u64 coll = bg_coll & spr_coll;
+			u32 hit_off = base_off;
+			if(coll)
+			{
+#if defined(PNES_LNX)
+				const u32 bit = (u32)__builtin_clzll(coll);
+				hit_off = base_off + (u32)PNES_PPU_TO_MASTER((u64)(bit & 7u) + ((u64)((bit >> 3) + 1u) * PPU_W));
+#else
+				for(u32 r = 0; r < 8; ++r)
+				{
+					const u8 bits = (u8)(coll >> (8 * (7 - r)));
+					if(bits)
+					{
+						u32 c = 0;
+						while(0 == (bits & (0x80 >> c))) { ++c; }
+						hit_off = base_off + (u32)PNES_PPU_TO_MASTER((u64)c + ((u64)(r + 1) * PPU_W));
+						break;
+					}
+				}
+#endif
+			}
+			s->spr0_cache_nt[0] = nt0;
+			s->spr0_cache_nt[1] = nt1;
+			s->spr0_cache_nt[2] = nt2;
+			s->spr0_cache_nt[3] = nt3;
+			s->spr0_cache_bg = ((u32)PPU.ciram[nt0])
+				| (((u32)PPU.ciram[nt1]) << 8)
+				| (((u32)PPU.ciram[nt2]) << 16)
+				| (((u32)PPU.ciram[nt3]) << 24);
+			s->spr0_cache_oam = oam0;
+			s->spr0_cache_key = key;
+			s->spr0_cache_gen = s->spr0_chr_gen;
+			s->spr0_cache_off = hit_off;
+			s->spr0_cache_hit = (0 != coll) ? 1 : 0;
+			s->spr0_cache_valid = 1;
+
+			return (s->frame_start_clk + hit_off) | (coll ? SPR0_HIT_BIT : 0ULL);
+		}
+	}
+
 	u64 clk;
 	u64 coll = spr0_collision(s, 0, &clk);
 
@@ -370,22 +465,59 @@ static pnes_inline u64 spr0_hit_clk(const pnes_state_t *s, bool *out_hit)
 		}
 	}
 
-	*out_hit = (0 != coll);
-
-	for(u32 row = 0; row < 8; ++row)
+	if(coll)
 	{
-		const u8 bits = (u8)(coll >> (8 * (7 - row)));
-		if(bits)
+#if defined(PNES_LNX)
+		const u32 bit = (u32)__builtin_clzll(coll);
+		return (clk + PNES_PPU_TO_MASTER((u64)(bit & 7u) + ((u64)((bit >> 3) + 1u) * PPU_W))) | SPR0_HIT_BIT;
+#else
+		for(u32 row = 0; row < 8; ++row)
 		{
-			u32 col = 0;
-			while(0 == (bits & (0x80 >> col)))
+			const u8 bits = (u8)(coll >> (8 * (7 - row)));
+			if(bits)
 			{
-				++col;
+				u32 col = 0;
+				while(0 == (bits & (0x80 >> col)))
+				{
+					++col;
+				}
+				return (clk + PNES_PPU_TO_MASTER((u64)col + ((u64)(row + 1) * PPU_W))) | SPR0_HIT_BIT;
 			}
-			return clk + PNES_PPU_TO_MASTER((u64)col + ((u64)(row + 1) * PPU_W));
 		}
+#endif
 	}
 	return clk;
+}
+
+// The hit is at the first pixel where sprite 0 and background are both opaque; the sprite is drawn one line below its OAM y.
+static pnes_inline u64 spr0_hit_clk(pnes_state_t *s)
+{
+	if(pnes_likely((0 == (PPU.ctrl & 0x20)) && (9 != s->mapper_id) && (0 == PPU.num_t_updates)
+	&& s->spr0_cache_valid && (s->spr0_cache_gen == s->spr0_chr_gen)
+	&& ((MASK_BACKGROUND | MASK_SPRITES) == (PPU.mask & (MASK_BACKGROUND | MASK_SPRITES)))
+	&& (PPU.oam[0].y < 239)))
+	{
+		u32 oam0;
+		memcpy(&oam0, &PPU.oam[0], 4);
+		const u32 key = ((u32)(PPU.ctrl & 0x38))
+			| (((u32)(PPU.mask & 0x1E)) << 5)
+			| (((u32)(s->mirroring & 3)) << 10)
+			| (((u32)(PPU.x & 7)) << 12)
+			| (((u32)PPU.t.reg) << 16);
+
+		if(pnes_likely((s->spr0_cache_oam == oam0) && (s->spr0_cache_key == key)))
+		{
+			const u32 bg = ((u32)PPU.ciram[s->spr0_cache_nt[0]])
+				| (((u32)PPU.ciram[s->spr0_cache_nt[1]]) << 8)
+				| (((u32)PPU.ciram[s->spr0_cache_nt[2]]) << 16)
+				| (((u32)PPU.ciram[s->spr0_cache_nt[3]]) << 24);
+			if(pnes_likely(bg == s->spr0_cache_bg))
+			{
+				return (s->frame_start_clk + s->spr0_cache_off) | (s->spr0_cache_hit ? SPR0_HIT_BIT : 0ULL);
+			}
+		}
+	}
+	return spr0_hit_clk_slow(s);
 }
 
 // Fast-forward the CPU past a poll loop: the NMI gets as much closer.
@@ -483,8 +615,9 @@ static pnes_inline void update_2002(pnes_state_t *s, s64 clks)
 			return;
 		}
 
-		bool hit;
-		const u64 eval_spr0 = spr0_hit_clk(s, &hit);
+		const u64 spr0_res = spr0_hit_clk(s);
+		const bool hit = (0 != (spr0_res & SPR0_HIT_BIT));
+		const u64 eval_spr0 = spr0_res & ~SPR0_HIT_BIT;
 
 		if(FLAG_IS_WAIT_HIT & PPU.flags)
 		{
@@ -532,8 +665,11 @@ static u8 ppu_read_open(pnes_state_t *s, u16 addr)
 static u8 ppu_read_2002(pnes_state_t *s)
 {
 	PNES_STAT(pnes_stats->io_read[0x2002]++);
-	pnes_sync_clocks(s);
-	update_2002(s, clks_in_frame(s));
+	if(pnes_unlikely((FLAG_PRE_SKIP | FLAG_SPRITE_HIT_EVAL) != (PPU.flags & (FLAG_PRE_SKIP | FLAG_SPRITE_HIT_EVAL))))
+	{
+		pnes_sync_clocks(s);
+		update_2002(s, clks_in_frame(s));
+	}
 	u8 ret = (PPU.last & 0x1F) | (PPU.status & 0xE0);
 	PPU.status &= 0x7F;
 	PPU.latch = 0;
@@ -588,10 +724,13 @@ u8 ppu_read_u8(pnes_state_t *s, u16 addr)
 
 static pnes_inline void push_t_update(pnes_state_t *s)
 {
-	pnes_sync_clocks(s);
-	if(!in_visible_scanline(s))
+	const u64 clk = s->jit_active
+		? (s->jit_base_cpuclk + ((s64)s->jit_base_intclk - (s64)s->intclk))
+		: s->cpuclk;
+	const s64 frame_clks = (s64)(clk - s->frame_start_clk);
+	if((frame_clks < 0) || (frame_clks >= PPU_START_TO_POST_CLKS))
 	{
-		return;	
+		return;
 	}
 
 	// Full: the last entry is reused, the newest write wins.
@@ -602,7 +741,7 @@ static pnes_inline void push_t_update(pnes_state_t *s)
 
 	t_update_t *tu = (PPU.t_updates + PPU.num_t_updates++);
 
-	tu->clk = s->cpuclk;
+	tu->clk = clk;
 	tu->t.reg = PPU.t.reg;
 	tu->x = PPU.x;
 }
@@ -694,11 +833,13 @@ static void ppu_write_2006(pnes_state_t *s, u8 val)
 
 static void ppu_write_2007(pnes_state_t *s, u8 val)
 {
+	const u16 v = PPU.v.reg;
+	const u16 addr = v & 0x3FFF;
 	PPU.last = val;
 	end_wait(s);
 	PNES_STAT(pnes_stats->io_write[0x2007]++);
-	write_u8(s, PPU.v.addr, val);
-	PPU.v.addr += (PPU.ctrl & CTRL_INCR) ? 32 : 1;
+	write_u8(s, addr, val);
+	PPU.v.reg = (u16)((v & 0xC000) | ((addr + ((PPU.ctrl & CTRL_INCR) ? 32 : 1)) & 0x3FFF));
 }
 
 const io_handler_t ppu_write_regs[8] =

@@ -59,10 +59,12 @@ bool pnes_initialize(const pheap_alloc_config_t *mem_alloc, const pheap_alloc_co
 		return false;
 	}
 
-	if(NULL == (pnes = pheap_zalloc(alloc, sizeof(*pnes))))
+	void *raw = pheap_zalloc(alloc, sizeof(*pnes) + 64);
+	if(NULL == raw)
 	{
 		goto cleanup;
 	}
+	pnes = (pnes_state_t *)(((uptr)raw + 63u) & ~(uptr)63u);
 
 	pnes->heap = alloc;
 	pnes->exec = exec_alloc
@@ -414,6 +416,8 @@ void pnes_power_on(void)
 	emu_power();
 	ppu_power();
 	pnes->pad_polled = 0;
+	pnes->spr0_cache_valid = 0;
+	pnes->spr0_chr_gen++;
 }
 
 void pnes_reset(void)
@@ -504,6 +508,8 @@ bool pnes_snapshot_load(const pnes_snapshot_t *in)
 	}
 	memcpy(pnes, in->data, PNES_SAVE_SIZE);
 	pnes->pad_polled = 0;
+	pnes->spr0_cache_valid = 0;
+	pnes->spr0_chr_gen++;
 	mapper_restore();
 	return true;
 }

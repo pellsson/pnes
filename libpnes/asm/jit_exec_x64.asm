@@ -9,11 +9,15 @@ bits 64
 	%define arg1_reg rdx
 
 	%define pnes_reg rdi
+	%define intclk_reg rbp
+	%define intclk_reg32 ebp
 %else
 	%define arg0_reg rdi
 	%define arg1_reg rsi
 
-	%define pnes_reg r15
+	%define pnes_reg rbp
+	%define intclk_reg r15
+	%define intclk_reg32 r15d
 %endif
 
 %define a_reg rbx 
@@ -33,6 +37,8 @@ bits 64
 %define transfer_reg rdx
 %define transfer_reg32 edx
 %define transfer_reg16 dx
+
+%define pnes_field(f) (pnes_state_t. %+ f - PNES_REG_BIAS)
 
 global jit_find_branch
 global jit_not_translated
@@ -73,20 +79,20 @@ jit_exit_int_reason:
 
 jit_find_branch:
 		movzx transfer_reg32, transfer_reg16
-		jmp [pnes_reg + transfer_reg*8 + pnes_state_t.jit_entry]
+		jmp [pnes_reg + transfer_reg*8 + pnes_field(jit_entry)]
 
 jit_not_translated:
 		mov eax, JIT_EXIT_NOT_TRANSLATED
 jit_exit:
-		mov word [pnes_reg + pnes_state_t.pc], transfer_reg16
+		mov word [pnes_reg + pnes_field(pc)], transfer_reg16
 jit_exit_no_pc:
-		mov byte [pnes_reg + pnes_state_t.sp], sp_regb
-		mov byte [pnes_reg + pnes_state_t.a], a_regb
-		mov byte [pnes_reg + pnes_state_t.x], x_regb
-		mov byte [pnes_reg + pnes_state_t.y], y_regb
-		mov dword [pnes_reg + pnes_state_t.intclk], ebp
+		mov byte [pnes_reg + pnes_field(sp)], sp_regb
+		mov byte [pnes_reg + pnes_field(a)], a_regb
+		mov byte [pnes_reg + pnes_field(x)], x_regb
+		mov byte [pnes_reg + pnes_field(y)], y_regb
+		mov dword [pnes_reg + pnes_field(intclk)], intclk_reg32
 		pop rcx
-		pop rbp
+		pop intclk_reg
 		pop pnes_reg
 		pop sp_reg
 		pop y_reg
@@ -100,12 +106,13 @@ jit_enter:
 		push y_reg
 		push sp_reg
 		push pnes_reg
-		push rbp
+		push intclk_reg
 		push rcx ; maintain stack alignment.
-		mov pnes_reg, arg0_reg
-		movzx a_reg, byte [pnes_reg + pnes_state_t.a]
-		movzx x_reg, byte [pnes_reg + pnes_state_t.x]
-		movzx y_reg, byte [pnes_reg + pnes_state_t.y]
-		movzx sp_reg, byte [pnes_reg + pnes_state_t.sp]
-		mov ebp, dword [pnes_reg + pnes_state_t.intclk]
+		lea pnes_reg, [arg0_reg + PNES_REG_BIAS]
+		movzx a_reg, byte [pnes_reg + pnes_field(a)]
+		movzx x_reg, byte [pnes_reg + pnes_field(x)]
+		movzx y_reg, byte [pnes_reg + pnes_field(y)]
+		movzx sp_reg, byte [pnes_reg + pnes_field(sp)]
+		or sp_reg, 0x100
+		mov intclk_reg32, dword [pnes_reg + pnes_field(intclk)]
 		jmp arg1_reg

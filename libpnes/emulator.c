@@ -247,8 +247,22 @@ void emu_raise_nmi(void)
 	pnes->cpuclk += PNES_CPU_TO_MASTER(7);
 	pnes->emuclk += PNES_CPU_TO_MASTER(7);
 	pnes->status &= (u8)~PNES_FLAG_B;
-	interrupt(int_type_nmi);
-	emu_sync_from_status();	
+	push((u8)(pnes->pc >> 8));
+	push((u8)(pnes->pc & 0xFF));
+	push((u8)(pnes->status | PNES_FLAG_X));
+	pnes->status |= PNES_FLAG_I;
+	const page_info_t *pg = pnes->page_table + pnes_page_idx(0xFFFA);
+	if(pnes_likely(pg->data && !(pg->flags & PAGE_FLAG_IO_READ)))
+	{
+		u16 vec;
+		memcpy(&vec, pg->data + pnes_page_off(0xFFFA), 2);
+		pnes->pc = vec;
+	}
+	else
+	{
+		pnes->pc = pnes_read_u16(0xFFFA);
+	}
+	emu_sync_from_status();
 }
 
 void emu_reset(void)

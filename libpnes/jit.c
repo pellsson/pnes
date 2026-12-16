@@ -2,6 +2,7 @@
 #include "jit_private.h"
 #include "emulator.h"
 #include "graph.h"
+#include "io.h"
 
 #include <stdlib.h>
 #include <stdarg.h>
@@ -282,6 +283,11 @@ static void add_instruction_with_flags(block_t** block, il_op_t op,
 	p->host_flags = 0;
 	p->ctx = b->cur_ctx;
 	p->flags = flags;
+	p->opt_flags = 0;
+	p->const_idx = 0;
+	p->const_src = 0;
+	p->loop_max_clocks = 0;
+	p->loop_back = 0;
 	p->emit_offset = 0;
 	p->pending = 0;
 	memcpy(&p->state, cs, sizeof(p->state));
@@ -330,6 +336,11 @@ static void insert_instruction(block_t **block, u32 index, il_op_t op,
 	p->host_flags = 0;
 	p->ctx = ctx;
 	p->flags = 0;
+	p->opt_flags = 0;
+	p->const_idx = 0;
+	p->const_src = 0;
+	p->loop_max_clocks = 0;
+	p->loop_back = 0;
 	p->emit_offset = 0;
 	p->pending = 0;
 	memcpy(&p->state, cs, sizeof(p->state));
@@ -725,13 +736,21 @@ static bool try_trivial_merge(instruction_t *a, instruction_t *b)
 	// The same instruction twice, on a register or on plain RAM: an IO page has to see both writes.
 	const bool same_mode = a->org_op && b->org_op && (a->org_op->oper == b->org_op->oper);
 	const bool plain = (il_oper_mem != adst->type) || (adst->addr < 0x1F00);
+	const u8 a_bad = JIT_IFLAG_DONT_ASSEMBLE | JIT_IFLAG_COMPOSITE | JIT_IFLAG_FOLDED;
+	const u8 b_bad = a_bad | JIT_IFLAG_BRANCH_TARGET | JIT_IFLAG_LOOP_HEAD;
 
 	if (a->operation == b->operation
 		&& adst->type == bdst->type && adst->value == bdst->value
 		&& asrc->type == bsrc->type
-		&& a->flags == b->flags
+		&& 0 == (a->flags & a_bad)
+		&& 0 == (b->flags & b_bad)
+		&& 0 == ((a->host_flags | b->host_flags) & PNES_FLAG_C)
 		&& same_mode && plain)
 	{
+		if ((op_add != a->operation) && (((u32)asrc->immidiate + (u32)bsrc->immidiate) > 7))
+		{
+			return false;
+		}
 		if ((asrc->immidiate & 0x80) != ((asrc->immidiate + bsrc->immidiate) & 0x80))
 		{
 			return false;
@@ -739,6 +758,7 @@ static bool try_trivial_merge(instruction_t *a, instruction_t *b)
 		asrc->immidiate += bsrc->immidiate;
 		a->commit_flags |= b->commit_flags;
 		a->host_flags |= b->host_flags;
+		a->opt_flags &= (u16)~(JIT_OFLAG_INCDEC32 | JIT_OFLAG_DEC32_BPL);
 
 		b->flags |= JIT_IFLAG_DONT_ASSEMBLE;
 
@@ -795,6 +815,806 @@ static bool can_feed_branch_in_host(const instruction_t *w, u8 flag)
 	}
 
 	return true;
+}
+
+static bool is_direct_no_wrap_mem(const instruction_t *q, bool is_write)
+{
+	if(!q->org_op)
+	{
+		return false;
+	}
+	const oper_t oper = q->org_op->oper;
+	if(oper_imm == oper)
+	{
+		return !is_write;
+	}
+	if((oper_ind_x == oper) || (oper_ind_y == oper))
+	{
+		return false;
+	}
+	const u16 addr = (il_oper_mem == q->operand[0].type) ? q->operand[0].addr : q->operand[1].addr;
+	if((oper_zpg == oper) || (oper_zpg_x == oper) || (oper_zpg_y == oper))
+	{
+		return addr < 0x100;
+	}
+	if(oper_abs == oper)
+	{
+		const page_info_t *pg = pnes->page_table + pnes_page_idx(addr);
+		if(is_write ? (pg->flags & PAGE_FLAG_IO_WRITE) : (pg->flags & PAGE_FLAG_IO_READ))
+		{
+			return false;
+		}
+		return NULL != pg->data;
+	}
+	if((oper_abs_x == oper) || (oper_abs_y == oper))
+	{
+		if(q->opt_flags & JIT_OFLAG_CONST_IDX)
+		{
+			const u16 eff = (u16)(addr + q->const_idx);
+			const page_info_t *pg = pnes->page_table + pnes_page_idx(eff);
+			if(is_write ? (pg->flags & PAGE_FLAG_IO_WRITE) : (pg->flags & PAGE_FLAG_IO_READ))
+			{
+				return false;
+			}
+			return NULL != pg->data;
+		}
+		if(addr < 0x2000)
+		{
+			return (0 != (q->opt_flags & JIT_OFLAG_NO_RAM_WRAP)) || (((addr & 0x7FF) + 0xFF) <= 0x7FF);
+		}
+		const page_info_t *pg = pnes->page_table + pnes_page_idx(addr);
+		if(is_write ? (pg->flags & PAGE_FLAG_IO_WRITE) : (pg->flags & PAGE_FLAG_IO_READ))
+		{
+			return false;
+		}
+		const u32 last = (u32)addr + 0xFF;
+		if(last > 0xFFFF)
+		{
+			return false;
+		}
+		const page_info_t *pg2 = pnes->page_table + pnes_page_idx(last);
+		if((pg2 != pg) && (!pg2->data || (is_write ? (pg2->flags & PAGE_FLAG_IO_WRITE) : (pg2->flags & PAGE_FLAG_IO_READ)) || (pg2->data != (pg->data + PAGE_SIZE))))
+		{
+			return false;
+		}
+		return NULL != pg->data;
+	}
+	return false;
+}
+
+static bool can_feed_in_host(const instruction_t *w, u8 flag)
+{
+	if(w->flags & JIT_IFLAG_DONT_ASSEMBLE)
+	{
+		return false;
+	}
+	if((op_bit == w->operation) && w->host_flags && (w->host_flags != flag))
+	{
+		return false;
+	}
+	if((flag & (PNES_FLAG_N | PNES_FLAG_Z)) && (w->host_flags & PNES_FLAG_C)
+	&& ((op_load == w->operation) || (op_pop == w->operation) || (op_rol == w->operation) || (op_ror == w->operation)
+		|| ((op_store == w->operation) && (il_oper_mem != w->operand[0].type))))
+	{
+		return false;
+	}
+	if((PNES_FLAG_C == flag) && ((op_cflag == w->operation) || (op_sflag == w->operation))
+	&& (il_oper_flag_c == w->operand[0].type))
+	{
+		return true;
+	}
+	if((PNES_FLAG_C == flag) && ((op_rol == w->operation) || (op_ror == w->operation)))
+	{
+		if(((w->commit_flags | w->host_flags) & (PNES_FLAG_N | PNES_FLAG_Z))
+		|| ((il_oper_mem == w->operand[0].type) && (w->operand[0].addr >= 0x2000))
+		|| !w->org_op || (oper_ind_x == w->org_op->oper) || (oper_ind_y == w->org_op->oper))
+		{
+			return false;
+		}
+		return true;
+	}
+	return can_feed_branch_in_host(w, flag);
+}
+
+static bool preserves_host_flag(const instruction_t *q, u8 flag, s32 target_q, u32 idx_q, u8 host_read_q, u8 is_tgt_q)
+{
+	if(is_tgt_q || jit_page_cross_site(q))
+	{
+		return false;
+	}
+	if(q->flags & JIT_IFLAG_DONT_ASSEMBLE)
+	{
+		return true;
+	}
+	switch(q->operation)
+	{
+		case op_nop:
+		case op_cycles:
+		case op_drop:
+			return true;
+		case op_jcc:
+			// Only walk past a forward branch that itself reads host flags (no cmp emitted).
+			return (0 != host_read_q) && (target_q > (s32)idx_q);
+		case op_cflag:
+		case op_sflag:
+			if(il_oper_flag_c == q->operand[0].type)
+			{
+				return (0 == (flag & PNES_FLAG_C));
+			}
+			return true;
+		case op_store:
+			if(il_oper_mem == q->operand[0].type)
+			{
+				return is_direct_no_wrap_mem(q, true);
+			}
+			if(q->org_op && (mnem_txs == q->org_op->mnem))
+			{
+				return true;
+			}
+			return (PNES_FLAG_C == flag) && (0 == ((q->commit_flags | q->host_flags) & (PNES_FLAG_N | PNES_FLAG_Z)));
+		case op_load:
+			return (PNES_FLAG_C == flag) && (0 == ((q->commit_flags | q->host_flags) & (PNES_FLAG_N | PNES_FLAG_Z)))
+				&& is_direct_no_wrap_mem(q, false);
+		case op_push:
+			return (PNES_FLAG_C == flag) && (il_oper_a == q->operand[1].type);
+		case op_pop:
+			return (PNES_FLAG_C == flag) && (il_oper_a == q->operand[0].type)
+				&& (0 == ((q->commit_flags | q->host_flags) & (PNES_FLAG_N | PNES_FLAG_Z)));
+		case op_add:
+			return (PNES_FLAG_C == flag) && (il_oper_imm == q->operand[1].type)
+				&& ((1 == q->operand[1].immidiate) || (0xFF == q->operand[1].immidiate))
+				&& ((il_oper_mem != q->operand[0].type) || is_direct_no_wrap_mem(q, true));
+		default:
+			return false;
+	}
+}
+
+static bool consumer_preserves_c_before_load(const instruction_t *p)
+{
+	if(!p->org_op || jit_page_cross_site(p))
+	{
+		return false;
+	}
+	if(oper_acc == p->org_op->oper)
+	{
+		return true;
+	}
+	const bool is_write = (op_rol == p->operation) || (op_ror == p->operation);
+	return is_direct_no_wrap_mem(p, is_write);
+}
+
+static void run_flag_liveness(block_t *b, const s32 *target, const u8 *host_read, u8 live_out, u8 *live_in, u8 *need_in)
+{
+	const u32 n = b->num_instr;
+	memset(live_in, 0, n);
+	memset(need_in, 0, n);
+
+	bool changed;
+	do
+	{
+		u8 live = live_out;
+		u8 need = live_out;
+		changed = false;
+
+		for(s32 i = (s32)n - 1; i >= 0; --i)
+		{
+			instruction_t *it = b->instr + i;
+
+			if(target[i] >= 0)
+			{
+				live |= live_in[target[i]];
+				need |= need_in[target[i]];
+			}
+
+			if(it->org_op)
+			{
+				u8 w = it->org_op->wflags & FLAGS_NVZC;
+				u8 r = it->org_op->rflags & FLAGS_NVZC;
+
+				if(it->flags & (JIT_IFLAG_KNOWN_C0 | JIT_IFLAG_KNOWN_C1))
+				{
+					r &= ~PNES_FLAG_C;
+				}
+
+				it->commit_flags = w & need;
+
+				live = (live & ~w) | r;
+				need &= ~w;
+				if(!host_read[i])
+				{
+					need |= r;
+				}
+			}
+
+			if(it->flags & JIT_IFLAG_LOOP_HEAD)
+			{
+				need |= live;
+			}
+			// Hoisted loop with loop-carried host C: inside the loop C stays in host CF (loaded once before head).
+			if((it->opt_flags & JIT_OFLAG_LOOP_HOST_C) && (live & PNES_FLAG_C))
+			{
+				need |= PNES_FLAG_C;
+			}
+			if(pnes->jit_exact_timing && (op_ccycles == it->operation))
+			{
+				live |= FLAGS_NVZC;
+				need |= FLAGS_NVZC;
+			}
+
+			if((live_in[i] != live) || (need_in[i] != need))
+			{
+				live_in[i] = live;
+				need_in[i] = need;
+				changed = true;
+			}
+		}
+	}
+	while(changed);
+}
+
+typedef struct reg_range
+{
+	u8 lo;
+	u8 hi;
+}
+reg_range_t;
+
+static pnes_inline bool range_empty(reg_range_t r)
+{
+	return r.lo > r.hi;
+}
+
+static pnes_inline bool range_const(reg_range_t r)
+{
+	return r.lo == r.hi;
+}
+
+static pnes_inline reg_range_t range_join(reg_range_t a, reg_range_t b)
+{
+	if(range_empty(a)) return b;
+	if(range_empty(b)) return a;
+	reg_range_t out;
+	out.lo = (a.lo < b.lo) ? a.lo : b.lo;
+	out.hi = (a.hi > b.hi) ? a.hi : b.hi;
+	return out;
+}
+
+static pnes_inline int gpr_slot(il_oper_type_t t)
+{
+	if(il_oper_a == t) return 0;
+	if(il_oper_x == t) return 1;
+	if(il_oper_y == t) return 2;
+	return -1;
+}
+
+static void analyze_ranges(block_t *b, const s32 *target, const u8 *is_tgt, const u8 *is_loop)
+{
+	const u32 n = b->num_instr;
+	reg_range_t (*in_r)[3] = malloc(n * sizeof(*in_r));
+	reg_range_t (*exit_r)[3] = malloc(n * sizeof(*exit_r));
+	u8 *has_exit_r = calloc(n, 1);
+	if(!in_r || !exit_r || !has_exit_r)
+	{
+		pnes_fatal("Out of mem (ranges)\n");
+	}
+	for(u32 i = 0; i < n; ++i)
+	{
+		for(int r = 0; r < 3; ++r)
+		{
+			in_r[i][r].lo = 255;
+			in_r[i][r].hi = 0;
+			exit_r[i][r].lo = 0;
+			exit_r[i][r].hi = 255;
+		}
+	}
+
+	reg_range_t cur[3] = { {0, 255}, {0, 255}, {0, 255} };
+
+	for(u32 i = 0; i < n; ++i)
+	{
+		instruction_t *it = b->instr + i;
+
+		if(is_tgt[i] || is_loop[i])
+		{
+			reg_range_t entry[3];
+			for(int r = 0; r < 3; ++r)
+			{
+				entry[r] = range_join(cur[r], in_r[i][r]);
+			}
+
+			if(is_loop[i])
+			{
+				// Find unique back-edge to i; conservatively widen any register not proven bounded.
+				s32 back = -1;
+				u32 num_back = 0;
+				bool has_fwd_in_loop = false;
+				for(u32 j = i; j < n; ++j)
+				{
+					if(target[j] == (s32)i)
+					{
+						back = (s32)j;
+						++num_back;
+					}
+				}
+
+				for(int r = 0; r < 3; ++r)
+				{
+					cur[r].lo = 0;
+					cur[r].hi = 255;
+				}
+
+				if((1 == num_back) && (back > (s32)i))
+				{
+					u32 inc_cnt[3] = {0, 0, 0};
+					u32 dec_cnt[3] = {0, 0, 0};
+					bool bad_mod[3] = {false, false, false};
+
+					for(u32 k = i; k < (u32)back; ++k)
+					{
+						const instruction_t *q = b->instr + k;
+						if((op_jcc == q->operation) && (target[k] > (s32)k))
+						{
+							has_fwd_in_loop = true;
+						}
+						if((op_jcc == q->operation) && (target[k] <= (s32)k) && (target[k] != (s32)i))
+						{
+							bad_mod[0] = bad_mod[1] = bad_mod[2] = true;
+						}
+						const int ds = gpr_slot(q->operand[0].type);
+						if(ds >= 0)
+						{
+							if((op_add == q->operation) && (il_oper_imm == q->operand[1].type) && (1 == q->operand[1].immidiate))
+							{
+								inc_cnt[ds]++;
+							}
+							else if((op_add == q->operation) && (il_oper_imm == q->operand[1].type) && (0xFF == q->operand[1].immidiate))
+							{
+								dec_cnt[ds]++;
+							}
+							else if((op_cmp != q->operation) && (op_bit != q->operation))
+							{
+								bad_mod[ds] = true;
+							}
+						}
+					}
+
+					// Registers never modified in the loop keep their entry range.
+					for(int r = 0; r < 3; ++r)
+					{
+						if(!bad_mod[r] && (0 == inc_cnt[r]) && (0 == dec_cnt[r]))
+						{
+							cur[r] = entry[r];
+						}
+					}
+
+					// Inspect loop back-edge condition (walk back past op_cycles/op_nop/op_drop).
+					s32 w = back - 1;
+					while((w > (s32)i) && ((op_cycles == b->instr[w].operation) || (op_nop == b->instr[w].operation) || (op_drop == b->instr[w].operation)))
+					{
+						--w;
+					}
+					const instruction_t *jcc = b->instr + back;
+					const instruction_t *cond = (w >= (s32)i) ? (b->instr + w) : NULL;
+					u32 max_iters = 0;
+					int ctrl_reg = -1;
+
+					if(cond && jcc->org_op && !(jcc->flags & JIT_IFLAG_BRANCH_TARGET))
+					{
+						const int cs = gpr_slot(cond->operand[0].type);
+						if((cs >= 1) && !bad_mod[cs])
+						{
+							if((mnem_bpl == jcc->org_op->mnem) && (op_add == cond->operation)
+							&& (il_oper_imm == cond->operand[1].type) && (0xFF == cond->operand[1].immidiate)
+							&& (1 == dec_cnt[cs]) && (0 == inc_cnt[cs]) && (entry[cs].hi <= 0x7F))
+							{
+								cur[cs].lo = 0;
+								cur[cs].hi = entry[cs].hi;
+								ctrl_reg = cs;
+								max_iters = (u32)entry[cs].hi + 1;
+							}
+							else if((mnem_bne == jcc->org_op->mnem) && (op_add == cond->operation)
+							&& (il_oper_imm == cond->operand[1].type) && (0xFF == cond->operand[1].immidiate)
+							&& (1 == dec_cnt[cs]) && (0 == inc_cnt[cs]) && (entry[cs].lo >= 1))
+							{
+								cur[cs].lo = 1;
+								cur[cs].hi = entry[cs].hi;
+								ctrl_reg = cs;
+								max_iters = (u32)entry[cs].hi;
+							}
+							else if((mnem_bcc == jcc->org_op->mnem) && (op_cmp == cond->operation)
+							&& (il_oper_imm == cond->operand[1].type)
+							&& (1 == inc_cnt[cs]) && (0 == dec_cnt[cs]) && (entry[cs].hi < cond->operand[1].immidiate))
+							{
+								cur[cs].lo = entry[cs].lo;
+								cur[cs].hi = (u8)(cond->operand[1].immidiate - 1);
+								ctrl_reg = cs;
+								max_iters = (u32)cond->operand[1].immidiate - (u32)entry[cs].lo;
+							}
+						}
+					}
+
+					// Bound auxiliary index registers stepped in lockstep when the loop has no internal branches.
+					if((max_iters > 0) && !has_fwd_in_loop)
+					{
+						for(int r = 1; r <= 2; ++r)
+						{
+							if((r == ctrl_reg) || bad_mod[r])
+							{
+								continue;
+							}
+							if((1 == inc_cnt[r]) && (0 == dec_cnt[r]) && (((u32)entry[r].hi + (max_iters - 1)) <= 255))
+							{
+								cur[r].lo = entry[r].lo;
+								cur[r].hi = (u8)(entry[r].hi + (max_iters - 1));
+							}
+							else if((1 == dec_cnt[r]) && (0 == inc_cnt[r]) && ((u32)entry[r].lo >= (max_iters - 1)))
+							{
+								cur[r].lo = (u8)(entry[r].lo - (max_iters - 1));
+								cur[r].hi = entry[r].hi;
+							}
+						}
+
+						// Record exact fallthrough ranges after the loop back-edge.
+						has_exit_r[back] = 1;
+						for(int r = 0; r < 3; ++r)
+						{
+							if(!bad_mod[r] && (0 == inc_cnt[r]) && (0 == dec_cnt[r]))
+							{
+								exit_r[back][r] = entry[r];
+							}
+							else
+							{
+								exit_r[back][r].lo = 0;
+								exit_r[back][r].hi = 255;
+							}
+						}
+						if(ctrl_reg >= 1)
+						{
+							u8 end_v = 0;
+							if(mnem_bpl == jcc->org_op->mnem) end_v = 0xFF;
+							else if(mnem_bne == jcc->org_op->mnem) end_v = 0x00;
+							else if(mnem_bcc == jcc->org_op->mnem) end_v = cond->operand[1].immidiate;
+							exit_r[back][ctrl_reg].lo = exit_r[back][ctrl_reg].hi = end_v;
+
+							// If ctrl_reg entered as an exact constant, the iteration count is exact too.
+							if(range_const(entry[ctrl_reg]))
+							{
+								for(int r = 1; r <= 2; ++r)
+								{
+									if((r == ctrl_reg) || bad_mod[r] || !range_const(entry[r]))
+									{
+										continue;
+									}
+									if((1 == inc_cnt[r]) && (0 == dec_cnt[r]))
+									{
+										u8 v = (u8)(entry[r].lo + max_iters);
+										exit_r[back][r].lo = exit_r[back][r].hi = v;
+									}
+									else if((1 == dec_cnt[r]) && (0 == inc_cnt[r]))
+									{
+										u8 v = (u8)(entry[r].lo - max_iters);
+										exit_r[back][r].lo = exit_r[back][r].hi = v;
+									}
+								}
+							}
+						}
+					}
+
+					// Mark small bounded loops eligible for interrupt-check hoisting (fast JIT only).
+					if(!pnes->jit_exact_timing && (max_iters > 0) && (max_iters <= 256)
+					&& (op_ccycles == it->operation))
+					{
+						bool hoist_ok = true;
+						u32 iter_clocks = 0;
+						for(u32 k = i; k <= (u32)back; ++k)
+						{
+							const instruction_t *q = b->instr + k;
+							if((k > i) && (op_ccycles == q->operation)) { hoist_ok = false; break; }
+							if((op_ccycles == q->operation) || (op_cycles == q->operation))
+							{
+								if((s32)q->operand[0].value > 0)
+								{
+									iter_clocks += PNES_CPU_TO_MASTER(q->operand[0].value);
+								}
+								continue;
+							}
+							if((op_jcc == q->operation) && (k < (u32)back))
+							{
+								// Forward branch inside loop must stay strictly inside [i..w] so ctrl step always runs.
+								if((target[k] <= (s32)k) || (target[k] > w))
+								{
+									hoist_ok = false;
+									break;
+								}
+							}
+							if((op_ret == q->operation) || (op_jmpend == q->operation)
+							|| (op_ccend == q->operation) || (op_inf == q->operation)
+							|| ((op_push == q->operation) && (il_oper_a != q->operand[1].type))
+							|| ((op_pop == q->operation) && (il_oper_a != q->operand[0].type)))
+							{
+								hoist_ok = false;
+								break;
+							}
+							if((il_oper_mem == q->operand[0].type) || (il_oper_mem == q->operand[1].type))
+							{
+								const u16 addr = (il_oper_mem == q->operand[0].type) ? q->operand[0].addr : q->operand[1].addr;
+								if(!q->org_op || (oper_ind_x == q->org_op->oper) || (oper_ind_y == q->org_op->oper))
+								{
+									hoist_ok = false;
+									break;
+								}
+								const page_info_t *pg = pnes->page_table + pnes_page_idx(addr);
+								if(pg->flags & (PAGE_FLAG_IO_READ | PAGE_FLAG_IO_WRITE))
+								{
+#ifndef PNES_STATS
+									const bool pad_read = (il_oper_mem == q->operand[1].type) && io_is_standard_read(pg)
+										&& (((oper_abs == q->org_op->oper) && ((0x4016 == addr) || (0x4017 == addr)))
+										|| (((oper_abs_x == q->org_op->oper) || (oper_abs_y == q->org_op->oper)) && (0x4016 == addr)));
+									if(!pad_read)
+#endif
+									{
+										hoist_ok = false;
+										break;
+									}
+								}
+								else if((addr >= 0x2000) && (addr < 0x6000))
+								{
+									hoist_ok = false;
+									break;
+								}
+							}
+						}
+						if(hoist_ok && (iter_clocks > 0) && ((u64)iter_clocks * max_iters < 0x100000ULL))
+						{
+							it->opt_flags |= JIT_OFLAG_HOIST_LOOP;
+							it->loop_max_clocks = iter_clocks * max_iters;
+							it->loop_back = (u16)back;
+						}
+					}
+				}
+			}
+			else
+			{
+				for(int r = 0; r < 3; ++r)
+				{
+					cur[r] = entry[r];
+				}
+			}
+		}
+
+		// Annotate instruction from cur[] BEFORE applying its effect.
+		if(it->org_op && !(it->flags & JIT_IFLAG_DONT_ASSEMBLE))
+		{
+			const oper_t oper = it->org_op->oper;
+			if((oper_zpg_x == oper) || (oper_zpg_y == oper) || (oper_abs_x == oper) || (oper_abs_y == oper))
+			{
+				const int is = ((oper_zpg_x == oper) || (oper_abs_x == oper)) ? 1 : 2;
+				const u16 addr = (il_oper_mem == it->operand[0].type) ? it->operand[0].addr : it->operand[1].addr;
+
+				if(range_const(cur[is]))
+				{
+					it->opt_flags |= JIT_OFLAG_CONST_IDX;
+					it->const_idx = cur[is].lo;
+					if(((oper_abs_x == oper) || (oper_abs_y == oper)) && (addr < 0x2000)
+					&& (((addr & 0x7FF) + cur[is].lo) <= 0x7FF))
+					{
+						it->opt_flags |= JIT_OFLAG_NO_RAM_WRAP;
+					}
+				}
+				else if(((oper_abs_x == oper) || (oper_abs_y == oper)) && (addr < 0x2000)
+				&& (((addr & 0x7FF) + cur[is].hi) <= 0x7FF))
+				{
+					it->opt_flags |= JIT_OFLAG_NO_RAM_WRAP;
+				}
+			}
+
+			if(op_store == it->operation)
+			{
+				const int ss = gpr_slot(it->operand[1].type);
+				if((ss >= 0) && range_const(cur[ss]))
+				{
+					it->opt_flags |= JIT_OFLAG_CONST_SRC;
+					it->const_src = cur[ss].lo;
+				}
+			}
+
+			if((op_add == it->operation) && (il_oper_imm == it->operand[1].type))
+			{
+				const int ds_add = gpr_slot(it->operand[0].type);
+				if(ds_add >= 1)
+				{
+					const u8 imm = it->operand[1].immidiate;
+					if((1 == imm) && (cur[ds_add].hi <= 0x7E))
+					{
+						it->opt_flags |= JIT_OFLAG_INCDEC32;
+					}
+					else if(0xFF == imm)
+					{
+						if((cur[ds_add].lo >= 1) && (cur[ds_add].hi <= 0x80))
+						{
+							it->opt_flags |= JIT_OFLAG_INCDEC32;
+						}
+						else if((cur[ds_add].hi <= 0x7F) && ((i + 1) < n)
+						&& (op_jcc == b->instr[i + 1].operation) && b->instr[i + 1].org_op
+						&& (mnem_bpl == b->instr[i + 1].org_op->mnem)
+						&& !is_tgt[i + 1] && !is_loop[i + 1]
+						&& !(b->instr[i + 1].flags & JIT_IFLAG_BRANCH_TARGET)
+						&& (target[i + 1] <= (s32)(i + 1)))
+						{
+							it->opt_flags |= JIT_OFLAG_DEC32_BPL;
+						}
+					}
+				}
+			}
+		}
+
+		// Propagate forward branch ranges.
+		if((op_jcc == it->operation) && (target[i] > (s32)i))
+		{
+			const u32 t = (u32)target[i];
+			for(int r = 0; r < 3; ++r)
+			{
+				in_r[t][r] = range_join(in_r[t][r], cur[r]);
+			}
+		}
+		if(has_exit_r[i])
+		{
+			for(int r = 0; r < 3; ++r)
+			{
+				cur[r] = exit_r[i][r];
+			}
+			continue;
+		}
+
+		// Update cur[] after instruction i.
+		if(it->flags & JIT_IFLAG_DONT_ASSEMBLE)
+		{
+			continue;
+		}
+		const int ds = gpr_slot(it->operand[0].type);
+		switch(it->operation)
+		{
+			case op_load:
+				if(ds >= 0)
+				{
+					if(il_oper_imm == it->operand[1].type)
+					{
+						cur[ds].lo = cur[ds].hi = it->operand[1].immidiate;
+					}
+					else
+					{
+						cur[ds].lo = 0;
+						cur[ds].hi = 255;
+					}
+				}
+				break;
+			case op_store:
+				if(ds >= 0)
+				{
+					const int ss = gpr_slot(it->operand[1].type);
+					if(ss >= 0)
+					{
+						cur[ds] = cur[ss];
+					}
+					else
+					{
+						cur[ds].lo = 0;
+						cur[ds].hi = 255;
+					}
+				}
+				break;
+			case op_add:
+				if((ds >= 0) && (il_oper_imm == it->operand[1].type))
+				{
+					const u8 imm = it->operand[1].immidiate;
+					if(range_const(cur[ds]))
+					{
+						const u8 v = (u8)(cur[ds].lo + imm);
+						cur[ds].lo = cur[ds].hi = v;
+					}
+					else if((imm < 0x80) && (((u32)cur[ds].hi + imm) <= 255))
+					{
+						cur[ds].lo = (u8)(cur[ds].lo + imm);
+						cur[ds].hi = (u8)(cur[ds].hi + imm);
+					}
+					else if((imm >= 0x80) && (cur[ds].lo >= (u8)(0 - imm)))
+					{
+						const u8 sub = (u8)(0 - imm);
+						cur[ds].lo = (u8)(cur[ds].lo - sub);
+						cur[ds].hi = (u8)(cur[ds].hi - sub);
+					}
+					else
+					{
+						cur[ds].lo = 0;
+						cur[ds].hi = 255;
+					}
+				}
+				else if(ds >= 0)
+				{
+					cur[ds].lo = 0;
+					cur[ds].hi = 255;
+				}
+				break;
+			case op_and:
+				if((ds >= 0) && (il_oper_imm == it->operand[1].type))
+				{
+					const u8 imm = it->operand[1].immidiate;
+					if(range_const(cur[ds]))
+					{
+						cur[ds].lo = cur[ds].hi = (u8)(cur[ds].lo & imm);
+					}
+					else
+					{
+						cur[ds].lo = 0;
+						if(imm < cur[ds].hi) cur[ds].hi = imm;
+					}
+				}
+				else if(ds >= 0)
+				{
+					cur[ds].lo = 0;
+					cur[ds].hi = 255;
+				}
+				break;
+			case op_lsr:
+				if((ds >= 0) && (il_oper_imm == it->operand[1].type))
+				{
+					const u8 sh = it->operand[1].immidiate;
+					cur[ds].lo = (sh < 8) ? (u8)(cur[ds].lo >> sh) : 0;
+					cur[ds].hi = (sh < 8) ? (u8)(cur[ds].hi >> sh) : 0;
+				}
+				else if(ds >= 0)
+				{
+					cur[ds].lo = 0;
+					cur[ds].hi = 255;
+				}
+				break;
+			case op_asl:
+				if((ds >= 0) && (il_oper_imm == it->operand[1].type))
+				{
+					const u8 sh = it->operand[1].immidiate;
+					if(range_const(cur[ds]))
+					{
+						const u8 v = (sh < 8) ? (u8)(cur[ds].lo << sh) : 0;
+						cur[ds].lo = cur[ds].hi = v;
+					}
+					else if((sh < 8) && (((u32)cur[ds].hi << sh) <= 255))
+					{
+						cur[ds].lo = (u8)(cur[ds].lo << sh);
+						cur[ds].hi = (u8)(cur[ds].hi << sh);
+					}
+					else
+					{
+						cur[ds].lo = 0;
+						cur[ds].hi = 255;
+					}
+				}
+				else if(ds >= 0)
+				{
+					cur[ds].lo = 0;
+					cur[ds].hi = 255;
+				}
+				break;
+			case op_adc:
+			case op_sbc:
+			case op_or:
+			case op_xor:
+			case op_rol:
+			case op_ror:
+			case op_pop:
+				if(ds >= 0)
+				{
+					cur[ds].lo = 0;
+					cur[ds].hi = 255;
+				}
+				break;
+			default:
+				break;
+		}
+	}
+
+	free(in_r);
+	free(exit_r);
+	free(has_exit_r);
 }
 
 #define JIT_NO_GRAPH_CTX 0xFFFF
@@ -883,8 +1703,10 @@ static void optimize_block(block_t *b, const graph_t *g, u16 gctx)
 	u8 *need_in = calloc(n, 1);
 	s32 *target = malloc(n * sizeof(*target));
 	u8 *host_read = calloc(n, 1);
+	u8 *is_tgt = calloc(n, 1);
+	u8 *is_loop = calloc(n, 1);
 
-	if(!live_in || !need_in || !target || !host_read)
+	if(!live_in || !need_in || !target || !host_read || !is_tgt || !is_loop)
 	{
 		pnes_fatal("Out of mem (flag liveness)\n");
 	}
@@ -904,6 +1726,14 @@ static void optimize_block(block_t *b, const graph_t *g, u16 gctx)
 			if((b->instr[t].org_addr == it->operand[0].addr) && (b->instr[t].ctx == it->ctx))
 			{
 				target[i] = (s32)t;
+				if(t <= i)
+				{
+					is_loop[t] = 1;
+				}
+				else
+				{
+					is_tgt[t] = 1;
+				}
 				break;
 			}
 		}
@@ -923,7 +1753,7 @@ static void optimize_block(block_t *b, const graph_t *g, u16 gctx)
 			host_read[i] = 1;
 			for(instruction_t *k = w; k < it; ++k)
 			{
-				k->host_flags = r;
+				k->host_flags |= r;
 			}
 		}
 	}
@@ -931,74 +1761,137 @@ static void optimize_block(block_t *b, const graph_t *g, u16 gctx)
 	// Exact timing stores every flag: an NMI pushes them.
 	const u8 live_out = pnes->jit_exact_timing ? FLAGS_NVZC : block_live_out(b, g, gctx);
 
-	bool changed;
-	do
+	analyze_ranges(b, target, is_tgt, is_loop);
+
+	run_flag_liveness(b, target, host_read, live_out, live_in, need_in);
+
+	// Second pass: propagate host flags (N/Z/C) across flag-preserving instructions and into ADC/SBC/ROL/ROR.
+	bool host_added = false;
+	for(u32 i = 1; i < n; ++i)
 	{
-		u8 live = live_out;
-		u8 need = live_out;
-		changed = false;
-
-		for(s32 i = (s32)n - 1; i >= 0; --i)
+		it = b->instr + i;
+		if(host_read[i] || !it->org_op || is_tgt[i] || is_loop[i] || (it->flags & JIT_IFLAG_BRANCH_TARGET))
 		{
-			it = b->instr + i;
+			continue;
+		}
 
-			if(target[i] >= 0)
+		u8 r = 0;
+		if((op_jcc == it->operation) || (op_ccend == it->operation))
+		{
+			r = it->org_op->rflags & (PNES_FLAG_N | PNES_FLAG_Z | PNES_FLAG_C);
+		}
+		else if(((op_adc == it->operation) || (op_sbc == it->operation)
+			|| (op_rol == it->operation) || (op_ror == it->operation))
+			&& !(it->flags & (JIT_IFLAG_KNOWN_C0 | JIT_IFLAG_KNOWN_C1))
+			&& consumer_preserves_c_before_load(it))
+		{
+			r = PNES_FLAG_C;
+		}
+
+		if(!r)
+		{
+			continue;
+		}
+
+		s32 w = (s32)i - 1;
+		while((w > 0) && preserves_host_flag(b->instr + w, r, target[w], (u32)w, host_read[w], (u8)(is_tgt[w] | is_loop[w])))
+		{
+			--w;
+		}
+
+		if((w >= 0) && can_feed_in_host(b->instr + w, r))
+		{
+			host_read[i] = 1;
+			host_added = true;
+			for(s32 k = w; k < (s32)i; ++k)
 			{
-				live |= live_in[target[i]];
-				need |= need_in[target[i]];
-			}
-
-			if(it->org_op)
-			{
-				u8 w = it->org_op->wflags & FLAGS_NVZC;
-				u8 r = it->org_op->rflags & FLAGS_NVZC;
-
-				if(it->flags & (JIT_IFLAG_KNOWN_C0 | JIT_IFLAG_KNOWN_C1))
-				{
-					r &= ~PNES_FLAG_C;
-				}
-
-				it->commit_flags = w & need;
-
-				live = (live & ~w) | r;
-				need &= ~w;
-				if(!host_read[i])
-				{
-					need |= r;
-				}
-			}
-
-			if(it->flags & JIT_IFLAG_LOOP_HEAD)
-			{
-				need |= live;
-			}
-			if(pnes->jit_exact_timing && (op_ccycles == it->operation))
-			{
-				live |= FLAGS_NVZC;
-				need |= FLAGS_NVZC;
-			}
-
-			if((live_in[i] != live) || (need_in[i] != need))
-			{
-				live_in[i] = live;
-				need_in[i] = need;
-				changed = true;
+				b->instr[k].host_flags |= r;
 			}
 		}
 	}
-	while(changed);
+
+	if(host_added)
+	{
+		run_flag_liveness(b, target, host_read, live_out, live_in, need_in);
+	}
+
+	// Third pass: for hoisted loops with a single carry-transforming op (ADC/SBC/ROL/ROR)
+	// and all other instructions preserving host CF, keep C in host CF across iterations.
+	for(u32 h = 0; h < n; ++h)
+	{
+		if(!(b->instr[h].opt_flags & JIT_OFLAG_HOIST_LOOP))
+		{
+			continue;
+		}
+		const u32 back = b->instr[h].loop_back;
+		s32 c_idx = -1;
+		bool ok = true;
+		for(u32 k = h + 1; k <= back; ++k)
+		{
+			const instruction_t *q = b->instr + k;
+			if((op_jcc == q->operation) && (k < back))
+			{
+				ok = false;
+				break;
+			}
+			if(k == back)
+			{
+				// Back-edge branch must be in-host and not clobber CF.
+				if(!host_read[k])
+				{
+					ok = false;
+				}
+				break;
+			}
+			if((op_adc == q->operation) || (op_sbc == q->operation)
+			|| (op_rol == q->operation) || (op_ror == q->operation))
+			{
+				if((c_idx >= 0) || !consumer_preserves_c_before_load(q) || !can_feed_in_host(q, PNES_FLAG_C))
+				{
+					ok = false;
+					break;
+				}
+				c_idx = (s32)k;
+				continue;
+			}
+			if(!preserves_host_flag(q, PNES_FLAG_C, target[k], k, host_read[k], (u8)(is_tgt[k] | is_loop[k])))
+			{
+				ok = false;
+				break;
+			}
+		}
+		if(ok && (c_idx >= 0))
+		{
+			instruction_t *cop = b->instr + c_idx;
+			const bool live_after = ((back + 1) < n) ? (0 != (live_in[back + 1] & PNES_FLAG_C)) : (0 != (live_out & PNES_FLAG_C));
+			b->instr[h].opt_flags |= JIT_OFLAG_LOOP_HOST_C;
+			if(op_sbc == cop->operation)
+			{
+				b->instr[h].opt_flags |= JIT_OFLAG_LOOP_NOT_C;
+			}
+			if(live_after)
+			{
+				b->instr[h].opt_flags |= JIT_OFLAG_LOOP_COMMIT_C;
+			}
+			// Suppress per-iteration C commit inside the hot loop (committed once on exit if live_after).
+			cop->commit_flags &= (u8)~PNES_FLAG_C;
+			for(u32 k = h; k <= back; ++k)
+			{
+				b->instr[k].host_flags |= PNES_FLAG_C;
+			}
+		}
+	}
 
 	free(live_in);
 	free(need_in);
-	free(target);
 	free(host_read);
 
-	// A clc / sec that only the add / sub after it reads, which knows it: no code.
-	for(u32 i = 0; (i + 1) < n; ++i)
+	// A clc / sec that nothing reads (neither memory nor host carry): no code.
+	for(u32 i = 0; i < n; ++i)
 	{
 		it = b->instr + i;
 		if(((op_cflag == it->operation) || (op_sflag == it->operation)) && (il_oper_flag_c == it->operand[0].type)
-		&& !(it->commit_flags & PNES_FLAG_C) && ((it + 1)->flags & (JIT_IFLAG_KNOWN_C0 | JIT_IFLAG_KNOWN_C1)))
+		&& !(it->commit_flags & PNES_FLAG_C) && !(it->host_flags & PNES_FLAG_C))
 		{
 			it->flags |= JIT_IFLAG_DONT_ASSEMBLE;
 		}
@@ -1018,13 +1911,556 @@ static void optimize_block(block_t *b, const graph_t *g, u16 gctx)
 			continue;
 		}
 
-		while(try_trivial_merge(it, next))
+		while((next <= last_inst) && try_trivial_merge(it, next))
 		{
 			next = next + 1;
 		}
 
 		it = next;
 	}
+
+	//
+	// 6502 Superoptimization & Multi-Instruction Peephole Pass
+	//
+
+	// Pass A: Redundant shift-mask, adjacent bitwise immediate folding, and no-op ADC #0.
+	for(u32 i = 0; i < n; ++i)
+	{
+		instruction_t *a = b->instr + i;
+		if(a->flags & (JIT_IFLAG_DONT_ASSEMBLE | JIT_IFLAG_COMPOSITE | JIT_IFLAG_FOLDED))
+		{
+			continue;
+		}
+		if((op_adc == a->operation) && (a->flags & JIT_IFLAG_KNOWN_C0)
+		&& (il_oper_a == a->operand[0].type) && (il_oper_imm == a->operand[1].type) && (0 == a->operand[1].immidiate)
+		&& (0 == (a->commit_flags | a->host_flags)))
+		{
+			a->flags |= JIT_IFLAG_DONT_ASSEMBLE;
+			continue;
+		}
+
+		if((i + 1) >= n)
+		{
+			continue;
+		}
+		instruction_t *c = b->instr + i + 1;
+		if(is_tgt[i + 1] || is_loop[i + 1]
+		|| (c->flags & (JIT_IFLAG_BRANCH_TARGET | JIT_IFLAG_LOOP_HEAD | JIT_IFLAG_DONT_ASSEMBLE | JIT_IFLAG_COMPOSITE | JIT_IFLAG_FOLDED)))
+		{
+			continue;
+		}
+
+		// LSR/ASL A #sh; AND #mask where mask preserves all non-zero bits of the shifted value.
+		if(((op_lsr == a->operation) || (op_asl == a->operation))
+		&& (il_oper_a == a->operand[0].type) && (il_oper_imm == a->operand[1].type)
+		&& (op_and == c->operation) && (il_oper_a == c->operand[0].type) && (il_oper_imm == c->operand[1].type))
+		{
+			const u8 sh = a->operand[1].immidiate;
+			const u8 mask = c->operand[1].immidiate;
+			const u8 live_bits = (sh >= 8) ? 0 : (u8)((op_lsr == a->operation) ? (0xFFu >> sh) : ((0xFFu << sh) & 0xFFu));
+			if((live_bits & mask) == live_bits)
+			{
+				a->commit_flags |= (u8)(c->commit_flags & (PNES_FLAG_N | PNES_FLAG_Z));
+				a->host_flags |= (u8)(c->host_flags & (PNES_FLAG_N | PNES_FLAG_Z));
+				c->flags |= JIT_IFLAG_DONT_ASSEMBLE;
+				continue;
+			}
+		}
+
+		// Adjacent AND/ORA/EOR #m1; AND/ORA/EOR #m2 on A.
+		if((a->operation == c->operation)
+		&& ((op_and == a->operation) || (op_or == a->operation) || (op_xor == a->operation))
+		&& (il_oper_a == a->operand[0].type) && (il_oper_imm == a->operand[1].type)
+		&& (il_oper_a == c->operand[0].type) && (il_oper_imm == c->operand[1].type)
+		&& (0 == (a->commit_flags | a->host_flags)))
+		{
+			if(op_and == a->operation) a->operand[1].immidiate &= c->operand[1].immidiate;
+			else if(op_or == a->operation) a->operand[1].immidiate |= c->operand[1].immidiate;
+			else a->operand[1].immidiate ^= c->operand[1].immidiate;
+			a->commit_flags |= c->commit_flags;
+			a->host_flags |= c->host_flags;
+			c->flags |= JIT_IFLAG_DONT_ASSEMBLE;
+		}
+	}
+
+	// Pass B: Conservative backward register liveness for A (bit 0), X (bit 1), Y (bit 2).
+	{
+		u8 *reg_live_in = calloc(n, 1);
+		u8 *reg_use = calloc(n, 1);
+		u8 *reg_def = calloc(n, 1);
+		if(!reg_live_in || !reg_use || !reg_def)
+		{
+			pnes_fatal("Out of mem (reg liveness)\n");
+		}
+
+		for(u32 i = 0; i < n; ++i)
+		{
+			const instruction_t *q = b->instr + i;
+			if(q->flags & JIT_IFLAG_DONT_ASSEMBLE)
+			{
+				continue;
+			}
+			u8 u = 0;
+			u8 d = 0;
+			bool conservative = false;
+
+			switch(q->operation)
+			{
+				case op_ccycles:
+				case op_ret:
+				case op_jmpend:
+				case op_ccend:
+				case op_inf:
+					conservative = true;
+					break;
+				case op_cycles:
+				case op_nop:
+				case op_cflag:
+				case op_sflag:
+				case op_jcc:
+				case op_drop:
+					break;
+				case op_push:
+					if(il_oper_a == q->operand[1].type) u |= 1;
+					break;
+				case op_pop:
+					if(il_oper_a == q->operand[0].type) d |= 1;
+					break;
+				default:
+				{
+					// Check for potential C-calling IO or indirect memory accesses.
+					const bool has_mem = (il_oper_mem == q->operand[0].type) || (il_oper_mem == q->operand[1].type);
+					if(has_mem)
+					{
+						const bool is_w = (il_oper_mem == q->operand[0].type);
+						if(!is_direct_no_wrap_mem(q, is_w))
+						{
+							bool ok_inline = false;
+#ifndef PNES_STATS
+							if(!is_w && q->org_op)
+							{
+								const u16 addr = q->operand[1].addr;
+								const page_info_t *pg = pnes->page_table + pnes_page_idx(addr);
+								if(io_is_standard_read(pg)
+								&& (((oper_abs == q->org_op->oper) && ((0x4016 == addr) || (0x4017 == addr)))
+								|| (((oper_abs_x == q->org_op->oper) || (oper_abs_y == q->org_op->oper)) && (0x4016 == addr))))
+								{
+									ok_inline = true;
+								}
+							}
+#endif
+							if(!ok_inline)
+							{
+								conservative = true;
+								break;
+							}
+						}
+					}
+
+					if(q->org_op)
+					{
+						const oper_t oper = q->org_op->oper;
+						if((oper_zpg_x == oper) || (oper_abs_x == oper) || (oper_ind_x == oper))
+						{
+							if(!(q->opt_flags & JIT_OFLAG_CONST_IDX)) u |= 2;
+						}
+						else if((oper_zpg_y == oper) || (oper_abs_y == oper) || (oper_ind_y == oper))
+						{
+							if(!(q->opt_flags & JIT_OFLAG_CONST_IDX)) u |= 4;
+						}
+					}
+
+					const int ds = gpr_slot(q->operand[0].type);
+					const int ss = gpr_slot(q->operand[1].type);
+					switch(q->operation)
+					{
+						case op_load:
+							if(ds >= 0) d |= (u8)(1u << ds);
+							break;
+						case op_store:
+							if(il_oper_mem == q->operand[0].type)
+							{
+								const bool uses_const = (0 != (q->opt_flags & JIT_OFLAG_CONST_SRC))
+									&& q->org_op && (oper_ind_x != q->org_op->oper) && (oper_ind_y != q->org_op->oper)
+									&& (q->operand[0].addr < 0x2000);
+								if(!uses_const && (ss >= 0)) u |= (u8)(1u << ss);
+							}
+							else
+							{
+								if(!(q->opt_flags & JIT_OFLAG_CONST_SRC) && (ss >= 0)) u |= (u8)(1u << ss);
+								if(ds >= 0) d |= (u8)(1u << ds);
+							}
+							break;
+						case op_cmp:
+							if(ds >= 0) u |= (u8)(1u << ds);
+							break;
+						case op_add:
+							if(ds >= 0) { u |= (u8)(1u << ds); d |= (u8)(1u << ds); }
+							break;
+						case op_adc:
+						case op_sbc:
+						case op_and:
+						case op_xor:
+						case op_or:
+							u |= 1;
+							d |= 1;
+							break;
+						case op_asl:
+						case op_lsr:
+						case op_rol:
+						case op_ror:
+							if(il_oper_a == q->operand[0].type) { u |= 1; d |= 1; }
+							break;
+						case op_bit:
+							u |= 1;
+							break;
+						default:
+							conservative = true;
+							break;
+					}
+					break;
+				}
+			}
+
+			if(conservative)
+			{
+				reg_use[i] = 7;
+				reg_def[i] = 0;
+			}
+			else
+			{
+				reg_use[i] = u;
+				reg_def[i] = d;
+			}
+		}
+
+		bool changed = true;
+		while(changed)
+		{
+			changed = false;
+			for(s32 i = (s32)n - 1; i >= 0; --i)
+			{
+				const instruction_t *q = b->instr + i;
+				u8 out = 0;
+				if((op_ret == q->operation) || (op_jmpend == q->operation)
+				|| (op_ccend == q->operation) || (op_inf == q->operation))
+				{
+					out = 7;
+				}
+				else
+				{
+					out = ((u32)(i + 1) < n) ? reg_live_in[i + 1] : 7;
+					if((op_jcc == q->operation) && (target[i] >= 0))
+					{
+						out |= reg_live_in[target[i]];
+					}
+				}
+				const u8 in = (u8)(reg_use[i] | (out & ~reg_def[i]));
+				if(in != reg_live_in[i])
+				{
+					reg_live_in[i] = in;
+					changed = true;
+				}
+			}
+		}
+
+		for(u32 i = 0; i < n; ++i)
+		{
+			const instruction_t *q = b->instr + i;
+			u8 out = 0;
+			if((op_ret == q->operation) || (op_jmpend == q->operation)
+			|| (op_ccend == q->operation) || (op_inf == q->operation))
+			{
+				out = 7;
+			}
+			else
+			{
+				out = ((i + 1) < n) ? reg_live_in[i + 1] : 7;
+				if((op_jcc == q->operation) && (target[i] >= 0))
+				{
+					out |= reg_live_in[target[i]];
+				}
+			}
+			b->instr[i].dead_regs = (u8)(7 & ~out);
+		}
+
+		free(reg_live_in);
+		free(reg_use);
+		free(reg_def);
+	}
+
+	// Pass C: Dead-register fusions (RMW, memory bit-test/cmp, flags-only load, load+transfer, dead loads).
+	for(u32 i = 0; i < n; ++i)
+	{
+		instruction_t *a = b->instr + i;
+		if(a->flags & (JIT_IFLAG_DONT_ASSEMBLE | JIT_IFLAG_COMPOSITE | JIT_IFLAG_FOLDED))
+		{
+			continue;
+		}
+		if((op_load == a->operation) && (il_oper_mem == a->operand[1].type)
+		&& is_direct_no_wrap_mem(a, false) && !jit_page_cross_site(a))
+		{
+			const int ds = gpr_slot(a->operand[0].type);
+			const u8 reg_bit = (ds >= 0) ? (u8)(1u << ds) : 0;
+
+			// Find next active instruction (skipping dead DONT_ASSEMBLE like eliminated CLC/SEC).
+			u32 j = i + 1;
+			bool clean_gap = true;
+			while((j < n) && (b->instr[j].flags & JIT_IFLAG_DONT_ASSEMBLE))
+			{
+				if(is_tgt[j] || is_loop[j] || (b->instr[j].flags & JIT_IFLAG_BRANCH_TARGET))
+				{
+					clean_gap = false;
+					break;
+				}
+				++j;
+			}
+
+			if(clean_gap && (j < n) && (0 == (a->commit_flags | a->host_flags))
+			&& !is_tgt[j] && !is_loop[j]
+			&& !(b->instr[j].flags & (JIT_IFLAG_BRANCH_TARGET | JIT_IFLAG_LOOP_HEAD | JIT_IFLAG_DONT_ASSEMBLE | JIT_IFLAG_COMPOSITE | JIT_IFLAG_FOLDED)))
+			{
+				instruction_t *op = b->instr + j;
+
+				// Rule 3: LDA mem; [CLC/SEC]; (ORA/AND/EOR/ADC/SBC) #imm; STA mem (A dead after STA).
+				if((0 == ds) && (a->operand[1].addr < 0x2000) && ((j + 1) < n)
+				&& (il_oper_a == op->operand[0].type) && (il_oper_imm == op->operand[1].type)
+				&& ((op_or == op->operation) || (op_and == op->operation) || (op_xor == op->operation)
+				|| ((op_adc == op->operation) && (op->flags & JIT_IFLAG_KNOWN_C0))
+				|| ((op_sbc == op->operation) && (op->flags & JIT_IFLAG_KNOWN_C1))))
+				{
+					instruction_t *st = b->instr + j + 1;
+					if((op_store == st->operation) && (il_oper_mem == st->operand[0].type) && (il_oper_a == st->operand[1].type)
+					&& !is_tgt[j + 1] && !is_loop[j + 1]
+					&& !(st->flags & (JIT_IFLAG_BRANCH_TARGET | JIT_IFLAG_LOOP_HEAD | JIT_IFLAG_DONT_ASSEMBLE | JIT_IFLAG_COMPOSITE | JIT_IFLAG_FOLDED))
+					&& !(st->opt_flags & JIT_OFLAG_CONST_SRC)
+					&& (st->dead_regs & 1)
+					&& a->org_op && st->org_op && (a->org_op->oper == st->org_op->oper)
+					&& (a->operand[1].addr == st->operand[0].addr)
+					&& ((a->opt_flags & (JIT_OFLAG_CONST_IDX | JIT_OFLAG_NO_RAM_WRAP)) == (st->opt_flags & (JIT_OFLAG_CONST_IDX | JIT_OFLAG_NO_RAM_WRAP)))
+					&& (a->const_idx == st->const_idx))
+					{
+						op->operand[0] = st->operand[0];
+						op->org_op = st->org_op;
+						op->opt_flags = (u16)((op->opt_flags & ~(JIT_OFLAG_NO_RAM_WRAP | JIT_OFLAG_CONST_IDX))
+							| (st->opt_flags & (JIT_OFLAG_NO_RAM_WRAP | JIT_OFLAG_CONST_IDX)));
+						op->const_idx = st->const_idx;
+						a->flags |= JIT_IFLAG_DONT_ASSEMBLE;
+						st->flags |= JIT_IFLAG_DONT_ASSEMBLE;
+						i = j + 1;
+						continue;
+					}
+				}
+
+				// Rule 4a: LDA mem; AND #imm (A dead) -> test byte [mem], imm.
+				if((0 == ds) && (j == (i + 1)) && (op_and == op->operation)
+				&& (il_oper_a == op->operand[0].type) && (il_oper_imm == op->operand[1].type)
+				&& (op->dead_regs & 1))
+				{
+					op->operand[0] = a->operand[1];
+					op->org_op = a->org_op;
+					op->opt_flags = (u16)((op->opt_flags & ~(JIT_OFLAG_NO_RAM_WRAP | JIT_OFLAG_CONST_IDX))
+						| (a->opt_flags & (JIT_OFLAG_NO_RAM_WRAP | JIT_OFLAG_CONST_IDX)) | JIT_OFLAG_TEST_MEM);
+					op->const_idx = a->const_idx;
+					a->flags |= JIT_IFLAG_DONT_ASSEMBLE;
+					i = j;
+					continue;
+				}
+
+				// Rule 4b: LDA/LDX/LDY mem; CMP/CPX/CPY #imm (reg dead) -> cmp byte [mem], imm.
+				if((ds >= 0) && (j == (i + 1)) && (op_cmp == op->operation)
+				&& (op->operand[0].type == a->operand[0].type) && (il_oper_imm == op->operand[1].type)
+				&& (op->dead_regs & reg_bit))
+				{
+					op->operand[0] = a->operand[1];
+					op->org_op = a->org_op;
+					op->opt_flags = (u16)((op->opt_flags & ~(JIT_OFLAG_NO_RAM_WRAP | JIT_OFLAG_CONST_IDX))
+						| (a->opt_flags & (JIT_OFLAG_NO_RAM_WRAP | JIT_OFLAG_CONST_IDX)));
+					op->const_idx = a->const_idx;
+					a->flags |= JIT_IFLAG_DONT_ASSEMBLE;
+					i = j;
+					continue;
+				}
+
+				// Rule 2: LDA/LDX/LDY mem; TAX/TAY/TXA/TYA (src reg dead) -> direct load into dst reg.
+				if((ds >= 0) && (j == (i + 1)) && (op_store == op->operation)
+				&& (gpr_slot(op->operand[0].type) >= 0) && (op->operand[1].type == a->operand[0].type)
+				&& !(op->opt_flags & JIT_OFLAG_CONST_SRC)
+				&& (op->dead_regs & reg_bit))
+				{
+					a->operand[0] = op->operand[0];
+					a->commit_flags = op->commit_flags;
+					a->host_flags = op->host_flags;
+					op->flags |= JIT_IFLAG_DONT_ASSEMBLE;
+					i = j;
+					continue;
+				}
+			}
+
+			// Rule 4c: Flags-only memory load (reg dead, live N/Z, dead host C) -> cmp byte [mem], 0.
+			if((ds >= 0) && (a->dead_regs & reg_bit) && (0 != (a->commit_flags | a->host_flags))
+			&& (0 == (a->host_flags & PNES_FLAG_C)))
+			{
+				a->opt_flags |= JIT_OFLAG_CMP0_MEM;
+				continue;
+			}
+		}
+
+		// Rule 1: Dead pure load / register transfer (dst dead, flags dead, non-IO).
+		if(((op_load == a->operation) && ((il_oper_imm == a->operand[1].type) || is_direct_no_wrap_mem(a, false)))
+		|| ((op_store == a->operation) && (gpr_slot(a->operand[0].type) >= 0)))
+		{
+			const int ds = gpr_slot(a->operand[0].type);
+			if((ds >= 0) && (a->dead_regs & (1u << ds))
+			&& (0 == (a->commit_flags | a->host_flags)) && !jit_page_cross_site(a))
+			{
+				a->flags |= JIT_IFLAG_DONT_ASSEMBLE;
+			}
+		}
+	}
+
+	// Pass D1: Store-reload forwarding killer (STA $zp; <short ops>; <OP> $zp -> forward via r9).
+	for(u32 i = 0; i < n; ++i)
+	{
+		instruction_t *st = b->instr + i;
+		if((op_store != st->operation) || (st->flags & JIT_IFLAG_DONT_ASSEMBLE)
+		|| !st->org_op || (oper_zpg != st->org_op->oper)
+		|| (il_oper_mem != st->operand[0].type) || (st->operand[0].addr >= 0x100)
+		|| (gpr_slot(st->operand[1].type) < 0))
+		{
+			continue;
+		}
+		const u16 zp = st->operand[0].addr;
+		const u32 lim = ((i + 7) < n) ? (i + 7) : n;
+		for(u32 k = i + 1; k < lim; ++k)
+		{
+			instruction_t *q = b->instr + k;
+			if(is_tgt[k] || is_loop[k] || (q->flags & JIT_IFLAG_BRANCH_TARGET))
+			{
+				break;
+			}
+			if(q->flags & JIT_IFLAG_DONT_ASSEMBLE)
+			{
+				continue;
+			}
+			if(((op_or == q->operation) || (op_and == q->operation) || (op_xor == q->operation)
+			|| (op_adc == q->operation) || (op_sbc == q->operation) || (op_cmp == q->operation)
+			|| (op_load == q->operation))
+			&& !(q->opt_flags & (JIT_OFLAG_TEST_MEM | JIT_OFLAG_CMP0_MEM))
+			&& q->org_op && (oper_zpg == q->org_op->oper)
+			&& (il_oper_mem == q->operand[1].type) && (q->operand[1].addr == zp))
+			{
+				st->opt_flags |= JIT_OFLAG_FWD_ZP_SAVE;
+				q->opt_flags |= JIT_OFLAG_FWD_ZP_USE;
+				i = k;
+				break;
+			}
+			if((op_jcc == q->operation) || (op_ccend == q->operation) || (op_jmpend == q->operation)
+			|| (op_ret == q->operation) || (op_inf == q->operation) || (op_ccycles == q->operation))
+			{
+				break;
+			}
+			// Stop on any potential C-call IO or write that could alias zp.
+			const bool has_mem = (il_oper_mem == q->operand[0].type) || (il_oper_mem == q->operand[1].type);
+			if(has_mem)
+			{
+				const bool is_w = (il_oper_mem == q->operand[0].type);
+				if(!is_direct_no_wrap_mem(q, is_w))
+				{
+					break;
+				}
+				if(is_w && !(q->opt_flags & JIT_OFLAG_TEST_MEM) && (op_cmp != q->operation))
+				{
+					const bool diff_direct = q->org_op && ((oper_zpg == q->org_op->oper) || (oper_abs == q->org_op->oper))
+						&& ((q->operand[0].addr & 0x7FF) != zp);
+					if(!diff_direct)
+					{
+						break;
+					}
+				}
+			}
+		}
+	}
+
+	// Pass D2: PHA; <short non-stack, non-branch, non-C-call>; PLA -> forward A via r10, skip SP dec/inc.
+	for(u32 i = 0; i < n; ++i)
+	{
+		instruction_t *ph = b->instr + i;
+		if((op_push != ph->operation) || (ph->flags & JIT_IFLAG_DONT_ASSEMBLE)
+		|| (il_oper_a != ph->operand[1].type))
+		{
+			continue;
+		}
+		const u32 lim = ((i + 18) < n) ? (i + 18) : n;
+		for(u32 k = i + 1; k < lim; ++k)
+		{
+			instruction_t *q = b->instr + k;
+			if(is_tgt[k] || is_loop[k] || (q->flags & JIT_IFLAG_BRANCH_TARGET))
+			{
+				break;
+			}
+			if(q->flags & JIT_IFLAG_DONT_ASSEMBLE)
+			{
+				continue;
+			}
+			if((op_pop == q->operation) && (il_oper_a == q->operand[0].type))
+			{
+				ph->opt_flags |= JIT_OFLAG_FWD_PHA;
+				q->opt_flags |= JIT_OFLAG_FWD_PLA;
+				i = k;
+				break;
+			}
+			if((op_jcc == q->operation) || (op_ccend == q->operation) || (op_jmpend == q->operation)
+			|| (op_ret == q->operation) || (op_inf == q->operation) || (op_ccycles == q->operation)
+			|| (op_push == q->operation) || (op_pop == q->operation) || (op_drop == q->operation)
+			|| (q->org_op && ((mnem_txs == q->org_op->mnem) || (mnem_tsx == q->org_op->mnem))))
+			{
+				break;
+			}
+			const bool has_mem = (il_oper_mem == q->operand[0].type) || (il_oper_mem == q->operand[1].type);
+			if(has_mem)
+			{
+				const bool is_w = (il_oper_mem == q->operand[0].type);
+				if(!is_direct_no_wrap_mem(q, is_w))
+				{
+					bool ok_pad = false;
+#ifndef PNES_STATS
+					if(!is_w && q->org_op)
+					{
+						const u16 addr = q->operand[1].addr;
+						const page_info_t *pg = pnes->page_table + pnes_page_idx(addr);
+						if(io_is_standard_read(pg)
+						&& (((oper_abs == q->org_op->oper) && ((0x4016 == addr) || (0x4017 == addr)))
+						|| (((oper_abs_x == q->org_op->oper) || (oper_abs_y == q->org_op->oper)) && (0x4016 == addr))))
+						{
+							ok_pad = true;
+						}
+					}
+#endif
+					if(!ok_pad)
+					{
+						break;
+					}
+				}
+				// Ensure no write can touch the stack page $0100-$01FF.
+				if(is_w && !(q->opt_flags & JIT_OFLAG_TEST_MEM) && (op_cmp != q->operation))
+				{
+					const u16 addr = q->operand[0].addr;
+					const bool safe_non_stack = q->org_op
+						&& ((oper_zpg == q->org_op->oper) || (oper_zpg_x == q->org_op->oper) || (oper_zpg_y == q->org_op->oper)
+						|| ((oper_abs == q->org_op->oper) && (((addr & 0x7FF) < 0x100) || ((addr & 0x7FF) >= 0x200))));
+					if(!safe_non_stack)
+					{
+						break;
+					}
+				}
+			}
+		}
+	}
+
+	free(target);
+	free(is_tgt);
+	free(is_loop);
 }
 
 static instruction_t *get_instruction_from_addr(block_t *b, u16 addr, u16 ctx)
@@ -1845,19 +3281,24 @@ void jit_clear_all(void)
 u32 jit_exec(void)
 {
 	u32 reason;
-	jit_page_t *jit_page;
+	void *ep = pnes->jit_entry[pnes->pc];
 
-	if(NULL == (jit_page = get_next_jit_page()))
+	if(pnes_unlikely(pnes->jammed || (ep == (void *)jit_not_translated)))
 	{
-		if(pnes->jammed)
+		jit_page_t *jit_page;
+		if(NULL == (jit_page = get_next_jit_page()))
 		{
-			return JIT_EXIT_INFINITE_LOOP;
+			if(pnes->jammed)
+			{
+				return JIT_EXIT_INFINITE_LOOP;
+			}
+			if(pnes->intclk <= 0)
+			{
+				return JIT_EXIT_INTERRUPT;
+			}
+			pnes_fatal("Unable to progress.");
 		}
-		if(pnes->intclk <= 0)
-		{
-			return JIT_EXIT_INTERRUPT;
-		}
-		pnes_fatal("Unable to progress.");
+		ep = jit_page->entrypoint;
 	}
 
 	for(;;)
@@ -1868,7 +3309,7 @@ u32 jit_exec(void)
 		pnes->jit_base_emuclk = pnes->emuclk;
 		pnes->jit_base_intclk = pnes->intclk;
 		pnes->jit_active = 1;
-		reason = jit_enter(pnes, (jit_code_proto)jit_page->entrypoint);
+		reason = jit_enter(pnes, (jit_code_proto)ep);
 		pnes->jit_active = 0;
 		pnes_sync_clocks_from(pnes);
 		if(pnes_unlikely(pnes->jit_pending_reset))
@@ -1880,6 +3321,7 @@ u32 jit_exec(void)
 		// pnes_logf("Exit reason: %d (0x%04X)\n", reason, pnes->pc);
 		if(JIT_EXIT_NOT_TRANSLATED == reason)
 		{
+			jit_page_t *jit_page;
 			if(NULL == (jit_page = get_next_jit_page()))
 			{
 				if(pnes->jammed)
@@ -1892,6 +3334,7 @@ u32 jit_exec(void)
 				}
 				break;
 			}
+			ep = jit_page->entrypoint;
 		}
 		else
 		{
