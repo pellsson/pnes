@@ -51,7 +51,6 @@ bool pnes_initialize(const pheap_alloc_config_t *mem_alloc, const pheap_alloc_co
 		pnes_fatal("Cant initialize pnes twice.");
 	}
 
-	// todo xxx store this vvv
 	pheap_t alloc = mem_alloc
 		? pheap_create_custom(0, mem_alloc)
 		: pheap_create(0);
@@ -66,6 +65,7 @@ bool pnes_initialize(const pheap_alloc_config_t *mem_alloc, const pheap_alloc_co
 		goto cleanup;
 	}
 
+	pnes->heap = alloc;
 	pnes->exec = exec_alloc
 		? pheap_create_custom(PHEAP_FLAG_EXEC, exec_alloc)
 		: pheap_create(PHEAP_FLAG_EXEC);
@@ -130,15 +130,28 @@ bool pnes_initialize(const pheap_alloc_config_t *mem_alloc, const pheap_alloc_co
 	return true;
 
 cleanup:
-	if(alloc)
+	if(pnes && pnes->exec)
 	{
-		if(pnes->exec)
-		{
-			pheap_destroy(pnes->exec);
-		}
-		pheap_destroy(alloc);
+		pheap_destroy(pnes->exec);
 	}
+	pheap_destroy(alloc);
+	pnes = NULL;
 	return false;
+}
+
+void pnes_shutdown(void)
+{
+	if(!pnes)
+	{
+		return;
+	}
+
+	jit_clear_all();
+	pheap_destroy(pnes->exec);
+
+	const pheap_t heap = pnes->heap;
+	pnes = NULL;
+	pheap_destroy(heap);
 }
 
 void pnes_set_start_of_frame_callback(pnes_on_frame cb, void *context)
@@ -300,6 +313,12 @@ bool pnes_load_rom_mem(const void *data, size_t size)
 		}
 	}
 
+	if(0 == h->prg_banks)
+	{
+		pnes_errorf("A ROM without PRG.\n");
+		return false;
+	}
+
 	actual_banks = h->prg_banks + (h->prg_banks & 1);
 
 	if((actual_banks * INES_ROM_BLOCK_SIZE) > sizeof(pnes->rom))
@@ -316,7 +335,7 @@ bool pnes_load_rom_mem(const void *data, size_t size)
 		return false;
 	}
 
-	if(size < (sizeof(*h) + (h->prg_banks * INES_ROM_BLOCK_SIZE) + (h->chr_banks * INES_CHR_BLOCK_SIZE)))
+	if(size < (sizeof(*h) + (h->trainer_data ? 0x200 : 0) + (h->prg_banks * INES_ROM_BLOCK_SIZE) + (h->chr_banks * INES_CHR_BLOCK_SIZE)))
 	{
 		pnes_errorf("Disk image is smaller than the header suggests. Fix the header\n");
 		return false;
@@ -395,6 +414,7 @@ void pnes_power_on(void)
 	mapper_power(); // before the reset vector is read
 	emu_power();
 	ppu_power();
+	pnes->pad_polled = 0;
 }
 
 void pnes_reset(void)
@@ -475,7 +495,16 @@ bool pnes_snapshot_load(const pnes_snapshot_t *in)
 			in->size, (u32)PNES_SAVE_SIZE);
 		return false;
 	}
+	// Of this cartridge, and sane where a bad value would index out of bounds.
+	const pnes_state_t *st = (const pnes_state_t *)(const void *)in->data;
+	if((st->mapper_id != pnes->mapper_id) || (st->num_prg_banks != pnes->num_prg_banks) || (st->num_chr_banks != pnes->num_chr_banks)
+		|| (st->ppu.num_t_updates > pnes_countof(st->ppu.t_updates)))
+	{
+		pnes_errorf("Snapshot is not of this ROM, or damaged.\n");
+		return false;
+	}
 	memcpy(pnes, in->data, PNES_SAVE_SIZE);
+	pnes->pad_polled = 0;
 	mapper_restore();
 	return true;
 }
@@ -518,6 +547,7 @@ bool pnes_emu_run_frame(void)
 			break;
 		}
 	}
+	emu_sync_from_status(); // the JIT may run the next frame
 
 	PNES_STAT(pnes_stats->frames++);
 	return true;
@@ -594,5 +624,9 @@ void pnes_jit_set_exact_timing(bool on)
 	{
 		pnes->jit_exact_timing = on ? 1 : 0;
 		jit_clear_all();
+		if(pnes->is_powered)
+		{
+			jit_sync_entries();
+		}
 	}
 }

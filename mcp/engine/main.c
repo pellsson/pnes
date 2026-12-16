@@ -197,6 +197,24 @@ typedef struct pos
 }
 pos_t;
 
+static void beam_forget(int branch); // the beam / glitch results found on a branch (-1: any)
+
+// The furthest frame a command may go to: well past the longest branch, not to the end of time.
+#define FRAME_SLACK 600000
+
+static s64 max_frame(void)
+{
+	u32 longest = 0;
+	for(int b = 0; b < TAS_MAX_BRANCHES; ++b)
+	{
+		if(g.t.br[b].used && (g.t.br[b].num_frames > longest))
+		{
+			longest = g.t.br[b].num_frames;
+		}
+	}
+	return (s64)longest + FRAME_SLACK;
+}
+
 static pos_t pos_save(void)
 {
 	const pos_t p = { g.t.cur, g.t.frame };
@@ -228,8 +246,8 @@ static u8 packed_status(void)
 
 static void jb_where(void)
 {
-	jb(",\"frame\":%u,\"branch\":%d,\"mid\":%s,\"frames\":%u,\"lag\":%u,\"hash\":\"%016llx\"",
-		g.t.frame, g.t.cur, g.t.mid ? "true" : "false", g.t.br[g.t.cur].num_frames, pnes->lag_frames,
+	jb(",\"frame\":%u,\"branch\":%d,\"mid\":%s,\"frames\":%u,\"lag\":%u,\"jammed\":%s,\"hash\":\"%016llx\"",
+		g.t.frame, g.t.cur, g.t.mid ? "true" : "false", g.t.br[g.t.cur].num_frames, pnes->lag_frames, pnes->jammed ? "true" : "false",
 		(unsigned long long)tas_hash(&g.t));
 }
 
@@ -306,6 +324,7 @@ static bool cmd_load(void)
 
 	search_pool_stop();
 	g.have_search = false;
+	beam_forget(-1);
 	pnes_debug_watch_clear();
 	if(g.t.loaded)
 	{
@@ -350,7 +369,7 @@ static bool cmd_status(void)
 static bool cmd_seek(void)
 {
 	s64 frame;
-	if(!need_loaded() || !num("frame", -1, 0, 100000000, &frame))
+	if(!need_loaded() || !num("frame", -1, 0, max_frame(), &frame))
 	{
 		return false;
 	}
@@ -397,7 +416,7 @@ static bool cmd_step(void)
 	s64 n, ignore;
 	pnes_debug_result_t r;
 
-	if(!need_loaded() || !num("n", 1, 1, 100000000, &n) || !num("ignore_watches", 0, 0, 1, &ignore))
+	if(!need_loaded() || !num("n", 1, 1, max_frame(), &n) || !num("ignore_watches", 0, 0, 1, &ignore))
 	{
 		return false;
 	}
@@ -596,7 +615,7 @@ static bool cmd_disasm(void)
 static bool cmd_inputs(void)
 {
 	s64 from, n, b;
-	if(!need_loaded() || !num("from", g.t.frame, 0, 100000000, &from) || !num("n", 60, 1, 100000, &n) || !num("branch", g.t.cur, 0, TAS_MAX_BRANCHES - 1, &b))
+	if(!need_loaded() || !num("from", g.t.frame, 0, max_frame(), &from) || !num("n", 60, 1, 100000, &n) || !num("branch", g.t.cur, 0, TAS_MAX_BRANCHES - 1, &b))
 	{
 		return false;
 	}
@@ -721,7 +740,7 @@ static bool cmd_branch_new(void)
 static bool cmd_branch_select(void)
 {
 	s64 b, frame;
-	if(!need_loaded() || !branch_arg("b", g.t.cur, &b) || !num("frame", g.t.frame, 0, 100000000, &frame))
+	if(!need_loaded() || !branch_arg("b", g.t.cur, &b) || !num("frame", g.t.frame, 0, max_frame(), &frame))
 	{
 		return false;
 	}
@@ -737,7 +756,7 @@ static bool cmd_branch_set(void)
 	s64 b, frame, pad;
 	const char *data = arg("data");
 
-	if(!need_loaded() || !branch_arg("b", g.t.cur, &b) || !num("frame", -1, 0, 100000000, &frame) || !num("pad", 0, 0, 1, &pad))
+	if(!need_loaded() || !branch_arg("b", g.t.cur, &b) || !num("frame", -1, 0, max_frame(), &frame) || !num("pad", 0, 0, 1, &pad))
 	{
 		return false;
 	}
@@ -757,12 +776,14 @@ static bool cmd_branch_set(void)
 			return fail("data is not hex");
 		}
 	}
+	static u8 bytes[100000];
 	for(size_t i = 0; i < (len / 2); ++i)
 	{
-		if(!tas_branch_set(&g.t, (int)b, (u32)frame + (u32)i, (int)pad, (u8)((hexval(data[i * 2]) << 4) | hexval(data[(i * 2) + 1]))))
-		{
-			return fail("unable to set frame %u", (u32)frame + (u32)i);
-		}
+		bytes[i] = (u8)((hexval(data[i * 2]) << 4) | hexval(data[(i * 2) + 1]));
+	}
+	if(!tas_branch_set_many(&g.t, (int)b, (u32)frame, (int)pad, bytes, (u32)(len / 2)))
+	{
+		return fail("unable to set the frames from %u", (u32)frame);
 	}
 	jb("{\"ok\":true,\"set\":%u", (u32)(len / 2));
 	jb_where();
@@ -818,6 +839,12 @@ static bool cmd_branch_delete(void)
 	{
 		return fail("unable to delete the branch");
 	}
+	// Results are inputs on top of the branch they were found on.
+	if(b == g.search_branch)
+	{
+		g.have_search = false;
+	}
+	beam_forget((int)b);
 	jb("{\"ok\":true");
 	jb_where();
 	return true;
@@ -864,7 +891,7 @@ static bool cmd_series(void)
 	u32 cnt = 0;
 	s64 from, to, step, fast;
 
-	if(!need_loaded() || !num("from", g.t.frame, 0, 100000000, &from) || !num("to", -1, 0, 100000000, &to)
+	if(!need_loaded() || !num("from", g.t.frame, 0, max_frame(), &from) || !num("to", -1, 0, max_frame(), &to)
 		|| !num("step", 1, 1, 1000000, &step) || !num("fast", 0, 0, 1, &fast))
 	{
 		return false;
@@ -895,7 +922,12 @@ static bool cmd_series(void)
 	const size_t points = (size_t)((to - from) / step) + 1;
 	values = realloc(values, points * cnt * sizeof(s64));
 
-	tas_seek(&g.t, (u32)from, tas_engine_emu);
+	if(!values)
+	{
+		return fail("out of memory");
+	}
+
+	tas_seek(&g.t, (u32)(from ? (from - 1) : 0), tas_engine_emu);
 	pnes_snapshot_save(g.scratch);
 	size_t p = 0;
 	for(s64 f = from; f <= to; f += step, ++p)
@@ -936,7 +968,7 @@ static bool cmd_screenshot(void)
 {
 	s64 frame;
 	const char *path = arg("path");
-	if(!need_loaded() || !num("frame", g.t.frame, 0, 100000000, &frame))
+	if(!need_loaded() || !num("frame", g.t.frame, 0, max_frame(), &frame))
 	{
 		return false;
 	}
@@ -986,7 +1018,7 @@ static bool build_spec(void)
 	memset(s, 0, sizeof(*s));
 	g.have_search = false;
 
-	if(!num("frame", g.t.frame, 0, 100000000, &frame) || !num("tail", 0, 0, SEARCH_MAX_TAIL, &tail) || !num("any", 0, 0, 1, &any)
+	if(!num("frame", g.t.frame, 0, max_frame(), &frame) || !num("tail", 0, 0, SEARCH_MAX_TAIL, &tail) || !num("any", 0, 0, 1, &any)
 		|| !num("minimize", 0, 0, 1, &minimize) || !num("max", 0, 0, (s64)1 << 62, &max) || !num("presses", 0, 0, SEARCH_MAX_DEPTH, &presses)
 		|| !num("hold", 0, 0, SEARCH_MAX_DEPTH, &hold))
 	{
@@ -1502,8 +1534,8 @@ static void run_coverage(int branch, u32 from, u32 to, u8 *map)
 static bool cmd_coverage(void)
 {
 	s64 from, to, base_from, base_to, base_branch;
-	if(!need_loaded() || !num("from", -1, 0, 100000000, &from) || !num("to", -1, 0, 100000000, &to)
-		|| !num("base_from", -1, 0, 100000000, &base_from) || !num("base_to", -1, 0, 100000000, &base_to)
+	if(!need_loaded() || !num("from", -1, 0, max_frame(), &from) || !num("to", -1, 0, max_frame(), &to)
+		|| !num("base_from", -1, 0, max_frame(), &base_from) || !num("base_to", -1, 0, max_frame(), &base_to)
 		|| !branch_arg("base_branch", g.t.cur, &base_branch))
 	{
 		return false;
@@ -1787,6 +1819,16 @@ static u64 ram_key(void)
 	return h;
 }
 
+#define BEAM_POOL_KEEP 4096
+
+static void beam_forget(int branch)
+{
+	if((branch < 0) || (branch == g_beam.branch))
+	{
+		g_beam.have = false;
+	}
+}
+
 static bool cmd_beam(void)
 {
 	static expr_t prune, key, bucket;
@@ -1799,7 +1841,7 @@ static bool cmd_beam(void)
 	u32 num_inputs = 0;
 	bool has_prune = false, has_key = false, has_bucket = false;
 
-	if(!need_loaded() || !num("frame", g.t.frame, 0, 100000000, &frame) || !num("depth", 60, 1, BEAM_MAX_DEPTH, &depth)
+	if(!need_loaded() || !num("frame", g.t.frame, 0, max_frame(), &frame) || !num("depth", 60, 1, BEAM_MAX_DEPTH, &depth)
 		|| !num("width", 512, 1, BEAM_MAX_WIDTH, &width) || !num("minimize", 0, 0, 1, &minimize)
 		|| !num("budget", 3000000, 1000, 1000000000000LL, &budget) || !num("threads", 0, 0, SEARCH_MAX_THREADS, &threads)
 		|| !num("seconds", 120, 1, 3600, &seconds) || !num("keep_ref", 1, 0, 1, &keep_ref))
@@ -1870,17 +1912,28 @@ static bool cmd_beam(void)
 	}
 	g_beam.minimize = g_beam_minimize = (0 != minimize);
 
+	bool oom = false;
 	if(pool_size < (u32)width)
 	{
 		for(int k = 0; k < 2; ++k)
 		{
-			pool[k] = realloc(pool[k], sizeof(pnes_snapshot_t *) * (size_t)width);
-			for(u32 i = pool_size; i < (u32)width; ++i)
-			{
-				pool[k][i] = pnes_snapshot_create();
-			}
+			pnes_snapshot_t **grown = realloc(pool[k], sizeof(pnes_snapshot_t *) * (size_t)width);
+			oom = oom || !grown;
+			pool[k] = grown ? grown : pool[k];
 		}
-		pool_size = (u32)width;
+		while(!oom && (pool_size < (u32)width))
+		{
+			pool[0][pool_size] = pnes_snapshot_create();
+			pool[1][pool_size] = pnes_snapshot_create();
+			if(!pool[0][pool_size] || !pool[1][pool_size])
+			{
+				free(pool[0][pool_size]);
+				free(pool[1][pool_size]);
+				oom = true;
+				break;
+			}
+			++pool_size;
+		}
 	}
 
 	u32 *parents = malloc(sizeof(u32) * (size_t)depth * (size_t)width);
@@ -1889,6 +1942,19 @@ static bool cmd_beam(void)
 	beam_cand_t *cand = malloc(sizeof(beam_cand_t) * (size_t)width * num_inputs);
 	u8 *pruned = malloc((size_t)width * num_inputs);
 	u32 *slots = malloc(sizeof(u32) * 4 * (size_t)width * num_inputs);
+	u64 *ref_key = malloc(sizeof(u64) * (size_t)depth);
+	if(oom || !parents || !via || !lag[0] || !lag[1] || !cand || !pruned || !slots || !ref_key)
+	{
+		free(parents);
+		free(via);
+		free(lag[0]);
+		free(lag[1]);
+		free(cand);
+		free(pruned);
+		free(slots);
+		free(ref_key);
+		return fail("out of memory: use a smaller width");
+	}
 	struct timespec began, now;
 	clock_gettime(CLOCK_MONOTONIC, &began);
 
@@ -1911,7 +1977,6 @@ static bool cmd_beam(void)
 	ctx.state = pnes;
 	ctx.prev = g.start->data;
 
-	u64 *ref_key = malloc(sizeof(u64) * (size_t)depth);
 	bool ref_alive = true;
 	s64 ref_lost_level = -1, ref_lost_rank = -1, ref_lost_objective = 0, ref_lost_cutoff = 0;
 	s64 ref_worst_rank = 0, ref_worst_level = 0;
@@ -2148,6 +2213,14 @@ static bool cmd_beam(void)
 	}
 	g_beam.have = true;
 
+	// A wide search leaves gigabytes of snapshots: keep what an ordinary one needs.
+	while(pool_size > BEAM_POOL_KEEP)
+	{
+		--pool_size;
+		free(pool[0][pool_size]);
+		free(pool[1][pool_size]);
+	}
+
 	free(ref_key);
 	free(slots);
 	free(parents);
@@ -2233,6 +2306,7 @@ typedef struct glitch_trial
 	u32 first_frame;
 	bool odd_pc;
 	bool deep_stack;
+	bool jammed;
 }
 glitch_trial_t;
 
@@ -2319,12 +2393,19 @@ static bool cmd_glitch(void)
 	bool has_prune = false;
 	const char *text;
 
-	if(!need_loaded() || !num("frame", g.t.frame, 0, 100000000, &frame) || !num("frames", 120, 1, BEAM_MAX_DEPTH, &frames)
+	if(!need_loaded() || !num("frame", g.t.frame, 0, max_frame(), &frame) || !num("frames", 120, 1, BEAM_MAX_DEPTH, &frames)
 		|| !num("trials", 2000, 1, 10000000, &trials) || !num("hold", 8, 1, 600, &hold) || !num("seed", 1, 0, (s64)1 << 40, &seed)
-		|| !num("base_from", -1, 0, 100000000, &base_from) || !num("base_to", -1, 0, 100000000, &base_to)
+		|| !num("base_from", -1, 0, max_frame(), &base_from) || !num("base_to", -1, 0, max_frame(), &base_to)
 		|| !num("budget", 3000000, 1000, 200000000, &budget))
 	{
 		return false;
+	}
+
+	search_status_t running;
+	search_status(&running);
+	if(running.running)
+	{
+		return fail("a search is running (search_cancel it first): the glitch hunt uses its start state");
 	}
 
 	text = arg("inputs");
@@ -2437,7 +2518,12 @@ static bool cmd_glitch(void)
 			t.novel += n;
 			t.odd_pc = t.odd_pc || odd_pc;
 			t.deep_stack = t.deep_stack || deep;
-			t.score = t.novel + (t.odd_pc ? 1000 : 0) + (t.deep_stack ? 100 : 0);
+			t.jammed = (0 != pnes->jammed);
+			t.score = t.novel + (t.odd_pc ? 1000 : 0) + (t.deep_stack ? 100 : 0) + (t.jammed ? 5000 : 0);
+			if(t.jammed)
+			{
+				break; // nothing more happens
+			}
 		}
 
 		if(0 == t.score)
@@ -2452,7 +2538,7 @@ static bool cmd_glitch(void)
 				t.signature = (t.signature ^ a) * 0x100000001b3ULL;
 			}
 		}
-		t.signature ^= (t.odd_pc ? 1 : 0) | (t.deep_stack ? 2 : 0);
+		t.signature ^= (t.odd_pc ? 1 : 0) | (t.deep_stack ? 2 : 0) | (t.jammed ? 4 : 0);
 
 		bool dup = false;
 		u32 worst = 0;
@@ -2590,9 +2676,9 @@ static bool cmd_glitch(void)
 		g_beam.objective[i] = 0;
 		glitch_inputs(c->t.seed, g_beam.path[i], (u32)frames, alphabet, num_inputs, (u32)hold);
 
-		jb("%s{\"index\":%u,\"seed\":%llu,\"first_frame\":%lld,\"jit_novel\":%u,\"odd_pc\":%s,\"deep_stack\":%s,\"novel\":%u,\"new_code\":%u,\"first_new\":%u,\"first_new_bank\":%d,\"ram_exec\":%u,\"confirmed\":%s,\"addrs\":[",
+		jb("%s{\"index\":%u,\"seed\":%llu,\"first_frame\":%lld,\"jit_novel\":%u,\"odd_pc\":%s,\"deep_stack\":%s,\"jammed\":%s,\"novel\":%u,\"new_code\":%u,\"first_new\":%u,\"first_new_bank\":%d,\"ram_exec\":%u,\"confirmed\":%s,\"addrs\":[",
 			i ? "," : "", i, (unsigned long long)c->t.seed, (long long)(frame + c->t.first_frame), c->t.novel,
-			c->t.odd_pc ? "true" : "false", c->t.deep_stack ? "true" : "false", c->novel, c->new_code, c->first_new, c->first_new_bank, c->ram_exec,
+			c->t.odd_pc ? "true" : "false", c->t.deep_stack ? "true" : "false", c->t.jammed ? "true" : "false", c->novel, c->new_code, c->first_new, c->first_new_bank, c->ram_exec,
 			(c->novel || c->new_code) ? "true" : "false");
 		for(u32 k = 0; (k < c->novel) && (k < 8); ++k)
 		{

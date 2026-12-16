@@ -76,7 +76,7 @@ void pnes_render_frame(const pnes_state_t *inst, u32 *out)
     const u8 spr_left_on = (inst->ppu.mask & MASK_SPR_LEFT8)  ? 1 : 0;
 
     const u64 frame_clk0 = inst->frame_start_clk;
-    const u32 bg_color = nes_colors[inst->ppu.palette[0]];
+    const u32 bg_color = nes_colors[inst->ppu.palette[0] & 0x3F];
 
     u8 bg_opaque[256 * 240];
 
@@ -211,7 +211,7 @@ void pnes_render_frame(const pnes_state_t *inst, u32 *out)
                 const u8 visible = (bg_left_on || sx >= 8) ? 1 : 0;
 
                 if (visible && bit) {
-                    row_back[sx] = nes_colors[inst->ppu.palette[pal_base | bit]];
+                    row_back[sx] = nes_colors[inst->ppu.palette[pal_base | bit] & 0x3F];
                     row_opaque[sx] = 1;
                 } else {
                     row_back[sx] = bg_color;
@@ -310,7 +310,7 @@ void pnes_render_frame(const pnes_state_t *inst, u32 *out)
                     if (behind && bg_opaque[dx + dy * 256]) continue;
 
                     const u8 color_index = inst->ppu.palette[0x10 + (pal << 2) + bit];
-                    spr_row_back[dx] = nes_colors[color_index];
+                    spr_row_back[dx] = nes_colors[color_index & 0x3F];
                 }
             }
         }

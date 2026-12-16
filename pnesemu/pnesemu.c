@@ -347,7 +347,12 @@ static bool key_repeats(int key, u64 now, u64 *next)
         *next = now + 300;
         return true;
     }
-    return IsKeyDown(key) && (now >= *next);
+    if(IsKeyDown(key) && (now >= *next))
+    {
+        *next = now + 16;
+        return true;
+    }
+    return false;
 }
 
 static void run_pnes(void)
@@ -366,6 +371,7 @@ static void run_pnes(void)
     u64 message_until = 0;
 
     bool naming = false;
+    bool name_wait = false; // until the B that opened the box is let go
     char name[80] = {0};
     int name_len = 0;
 
@@ -387,9 +393,10 @@ static void run_pnes(void)
 
         if(naming)
         {
+            name_wait = name_wait && IsKeyDown(KEY_B);
             for(int ch = GetCharPressed(); ch; ch = GetCharPressed())
             {
-                if((ch >= 0x20) && (ch < 0x7F) && (name_len < (int)sizeof(name) - 1))
+                if(!name_wait && (ch >= 0x20) && (ch < 0x7F) && (name_len < (int)sizeof(name) - 1))
                 {
                     name[name_len++] = (char)ch;
                     name[name_len] = 0;
@@ -445,7 +452,7 @@ static void run_pnes(void)
                 message_until = now + 2000;
             }
 
-            rewinding = IsKeyDown(KEY_COMMA);
+            rewinding = consoles[0].session.can_rewind && IsKeyDown(KEY_COMMA);
             if(key_repeats(KEY_COMMA, now, &rewind_next))
             {
                 const u32 back = shift ? 60 : 1;
@@ -473,6 +480,7 @@ static void run_pnes(void)
             if(live && IsKeyPressed(KEY_B))
             {
                 naming = true;
+                name_wait = true;
                 name[0] = 0;
                 name_len = 0;
                 while(GetCharPressed())
@@ -490,6 +498,7 @@ static void run_pnes(void)
             }
             last_time_at = (double)now; // don't accumulate a catch-up burst
             time_acc = 0.0;
+            sleep_ms(1);
         }
         else if(IsKeyDown(KEY_F))
         {
@@ -509,6 +518,15 @@ static void run_pnes(void)
             {
                 ++frames_to_run;
                 time_acc -= frame_time;
+            }
+            if(frames_to_run > 4)
+            {
+                frames_to_run = 4; // after a stall: do not run what was missed
+                time_acc = 0.0;
+            }
+            if(0 == frames_to_run)
+            {
+                sleep_ms(1);
             }
         }
         else

@@ -395,11 +395,11 @@ static void parse_primary(parser_t *ps)
 	else if(accept_word(ps, "input"))	emit(ps, x_ctx, (s64)offsetof(expr_ctx_t, input));
 	else if(accept_word(ps, "frame"))	emit(ps, x_ctx, (s64)offsetof(expr_ctx_t, frame));
 	else if(accept_word(ps, "lag"))		emit(ps, x_ctx, (s64)offsetof(expr_ctx_t, lag));
-	else if(accept_word(ps, "sp"))		emit(ps, x_reg8, (s64)pnes_offsetof(pnes_state_t, sp));
-	else if(accept_word(ps, "pc"))		emit(ps, x_reg16, (s64)pnes_offsetof(pnes_state_t, pc));
-	else if(accept_word(ps, "a"))		emit(ps, x_reg8, (s64)pnes_offsetof(pnes_state_t, a));
-	else if(accept_word(ps, "x"))		emit(ps, x_reg8, (s64)pnes_offsetof(pnes_state_t, x));
-	else if(accept_word(ps, "y"))		emit(ps, x_reg8, (s64)pnes_offsetof(pnes_state_t, y));
+	else if(accept_word(ps, "sp"))		emit(ps, ps->prev ? x_prev8 : x_reg8, (s64)pnes_offsetof(pnes_state_t, sp));
+	else if(accept_word(ps, "pc"))		emit(ps, ps->prev ? x_prev16 : x_reg16, (s64)pnes_offsetof(pnes_state_t, pc));
+	else if(accept_word(ps, "a"))		emit(ps, ps->prev ? x_prev8 : x_reg8, (s64)pnes_offsetof(pnes_state_t, a));
+	else if(accept_word(ps, "x"))		emit(ps, ps->prev ? x_prev8 : x_reg8, (s64)pnes_offsetof(pnes_state_t, x));
+	else if(accept_word(ps, "y"))		emit(ps, ps->prev ? x_prev8 : x_reg8, (s64)pnes_offsetof(pnes_state_t, y));
 	else
 	{
 		skip_ws(ps);

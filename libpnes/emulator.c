@@ -56,6 +56,7 @@ pnes_inline static void interrupt(int_type_t type)
 	{
 		// Reset does the three pushes without writing: SP ends at $FD.
 		pnes->sp -= 3;
+		pnes->jammed = 0;
 	}
 	pnes->status |= PNES_FLAG_I;
 	pnes->pc = pnes_read_u16(int_vectors[type]);
@@ -90,9 +91,11 @@ pnes_inline static void interrupt(int_type_t type)
 	addr = base + pnes->y; \
 	(void)base
 
+// Not an instruction: the CPU jams on it until reset. Time goes on.
 #define EXECUTE_INVALID() \
-	pnes_errorf("Executing invalid instruction\n"); \
-	pnes_trap();
+	pnes->jammed = 1; \
+	--pnes->pc; \
+	UPDATE_CYCLES(2)
 
 #define EXECUTE_COMPARE(reg) \
 	update_nz(reg - v); \

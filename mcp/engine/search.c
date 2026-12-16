@@ -591,6 +591,17 @@ static void *worker_main(void *arg)
 	}
 
 	pthread_mutex_unlock(&g.lock);
+
+	if(p)
+	{
+		for(u32 i = 0; p->snap && (i <= SEARCH_MAX_DEPTH); ++i)
+		{
+			free(p->snap[i]);
+		}
+		free(p->snap);
+		free(p);
+	}
+	pnes_shutdown();
 	return NULL;
 }
 

@@ -30,6 +30,10 @@ class ToolError(Exception):
     pass
 
 
+class RpcError(Exception):
+    """No such method or tool."""
+
+
 def parse_input(value):
     """An input byte from 'R.....B.', 'RB', '<a', '', '.', '$82', '0x82' or a number."""
     if isinstance(value, bool):
@@ -152,6 +156,7 @@ class Engine:
             line = b""
         if not line:
             self.proc = None
+            S.forget()
             raise ToolError("the engine died (state is lost: load the ROM again)")
         reply = json.loads(line)
         if not reply.get("ok"):
@@ -178,6 +183,11 @@ class Session:
         self.sha1 = None
         self.labels = {}
         self.search = None
+
+    def forget(self):
+        self.md5 = self.rom = self.sha1 = self.search = None
+        self.banked = False
+        self.labels = {}
 
     def dir(self):
         if not self.md5:
@@ -239,8 +249,9 @@ class Session:
     def where(self, r):
         if "frame" not in r:
             return ""
-        return "frame %d%s, branch %d (%d frames), lag %d, hash %s" % (
-            r["frame"], " (mid-frame)" if r.get("mid") else "", r["branch"], r["frames"], r["lag"], r["hash"])
+        return "frame %d%s, branch %d (%d frames), lag %d%s, hash %s" % (
+            r["frame"], " (mid-frame)" if r.get("mid") else "", r["branch"], r["frames"], r["lag"],
+            ", CPU JAMMED" if r.get("jammed") else "", r["hash"])
 
 
 S = Session()
@@ -279,11 +290,12 @@ def fmt_hits(hits):
 
 
 def t_load(a):
-    r = S.engine.call("load", rom=os.path.abspath(os.path.join(ROOT, a["rom"])),
-                      fm2=os.path.abspath(os.path.join(ROOT, a["fm2"])) if a.get("fm2") else None, threads=a.get("threads"))
+    rom = os.path.abspath(os.path.join(ROOT, a["rom"]))
+    S.forget()  # a load that fails leaves the engine with nothing
+    r = S.engine.call("load", rom=rom, fm2=os.path.abspath(os.path.join(ROOT, a["fm2"])) if a.get("fm2") else None, threads=a.get("threads"))
     S.md5 = r["md5"]
     S.banked = bool(r.get("mapper"))
-    S.rom = os.path.abspath(os.path.join(ROOT, a["rom"]))
+    S.rom = rom
     with open(S.rom, "rb") as f:
         S.sha1 = hashlib.sha1(f.read()).hexdigest()
     S.search = None
@@ -820,6 +832,8 @@ def t_glitch_hunt(a):
             what.append("%d instructions of new code (first at $%04X%s)" % (h["new_code"], h["first_new"], fmt_bank(h.get("first_new_bank"))))
         if h["novel"]:
             what.append("%d RAM addresses with values never seen there" % h["novel"])
+        if h.get("jammed"):
+            what.append("THE CPU JAMS (it runs into a byte that is no instruction)")
         if h["odd_pc"]:
             what.append("a frame ends at a new place")
         if h["deep_stack"]:
@@ -969,10 +983,14 @@ def t_play(a):
         branch = a.get("branch", status["branch"])
         frame = a.get("frame", status["frame"])
         path = os.path.join(S.dir(), "play-branch%d.fm2" % branch)
-        S.engine.call("export", b=branch, path=path)
+        frame = min(frame, S.engine.call("export", b=branch, path=path)["length"])
         args += ["--resume", path, "--at", str(frame)]
         start = "frame %d of branch %d" % (frame, branch)
-    subprocess.Popen(gui_command() + args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, cwd=ROOT)
+    proc = subprocess.Popen(gui_command() + args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, cwd=ROOT)
+    time.sleep(0.7)
+    if proc.poll():
+        raise ToolError("the window did not open%s" % (
+            ": a movie can only be played on from if it has one controller and no resets" if "--resume" in args else ""))
     return "The pnes window is open on %s, from %s. It runs on its own: play, bookmark with B, then come back here.\n%s" % (os.path.basename(rom), start, PLAY_KEYS)
 
 
@@ -983,11 +1001,22 @@ def bookmarks_path():
 
 
 def read_bookmarks():
+    """The lines that are bookmarks. The movie's name is made here, never taken from the file."""
     try:
         with open(bookmarks_path()) as f:
-            return [json.loads(l) for l in f if l.strip()]
+            lines = f.readlines()
     except OSError:
         return []
+    marks = []
+    for line in lines:
+        try:
+            m = json.loads(line)
+            mark = {"id": int(m["id"]), "frame": int(m["frame"]), "lag": int(m.get("lag", 0)), "time": str(m.get("time", "")), "text": str(m.get("text", ""))}
+        except (ValueError, TypeError, KeyError):
+            continue
+        mark["fm2"] = "%s-bm-%d.fm2" % (S.sha1, mark["id"])
+        marks.append(mark)
+    return marks
 
 
 def t_bookmark_list(a):
@@ -1030,11 +1059,14 @@ def t_bookmark_delete(a):
     else:
         raise ToolError("give an id, or all")
     path = bookmarks_path()
-    with open(path + ".tmp", "w") as f:
-        for m in marks:
-            if m not in gone:
-                f.write(json.dumps(m) + "\n")
-    os.replace(path + ".tmp", path)
+    try:
+        with open(path + ".tmp", "w") as f:
+            for m in marks:
+                if m not in gone:
+                    f.write(json.dumps(m) + "\n")
+        os.replace(path + ".tmp", path)
+    except OSError as e:
+        raise ToolError("unable to rewrite the bookmarks (is the window writing one?): %s" % e)
     for m in gone:
         try:
             os.remove(os.path.join(SAVE, m["fm2"]))
@@ -1235,7 +1267,7 @@ def handle(msg):
         name = params.get("name")
         args = params.get("arguments") or {}
         if name not in HANDLERS:
-            raise LookupError("unknown tool %r" % (name,))
+            raise RpcError("unknown tool %r" % (name,))
         try:
             if not isinstance(args, dict):
                 raise ToolError("arguments must be an object")
@@ -1246,7 +1278,7 @@ def handle(msg):
         if isinstance(out, str):
             out = [{"type": "text", "text": out}]
         return {"content": out}
-    raise LookupError("unknown method %r" % (method,))
+    raise RpcError("unknown method %r" % (method,))
 
 
 def main():
@@ -1267,8 +1299,8 @@ def main():
             continue
         try:
             reply = {"jsonrpc": "2.0", "id": msg["id"], "result": handle(msg)}
-        except LookupError as e:
-            reply = {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": str(e).strip("'\"")}}
+        except RpcError as e:
+            reply = {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": str(e)}}
         except Exception as e:
             reply = {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32603, "message": "%s: %s" % (type(e).__name__, e)}}
         out.write(json.dumps(reply) + "\n")

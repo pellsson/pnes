@@ -32,7 +32,20 @@ static u8 io_read_4017(pnes_state_t *s)
 static void io_write_4014(pnes_state_t *s, u8 v)
 {
 	PNES_STAT(pnes_stats->io_write[0x4014]++);
-	memcpy(s->ppu.oam, s->ram + (0x100 * v), 0x100);
+	const u16 base = (u16)(v << 8);
+	const page_info_t *pg = s->page_table + pnes_page_idx(base);
+	if(base < 0x2000)
+	{
+		memcpy(s->ppu.oam, s->ram + (base & 0x700), 0x100);
+	}
+	else if(pg->data && !(pg->flags & PAGE_FLAG_IO_READ))
+	{
+		memcpy(s->ppu.oam, pg->data + pnes_page_off(base), 0x100);
+	}
+	else
+	{
+		memset(s->ppu.oam, 0, 0x100);
+	}
 
 	// The DMA halts the CPU for ~513 cycles.
 	const u64 cost = PNES_CPU_TO_MASTER(PNES_OAM_DMA_STALL);

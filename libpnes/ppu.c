@@ -361,7 +361,10 @@ static pnes_inline void update_2002(pnes_state_t *s, s64 clks)
 		// A poll loop (same read twice) waiting for the pre-render line: skip the wait.
 		if((PPU.flags & FLAG_IS_WAIT_PRE) && (s->pc == PPU.wait_pre_pc))
 		{
-			ffwd_cpuclk(s, s->frame_start_clk);
+			if(s->cpuclk < s->frame_start_clk)
+			{
+				ffwd_cpuclk(s, s->frame_start_clk);
+			}
 			PPU.status &= ~(STATUS_SPROVF | STATUS_SPRHIT);
 			PPU.flags &= ~(FLAG_IS_WAIT_PRE | FLAG_RESET_AT_PRE);
 			PPU.flags |= FLAG_PRE_SKIP;
@@ -694,7 +697,7 @@ void ppu_raise_nmi(void)
 	{
 		PPU.status |= NMI_BIT;
 
-		if(PPU.ctrl & NMI_BIT)
+		if((PPU.ctrl & NMI_BIT) && !s->jammed)
 		{
 			emu_raise_nmi();
 		}

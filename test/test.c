@@ -892,6 +892,148 @@ static int test_pcs(const char *rom, int frames, bool jit)
 	return 0;
 }
 
+// ========== Snippets ==========
+// Short programs at $C000, ended by a jump to itself, run on the interpreter and on the JIT
+// (both timings). Registers, N V Z C and RAM have to agree, and the ROM has to stay as it was.
+
+typedef struct snippet
+{
+	const char *name;
+	u8 len;
+	u8 code[40];
+	u8 num_init;
+	struct { u16 addr; u8 value; } init[6];
+}
+snippet_t;
+
+static const snippet_t snippets[] =
+{
+	{ "INC zp / INC zp,X are two instructions", 12, { 0xA2, 0x05, 0xA9, 0x10, 0x85, 0x50, 0x85, 0x55, 0xE6, 0x50, 0xF6, 0x50 }, 0, {{0}} },
+	{ "INC abs / INC abs,X are two instructions", 8, { 0xA2, 0x05, 0xEE, 0x00, 0x03, 0xFE, 0x00, 0x03 }, 0, {{0}} },
+	{ "ROL of memory sets Z", 19, { 0xA9, 0x01, 0x85, 0x00, 0xA9, 0x00, 0x85, 0x01, 0x18, 0x06, 0x00, 0x26, 0x01, 0xF0, 0x02, 0xA9, 0xEE, 0x85, 0x10 }, 0, {{0}} },
+	{ "ROR A sets N", 10, { 0x38, 0xA5, 0x20, 0x6A, 0x30, 0x02, 0xA9, 0xEE, 0x85, 0x11 }, 0, {{0}} },
+	{ "ROL A sets Z after AND", 12, { 0xA5, 0x22, 0x18, 0x29, 0x80, 0x2A, 0xF0, 0x02, 0xA9, 0xEE, 0x85, 0x1E }, 1, {{ 0x22, 0x80 }} },
+	{ "INC of a register page leaves A alone", 7, { 0xA9, 0x10, 0xEE, 0x03, 0x20, 0x85, 0x12 }, 0, {{0}} },
+	{ "DEC of a register page leaves A alone", 7, { 0xA9, 0x10, 0xCE, 0x03, 0x20, 0x85, 0x13 }, 0, {{0}} },
+	{ "CLV then BVC after an overflow", 19, { 0xA2, 0x02, 0xCA, 0xD0, 0xFD, 0x18, 0xA9, 0x7F, 0x65, 0x21, 0x85, 0x14, 0xB8, 0x50, 0x02, 0xA9, 0xEE, 0x85, 0x15 }, 1, {{ 0x21, 0x01 }} },
+	{ "TSX after TXS and a push", 15, { 0xA2, 0xFF, 0x9A, 0x48, 0xBA, 0x86, 0x16, 0xE0, 0xFF, 0xF0, 0x02, 0xA9, 0x77, 0x85, 0x17 }, 0, {{0}} },
+	{ "CLC / ADC of a register page", 9, { 0x38, 0xA9, 0x05, 0x18, 0x6D, 0x16, 0x40, 0x85, 0x19 }, 0, {{0}} },
+	{ "(zp,X) pointer at $FF takes its high byte from $00", 6, { 0xA2, 0x0F, 0xA1, 0xF0, 0x85, 0x1A }, 5,
+		{{ 0xFF, 0x34 }, { 0x00, 0x02 }, { 0x100, 0x03 }, { 0x234, 0xAA }, { 0x334, 0xBB }} },
+	{ "abs,X wraps past $FFFF into zero page", 7, { 0xA2, 0x20, 0xA9, 0x5A, 0x9D, 0xF0, 0xFF }, 0, {{0}} },
+	{ "LDX from a register page", 5, { 0xAE, 0x16, 0x40, 0x86, 0x1C }, 0, {{0}} },
+	{ "DEC of ROM writes nothing", 5, { 0xCE, 0x00, 0x80, 0x85, 0x13 }, 0, {{0}} },
+	{ "INC of ROM leaves A alone", 7, { 0xA9, 0x10, 0xEE, 0x00, 0x80, 0x85, 0x13 }, 0, {{0}} },
+	{ "abs,X from RAM into the registers", 7, { 0xA2, 0x10, 0xBD, 0xF6, 0x3F, 0x85, 0x1B }, 0, {{0}} },
+	{ "abs,X store from cartridge RAM into ROM", 7, { 0xA2, 0x10, 0xA9, 0x5A, 0x9D, 0xF0, 0x7F }, 0, {{0}} },
+	{ "an undocumented opcode jams", 5, { 0xA9, 0x33, 0x85, 0x1D, 0x02 }, 0, {{0}} },
+	{ "data behind a branch that is always taken", 7, { 0xA5, 0x22, 0xF0, 0x03, 0x02, 0x12, 0x22 }, 0, {{0}} },
+};
+
+#define SNIPPET_BASE 0xC000
+
+static bool snippet_run(const snippet_t *sn, int engine, u8 *ram, u8 regs[5])
+{
+	static u8 rom[0x8000];
+	const u16 end = (u16)(SNIPPET_BASE + sn->len);
+
+	jit_clear_all();
+	emu_power();
+	memset(pnes->rom, 0xEA, 0x8000);
+	memcpy(pnes->rom + (SNIPPET_BASE - 0x8000), sn->code, sn->len);
+	pnes->rom[end - 0x8000] = 0x4C;
+	pnes->rom[end + 1 - 0x8000] = (u8)end;
+	pnes->rom[end + 2 - 0x8000] = (u8)(end >> 8);
+	memcpy(rom, pnes->rom, sizeof(rom));
+
+	memset(pnes->ram, 0, sizeof(pnes->ram));
+	for(u32 i = 0; i < sn->num_init; ++i)
+	{
+		pnes->ram[sn->init[i].addr] = sn->init[i].value;
+	}
+	pnes->pc = SNIPPET_BASE;
+	pnes->intclk = 0x7FFFFFFF;
+
+	bool ok = false;
+	if(0 == engine)
+	{
+		for(u32 i = 0; (i < 10000) && !ok; ++i)
+		{
+			const u16 pc = pnes->pc;
+			emu_step();
+			ok = (pc == pnes->pc);
+		}
+	}
+	else
+	{
+		for(u32 i = 0; (i < 1000) && !ok; ++i)
+		{
+			const u32 ret = jit_exec();
+			ok = (JIT_EXIT_INFINITE_LOOP == ret);
+			if(!ok && (JIT_EXIT_INTERRUPT != ret))
+			{
+				break;
+			}
+			pnes->intclk = 0x7FFFFFFF;
+		}
+		emu_sync_to_status();
+	}
+
+	memcpy(ram, pnes->ram, 0x800);
+	regs[0] = pnes->a;
+	regs[1] = pnes->x;
+	regs[2] = pnes->y;
+	regs[3] = pnes->sp;
+	regs[4] = (u8)(pnes->status & (PNES_FLAG_N | PNES_FLAG_V | PNES_FLAG_Z | PNES_FLAG_C));
+	return ok && (0 == memcmp(rom, pnes->rom, sizeof(rom)));
+}
+
+static int test_snippets(void)
+{
+	static const char *engines[] = { "interpreter", "JIT", "JIT, exact timing" };
+	static u8 ram[3][0x800];
+	u8 regs[3][5];
+	int failed = 0;
+
+	printf("\n=== Snippets ===\n");
+	for(u32 i = 0; i < pnes_countof(snippets); ++i)
+	{
+		const snippet_t *sn = snippets + i;
+		bool ok = true;
+
+		for(int e = 0; e < 3; ++e)
+		{
+			pnes_jit_set_exact_timing(2 == e);
+			if(!snippet_run(sn, e, ram[e], regs[e]))
+			{
+				printf("  FAIL: %s: the %s did not get to the end (pc $%04X), or wrote to the ROM\n", sn->name, engines[e], pnes->pc);
+				ok = false;
+			}
+		}
+		for(int e = 1; ok && (e < 3); ++e)
+		{
+			if(0 != memcmp(regs[0], regs[e], 5))
+			{
+				printf("  FAIL: %s: A X Y SP flags %02X %02X %02X %02X %02X on the interpreter, %02X %02X %02X %02X %02X on the %s\n", sn->name,
+					regs[0][0], regs[0][1], regs[0][2], regs[0][3], regs[0][4], regs[e][0], regs[e][1], regs[e][2], regs[e][3], regs[e][4], engines[e]);
+				ok = false;
+			}
+			for(u32 a = 0; ok && (a < 0x800); ++a)
+			{
+				if(ram[0][a] != ram[e][a])
+				{
+					printf("  FAIL: %s: $%04X is %02X on the interpreter, %02X on the %s\n", sn->name, a, ram[0][a], ram[e][a], engines[e]);
+					ok = false;
+				}
+			}
+		}
+		failed += ok ? 0 : 1;
+	}
+	pnes_jit_set_exact_timing(false);
+	printf("  %u snippets, %d failed\n", (u32)pnes_countof(snippets), failed);
+	return failed;
+}
+
 int main(int argc, char **argv)
 {
 	int rc = 0;
@@ -1021,6 +1163,13 @@ int main(int argc, char **argv)
 	if(0 != test_interpreter_jit_agreement())
 	{
 		printf("*** SUPERTEST FAILED ***\n");
+		rc = 1;
+		goto cleanup;
+	}
+
+	if(0 != test_snippets())
+	{
+		printf("*** SNIPPET TEST FAILED ***\n");
 		rc = 1;
 		goto cleanup;
 	}

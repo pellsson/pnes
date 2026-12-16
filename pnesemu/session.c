@@ -172,8 +172,13 @@ static bool slot_write(const session_t *s, int slot)
 	ok = ok && ((0 == sl->frame) || (1 == fwrite(sl->log, sl->frame, 1, fp)));
 	ok = (0 == fclose(fp)) && ok;
 
+	if(!ok)
+	{
+		remove(tmp);
+		return false;
+	}
 	remove(path); // rename does not replace a file on Windows
-	return ok && (0 == rename(tmp, path));
+	return 0 == rename(tmp, path);
 }
 
 static void slot_read(session_t *s, int slot)
@@ -408,7 +413,8 @@ int session_bookmark(session_t *s, const char *text)
 	char list[512], movie[512], line[1024], when[32];
 	int id = 1;
 
-	if(!s->live)
+	// A movie has at least one frame.
+	if(!s->live || (0 == s->frame))
 	{
 		return -1;
 	}

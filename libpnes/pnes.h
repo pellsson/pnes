@@ -193,6 +193,8 @@ static pnes_inline u16 pnes_ciram_index(mirroring_t mirroring, u16 addr)
 }
 
 bool pnes_initialize(const pheap_alloc_config_t *mem_alloc, const pheap_alloc_config_t *exec_alloc);
+// Free this thread's console and everything it translated.
+void pnes_shutdown(void);
 
 void pnes_set_start_of_frame_callback(pnes_on_frame cb, void *context);
 void pnes_set_end_of_frame_callback(pnes_on_frame cb, void *context);

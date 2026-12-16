@@ -88,7 +88,10 @@ static jit_patch_list_t *get_patch_list(void)
 {
 	if(pnes_unlikely(!pnes->jit_patch_table))
 	{
-		pnes->jit_patch_table = calloc(1, sizeof(jit_patch_list_t));
+		if(NULL == (pnes->jit_patch_table = calloc(1, sizeof(jit_patch_list_t))))
+		{
+			pnes_fatal("Out of mem (patch list)\n");
+		}
 	}
 
 	return (jit_patch_list_t *)pnes->jit_patch_table;
@@ -101,7 +104,10 @@ static void add_pending_patch(jit_patch_site_t *site)
 	if(l->count == l->capacity)
 	{
 		l->capacity = l->capacity ? l->capacity * 2 : 64;
-		l->entries = realloc(l->entries, l->capacity * sizeof(jit_patch_site_t));
+		if(NULL == (l->entries = realloc(l->entries, l->capacity * sizeof(jit_patch_site_t))))
+		{
+			pnes_fatal("Out of mem (patch list)\n");
+		}
 	}
 
 	l->entries[l->count++] = *site;
@@ -1092,6 +1098,7 @@ static void load_flags(const instruction_t *p)
 		create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, C));
 		emit_mov_r8_m8(clobber1_reg, &rm);
 		emit_shl_r8_i8(clobber1_reg, 8);
+		pnes->valid_flags = 0;
 	}
 	if(rflags & (PNES_FLAG_V | PNES_FLAG_N | PNES_FLAG_Z))
 	{
@@ -1125,6 +1132,7 @@ static bool io_write_memory(const instruction_t *p)
 	switch(p->org_op->mnem)
 	{
 		case mnem_inc:
+		case mnem_dec:
 		case mnem_asl:
 		case mnem_lsr:
 		case mnem_rol:
@@ -1543,7 +1551,6 @@ static bool emit_pointer_access(const instruction_t *p, enc_srcmem read, enc_dst
 
 static pnes_inline bool emit_memory_operation(const instruction_t *p, const il_operand_t *opr, enc_srcmem read, enc_dstmem write, enc_iomem io, u8 arg, enc_ba after)
 {
-	int read_access = (0 == write);
 	oper_t type = p->org_op->oper;
 	rm_operand_t rm;
 
@@ -1593,6 +1600,14 @@ static pnes_inline bool emit_memory_operation(const instruction_t *p, const il_o
 		u8 index_reg = (oper_abs_x == type) ? x_reg : y_reg;
 		const page_info_t *pg = pnes->page_table + pnes_page_idx(opr->addr);
 
+		if(is_io(p, pg) && (pnes_page_idx((u32)opr->addr) != pnes_page_idx((u32)opr->addr + 0xFF)))
+		{
+			// The index can take it out of the page, whose handler knows no other.
+			set_rm_bd(rm, index_reg, opr->addr);
+			emit_lea_r64_m64(memory_reg, &rm);
+			emit_and_r32_i32(memory_reg, 0xFFFF);
+			return emit_pointer_access(p, read, write, io, arg, after);
+		}
 		if(is_io(p, pg))
 		{
 			return emit_io_inst_abs(p, opr->addr, index_reg, io, arg);
@@ -1639,13 +1654,7 @@ static pnes_inline bool emit_memory_operation(const instruction_t *p, const il_o
 				set_rm_bd(rm, index_reg, opr->addr);
 				emit_lea_r64_m64(memory_reg, &rm);
 				emit_and_r32_i32(memory_reg, 0xFFFF);
-
-				const u8 *const start = (const u8 *)(read_access ? jit_read_page_table : jit_write_page_table);
-				const u8 *const end = (const u8 *)(read_access ? jit_read_page_table_end : jit_write_page_table_end);
-				emit_bytes(start, (u64)(end - start));
-				pnes->valid_flags = 0;
-
-				set_rm_b(rm, memory_reg);
+				return emit_pointer_access(p, read, write, io, arg, after);
 			}
 			return emit_memory_inst(p, &rm, read, write, arg, after);
 		}
@@ -1656,11 +1665,13 @@ static pnes_inline bool emit_memory_operation(const instruction_t *p, const il_o
 
 		emit_movzx_r64_r8(clobber0_reg, x_reg);
 		emit_add_r8_i8(clobber0_reg, (u8)opr->addr);
-		//
-		// TODO XXX This operation should be WITHOUT carry. But I am sooo tired of this fucking jit garbage at this point :)
-		//
+		// Two byte reads: the pointer at $FF has its high byte at $00.
 		set_rm_bid(rm, pnes_reg, clobber0_reg, pnes_offsetof(pnes_state_t, ram));
-		emit_movzx_r64_m16(memory_reg, &rm);
+		emit_movzx_r32_m8(memory_reg, &rm);
+		emit_inc_r8(clobber0_reg);
+		emit_movzx_r32_m8(clobber0_reg, &rm);
+		emit_shl_r32_i8(clobber0_reg, 8);
+		emit_or_r32_r32(memory_reg, clobber0_reg);
 
 		return emit_pointer_access(p, read, write, io, arg, after);
 	}
@@ -1792,6 +1803,7 @@ static bool write_op_set_flag(const instruction_t *p, u8 set)
 		//
 		create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, V));
 		emit_mov_m8_i8(&rm, 0);
+		pnes->valid_flags &= (u8)~PNES_FLAG_V;
 	}
 	else
 	{
@@ -1815,9 +1827,10 @@ static void set_cnz_valid(void)
 	pnes->valid_flags = (PNES_FLAG_C | PNES_FLAG_N | PNES_FLAG_Z);
 }
 
-static void add_c_valid(void)
+// rcl / rcr set CF and nothing else that is of use.
+static void only_c_valid(void)
 {
-	pnes->valid_flags |= PNES_FLAG_C;
+	pnes->valid_flags = PNES_FLAG_C;
 }
 
 static void set_nzv_valid(void)
@@ -1854,7 +1867,7 @@ static void mov_io(const instruction_t *p, u8 arg)
 		case mnem_lda:
 		case mnem_ldx:
 		case mnem_ldy:
-			emit_mov_r32_r32(arg, rax);
+			emit_movzx_r64_r8(arg, rax);
 			clear_nz_valid();
 			reg_commit_flags(arg, p->commit_flags);
 			break;
@@ -1885,9 +1898,9 @@ static void add_io(const instruction_t *p, u8 arg)
 	{
 		pnes_fatal("Ok...?\n");
 	}
-	emit_add_r8_i8(a_reg, arg);
+	emit_add_r8_i8(rax, arg);
 	set_nz_valid();
-	reg_commit_flags(a_reg, p->commit_flags);
+	reg_commit_flags(rax, p->commit_flags);
 }
 
 static void emit_inc_r8_i8(u8 dst, u8 v)
@@ -1972,12 +1985,26 @@ static bool write_op_nop(const instruction_t *p)
 	return true;
 }
 
+static void emit_sub_r8_r8(u8 dst, u8 src)
+{
+	rm_operand_t rm;
+	rm.base = dst;
+	emit_enc_op(0x28, src, &rm, 0, 0);
+}
+
 static void adc_io(const instruction_t *p, u8 arg)
 {
 	(void)arg;
 	pnes_trap_assert(arg == a_reg, "Must be A?");
 
-	emit_adc_r8_r8(a_reg, rax);
+	if(0 == pnes->known_c)
+	{
+		emit_add_r8_r8(a_reg, rax);
+	}
+	else
+	{
+		emit_adc_r8_r8(a_reg, rax);
+	}
 	set_all_valid();
 	reg_commit_flags(a_reg, p->commit_flags);
 }
@@ -2023,8 +2050,15 @@ static void sbc_io(const instruction_t *p, u8 arg)
 	(void)arg;
 	pnes_trap_assert(arg == a_reg, "Must be A?");
 
-	emit_cmc();
-	emit_sbb_r8_r8(a_reg, rax);
+	if(1 == pnes->known_c)
+	{
+		emit_sub_r8_r8(a_reg, rax);
+	}
+	else
+	{
+		emit_cmc();
+		emit_sbb_r8_r8(a_reg, rax);
+	}
 	after_sbc();
 	reg_commit_flags(a_reg, p->commit_flags);
 }
@@ -2099,26 +2133,26 @@ static void rcl_io(const instruction_t *p, u8 arg)
 {
 	(void)p;
 	emit_rcl_r8_i8(rax, arg);
-	add_c_valid();
+	only_c_valid();
 	reg_commit_flags(rax, p->commit_flags);	
 }
 
 static bool write_op_rol(instruction_t *p)
 {
-	return encode_many(p, emit_rcl_r8_i8, 0, 0, 0, emit_rcl_m8_i8, rcl_io, add_c_valid);
+	return encode_many(p, emit_rcl_r8_i8, 0, 0, 0, emit_rcl_m8_i8, rcl_io, only_c_valid);
 }
 
 static void rcr_io(const instruction_t *p, u8 arg)
 {
 	(void)p;
 	emit_rcr_r8_i8(rax, arg);
-	add_c_valid();
+	only_c_valid();
 	reg_commit_flags(rax, p->commit_flags);	
 }
 
 static bool write_op_ror(instruction_t *p)
 {
-	return encode_many(p, emit_rcr_r8_i8, 0, 0, 0, emit_rcr_m8_i8, rcr_io, add_c_valid);
+	return encode_many(p, emit_rcr_r8_i8, 0, 0, 0, emit_rcr_m8_i8, rcr_io, only_c_valid);
 }
 
 static void or_io(const instruction_t *p, u8 arg)

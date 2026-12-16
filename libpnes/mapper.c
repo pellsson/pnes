@@ -10,7 +10,6 @@ static void nrom_write_fixed(pnes_state_t *s, u8 v)
 {
 	(void)s;
 	(void)v;
-	pnes_fatal("WRITING TO ROM, value %02X", v);
 }
 
 static void nrom_write(pnes_state_t *s, u16 addr, u8 v)
@@ -18,7 +17,6 @@ static void nrom_write(pnes_state_t *s, u16 addr, u8 v)
 	(void)s;
 	(void)addr;
 	(void)v;
-	pnes_fatal("WRITING TO ROM, %04X = %02X", addr, v);
 }
 
 static void nrom_apply(void)

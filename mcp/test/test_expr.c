@@ -85,6 +85,8 @@ static void test_values(void)
 	pnes->ex_ram[0x1FFF] = 0x44;
 	g_prev->data[pnes_offsetof(pnes_state_t, ram) + 0x86] = 0x70;
 	g_prev->data[pnes_offsetof(pnes_state_t, ram) + 0x87] = 0x01;
+	g_prev->data[pnes_offsetof(pnes_state_t, x)] = 5;
+	g_prev->data[pnes_offsetof(pnes_state_t, a)] = 0x11;
 	pnes->a = 0x80;
 	pnes->x = 0x05;
 	pnes->y = 0xFE;
@@ -179,6 +181,8 @@ static void test_values(void)
 	VALUE("prev(ram16[$86])", 0x0170);
 	VALUE("prev(ram[x + $81])", 0x70);
 	VALUE("prev(ram16[x + $81])", 0x0170);
+	VALUE("prev(a)", 0x11);
+	VALUE("a - prev(a)", 0x80 - 0x11);
 	VALUE("ram[$86] - prev(ram[$86])", 0x0B);
 	VALUE("ram[$86] != prev(ram[$86])", 1);
 	VALUE("prev(ram[$86] + 1) + ram[$86]", 0x71 + 0x7B);

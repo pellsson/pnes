@@ -324,40 +324,51 @@ bool tas_branch_select(tas_t *t, int b)
 	return tas_seek(t, 0, tas_engine_emu);
 }
 
-bool tas_branch_set(tas_t *t, int bi, u32 frame, int what, u8 value)
+bool tas_branch_set_many(tas_t *t, int bi, u32 frame, int what, const u8 *values, u32 n)
 {
-	if((bi <= 0) || !branch_valid(t, bi) || (what < 0) || (what > 2))
+	if((bi <= 0) || !branch_valid(t, bi) || (what < 0) || (what > 2) || (0 == n))
 	{
 		return false;
 	}
 
 	tas_branch_t *b = &t->br[bi];
 
-	if(!branch_reserve(b, frame + 1))
+	if(!branch_reserve(b, frame + n))
 	{
 		return false;
 	}
-	if(frame >= b->num_frames)
+	if((frame + n) > b->num_frames)
 	{
-		b->num_frames = frame + 1;
+		b->num_frames = frame + n; // the gap is already zero
 	}
 
 	u8 *p = (2 == what) ? &b->cmd[frame] : &b->pad[what][frame];
-	if(*p == value)
+	u32 first = 0;
+	while((first < n) && (p[first] == values[first]))
+	{
+		++first;
+	}
+	if(first == n)
 	{
 		return true;
 	}
-	*p = value;
+	memcpy(p + first, values + first, n - first);
+	first += frame;
 
-	branch_drop_kf_after(b, (frame / TAS_KEYFRAME_INTERVAL) + 1);
+	branch_drop_kf_after(b, (first / TAS_KEYFRAME_INTERVAL) + 1);
 
-	if((bi == t->cur) && ((t->frame > frame) || (t->mid && (t->frame == frame))))
+	if((bi == t->cur) && ((t->frame > first) || (t->mid && (t->frame == first))))
 	{
 		const u32 at = t->frame;
 		t->frame = 0xFFFFFFFF;
 		return tas_seek(t, at, tas_engine_emu);
 	}
 	return true;
+}
+
+bool tas_branch_set(tas_t *t, int bi, u32 frame, int what, u8 value)
+{
+	return tas_branch_set_many(t, bi, frame, what, &value, 1);
 }
 
 bool tas_load(tas_t *t, const char *rom, const char *fm2)

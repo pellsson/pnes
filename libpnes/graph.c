@@ -690,6 +690,18 @@ static void prove_calls(graph_t *g)
 
 static void graph_liveness(graph_t *g)
 {
+	// An RTS is only known to go back to its JSR when the call is proven: the callee may
+	// have dropped or replaced its return address.
+	u8 *proven = calloc(g->num_ctx ? g->num_ctx : 1, 1);
+	if(!proven)
+	{
+		pnes_fatal("Out of mem (graph)\n");
+	}
+	for(u32 c = 0; c < g->num_calls; ++c)
+	{
+		proven[g->calls[c].callee_ctx] = (gverdict_collapsible == g->calls[c].verdict);
+	}
+
 	for(u32 n = 0; n < g->num_nodes; ++n)
 	{
 		g->nodes[n].live_in = g->nodes[n].flags_use;
@@ -705,7 +717,8 @@ static void graph_liveness(graph_t *g)
 			u8 out = 0;
 			for(u32 s = 0; s < node->num_succ; ++s)
 			{
-				out |= (GRAPH_NO_NODE == node->succ[s]) ? GRAPH_FLAGS_NVZC : g->nodes[node->succ[s]].live_in;
+				const bool unknown = (GRAPH_NO_NODE == node->succ[s]) || ((gedge_return == node->succ_kind[s]) && !proven[node->ctx]);
+				out |= unknown ? GRAPH_FLAGS_NVZC : g->nodes[node->succ[s]].live_in;
 			}
 			if(gterm_none == node->term)
 			{
@@ -720,6 +733,7 @@ static void graph_liveness(graph_t *g)
 		}
 	}
 	while(changed);
+	free(proven);
 }
 
 graph_t *graph_build(u16 entry, const graph_limits_t *limits)

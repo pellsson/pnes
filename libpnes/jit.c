@@ -183,6 +183,10 @@ static void insert_instruction(block_t **block, u32 index, il_op_t op,
 static block_t *create_block(u16 addr)
 {
 	block_t *b = malloc(sizeof(*b) + sizeof(b->instr[0]) * DEFAULT_NUM_INSTR);
+	if(!b)
+	{
+		pnes_fatal("Out of mem (block)\n");
+	}
 	memset(b, 0, sizeof(*b));
 	b->alloc_instr = DEFAULT_NUM_INSTR;
 	b->bank_id = JIT_FIXED_BANK;
@@ -452,7 +456,12 @@ static void add_bit_instruction(block_t **b, il_cpustate_t *cs, const decode_t *
 static void add_transfer_instruction(block_t **b, il_cpustate_t *cs, const decode_t *d, il_oper_type_t src, il_oper_type_t dst)
 {
 	cs->reg[dst] = cs->reg[src];
-	if(il_oper_sp != dst)
+	if(il_oper_sp == dst)
+	{
+		// Pushes and pulls are not tracked: SP is never a known value.
+		cs->reg[dst].state = il_regstate_dirty;
+	}
+	else
 	{
 		if(il_regstate_const == cs->reg[dst].state)
 		{
@@ -711,10 +720,15 @@ static bool try_trivial_merge(instruction_t *a, instruction_t *b)
 	il_operand_t *bdst = b->operand + 0;
 	il_operand_t *bsrc = b->operand + 1;
 
+	// The same instruction twice, on a register or on plain RAM: an IO page has to see both writes.
+	const bool same_mode = a->org_op && b->org_op && (a->org_op->oper == b->org_op->oper);
+	const bool plain = (il_oper_mem != adst->type) || (adst->addr < 0x1F00);
+
 	if (a->operation == b->operation
 		&& adst->type == bdst->type && adst->value == bdst->value
 		&& asrc->type == bsrc->type
-		&& a->flags == b->flags)
+		&& a->flags == b->flags
+		&& same_mode && plain)
 	{
 		if ((asrc->immidiate & 0x80) != ((asrc->immidiate + bsrc->immidiate) & 0x80))
 		{
@@ -1502,8 +1516,8 @@ restart:
 				add_bit_instruction(&b, &cs, &d);
 				break;
 			default:
-				pnes_errorf("Unable to translate opcode!\n");
-				exit(123);
+				// Not an instruction: it jams the CPU if it is ever run (get_next_jit_page).
+				goto cut_before;
 		}
 
 		if((is_store(d.op->mnem) || is_rmw(d.op->mnem))
@@ -1701,9 +1715,8 @@ jit_page_t *get_next_jit_page(void)
 	const page_info_t *pg = pnes->page_table + pnes_page_idx(pnes->pc);
 	if(pg->flags & (PAGE_FLAG_IO_READ | PAGE_FLAG_VOLATILE))
 	{
-		const bool exact = pnes->jit_exact_timing;
 		emu_sync_to_status();
-		while((pg->flags & (PAGE_FLAG_IO_READ | PAGE_FLAG_VOLATILE)) && !(exact && (pnes->intclk <= 0)))
+		while((pg->flags & (PAGE_FLAG_IO_READ | PAGE_FLAG_VOLATILE)) && (pnes->intclk > 0))
 		{
 			emu_step();
 			PNES_STAT(pnes_stats->interp_steps++);
@@ -1719,6 +1732,15 @@ jit_page_t *get_next_jit_page(void)
 	if((page = jit_find_block(pnes->pc)))
 	{
 		return page;
+	}
+
+	decode_t d;
+	if(pnes->jammed || (decode_at(&d, pnes->pc) && (mnem_invalid == d.op->mnem)))
+	{
+		emu_sync_to_status();
+		emu_step();
+		emu_sync_from_status();
+		return NULL;
 	}
 	return translate_at(pnes->pc);
 }
@@ -1782,7 +1804,11 @@ u32 jit_exec(void)
 
 	if(NULL == (jit_page = get_next_jit_page()))
 	{
-		if(pnes->jit_exact_timing && (pnes->intclk <= 0))
+		if(pnes->jammed)
+		{
+			return JIT_EXIT_INFINITE_LOOP;
+		}
+		if(pnes->intclk <= 0)
 		{
 			return JIT_EXIT_INTERRUPT;
 		}
@@ -1811,7 +1837,11 @@ u32 jit_exec(void)
 		{
 			if(NULL == (jit_page = get_next_jit_page()))
 			{
-				if(pnes->jit_exact_timing && (pnes->intclk <= 0))
+				if(pnes->jammed)
+				{
+					return JIT_EXIT_INFINITE_LOOP;
+				}
+				if(pnes->intclk <= 0)
 				{
 					return JIT_EXIT_INTERRUPT;
 				}
