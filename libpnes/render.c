@@ -2,12 +2,7 @@
 #include "mapper.h"
 #include "mappers/mmc2.h"
 
-//
-// Software renderer: draws the frame that just finished into a 256x240 buffer of
-// 0xAABBGGRR pixels (R,G,B,A in memory). Call it from the end-of-frame callback: the
-// per-frame scroll timeline it reads is cleared right after that callback returns.
-// Reentrant; all state comes from inst.
-//
+// Call from the end-of-frame callback: the scroll timeline is cleared after it.
 #define rgb_u32(r, g, b) \
     (0xFF000000 | (((b) & 0xFF) << 16) | (((g) & 0xFF) << 8) | ((r) & 0xFF))
 
@@ -34,7 +29,6 @@ static pnes_inline u8 chr_read8(const pnes_state_t *inst, u16 addr)
     return inst->chr_table[idx].data[ chr_page_off(addr) ];
 }
 
-// Pattern data: through the CHR mapping, or from the two 4K tables given (MMC2, see below).
 static pnes_inline u8 pattern_read8(const pnes_state_t *inst, const u8 *const *tables, u16 addr)
 {
     return tables ? tables[addr >> 12][addr & 0x0FFF] : chr_read8(inst, addr);

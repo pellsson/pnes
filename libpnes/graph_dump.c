@@ -2,10 +2,6 @@
 
 #ifdef PNES_STATS
 
-//
-// Region graph dump (stats=yes builds): JSON per graph for tools/graphview.py, and a summary.
-//
-
 #include "decode.h"
 
 #if defined(PNES_WIN)
@@ -185,10 +181,6 @@ static void write_summary(FILE *fp, const graph_t *g, const char *name)
 	fprintf(fp, "\n\n");
 }
 
-//
-// Which (bank, ROM address) are already inside a dumped graph, as a bit set over the bank
-// linear ROM index (the same space as JIT_INDEX).
-//
 typedef struct covered
 {
 	u8 *bits;
@@ -365,9 +357,6 @@ bool pnes_graph_dump(const char *outdir, const graph_limits_t *limits, u32 max_h
 		graph_free(g);
 	}
 
-	//
-	// Hottest block entries (by stats count) not inside a graph dumped so far.
-	//
 	if(ok && pnes_stats && max_hot)
 	{
 		hot_entry_t *hot = calloc(0x10000, sizeof(*hot));
@@ -416,4 +405,4 @@ bool pnes_graph_dump(const char *outdir, const graph_limits_t *limits, u32 max_h
 	return ok;
 }
 
-#endif // PNES_STATS
+#endif

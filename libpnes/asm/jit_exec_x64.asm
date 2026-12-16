@@ -142,7 +142,6 @@ jit_exit_int_reason:
 		jmp jit_exit
 
 jit_find_branch:
-		; jit_entry holds a host entry per guest PC, untranslated PCs (and RAM) point at jit_not_translated.
 		movzx transfer_reg32, transfer_reg16
 		jmp [pnes_reg + transfer_reg*8 + pnes_state_t.jit_entry]
 

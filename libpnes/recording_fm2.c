@@ -5,13 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-//
-// FM2 is FCEUX's text movie format: a run of "key value" header lines followed by one
-// "|cmd|port0|port1|...|" line per frame. Button columns are "RLDUTSBA" (leftmost = Right),
-// a non-'.' character meaning pressed, which maps to the NES button byte the controller
-// returns (bit0=A .. bit7=Right). romChecksum is "base64:" + the MD5 of the ROM excluding
-// the 16-byte iNES header, i.e. pnes->rom_md5.
-//
+// One "|cmd|port0|port1|...|" line per frame; buttons are "RLDUTSBA".
+// romChecksum is "base64:" + the MD5 of the ROM without its iNES header.
 
 static int b64_val(char c)
 {
@@ -30,7 +25,7 @@ static int b64_decode(const char *in, u8 *out, int out_max)
 	{
 		int v;
 		if(*in == '=') break;
-		if((v = b64_val(*in)) < 0) continue; // skip whitespace / unknown
+		if((v = b64_val(*in)) < 0) continue;
 		acc = (acc << 6) | v;
 		if((bits += 6) >= 8)
 		{
@@ -42,7 +37,6 @@ static int b64_decode(const char *in, u8 *out, int out_max)
 	return n;
 }
 
-// Button column -> NES byte: column i is bit (7 - i); any non-'.'/' ' char is pressed.
 static u8 parse_buttons(const char *f, int len)
 {
 	u8 b = 0;
@@ -69,8 +63,6 @@ static u32 parse_uint(const char *f, int len)
 	return v;
 }
 
-// Split one input line "|cmd|p0|p1|..." into fields (pointer + length), skipping the
-// leading '|'. Returns the field count.
 #define FM2_MAX_FIELDS 6
 static int split_fields(const char *line, const char **fields, int *lengths)
 {
@@ -107,7 +99,6 @@ static int split_fields(const char *line, const char **fields, int *lengths)
 	return nf;
 }
 
-// Header "key value": key is the first token, value the rest (leading spaces stripped).
 static int header_match(const char *line, const char *key, const char **value)
 {
 	size_t klen = strlen(key);
@@ -138,9 +129,6 @@ pnes_recording_t *recording_parse_fm2(const char *data)
 	u8 want_md5[16] = { 0 };
 	u32 num_frames = 0;
 
-	//
-	// Pass 1: parse the header and count input lines.
-	//
 	for(const char *line = data; *line; )
 	{
 		const char *eol = line;
@@ -188,9 +176,6 @@ pnes_recording_t *recording_parse_fm2(const char *data)
 		goto fail;
 	}
 
-	//
-	// Pass 2: fill per-frame temp arrays.
-	//
 	c0 = malloc(num_frames);
 	c1 = malloc(num_frames);
 	cmd = malloc(num_frames);
@@ -218,7 +203,6 @@ pnes_recording_t *recording_parse_fm2(const char *data)
 			u8 command = (nf > 0) ? (u8)parse_uint(fields[0], lengths[0]) : 0;
 			cmd[f] = command;
 
-			// Fixed columns: field[1] = port0, field[2] = port1.
 			c0[f] = (port_enabled[0] && (nf > 1)) ? parse_buttons(fields[1], lengths[1]) : 0;
 			c1[f] = (port_enabled[1] && (nf > 2)) ? parse_buttons(fields[2], lengths[2]) : 0;
 			++f;
@@ -226,7 +210,7 @@ pnes_recording_t *recording_parse_fm2(const char *data)
 
 		line = (*eol == 0) ? eol : (eol + 1);
 	}
-	num_frames = f; // in case the second pass saw fewer (shouldn't happen)
+	num_frames = f;
 
 	rec = recording_build(c0, c1, cmd, num_frames, 0 != port_enabled[0], 0 != port_enabled[1]);
 

@@ -6,7 +6,6 @@
 // regs: 0 PRG bank ($A000), 1-2 CHR bank of table 0 for latch $FD / $FE ($B000, $C000),
 // 3-4 the same for table 1 ($D000, $E000), 5 mirroring ($F000), 6-7 the latches of table 0
 // and 1 (0: $FD, 1: $FE). Writes to $8000-$9FFF do nothing.
-//
 #define PRG(s)					((s)->mapper_regs[0])
 #define CHR(s, table, latch)	((s)->mapper_regs[1 + ((table) * 2) + (latch)])
 #define MIRRORING(s)			((s)->mapper_regs[5])
@@ -54,7 +53,6 @@ static void write_reg(pnes_state_t *s, u32 reg, u8 v)
 {
 	PNES_STAT(pnes_stats->io_write[0xA000 + (reg * 0x1000)]++);
 
-	// 4 bits of PRG bank, 5 of CHR bank, 1 of mirroring.
 	v &= (0 == reg) ? 0x0F : (5 == reg) ? 0x01 : 0x1F;
 	if(v != s->mapper_regs[reg])
 	{

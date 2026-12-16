@@ -1,7 +1,4 @@
-// Poor man's sampling profiler: launches a command, samples the RIP of its main thread
-// (SuspendThread / GetThreadContext) for N seconds, then symbolizes (dbghelp) or maps
-// samples onto a pnes --blockmap file.
-//   sampler <seconds> <blockmap> <out> <cmdline...>
+// sampler <seconds> <blockmap> <out> <cmdline...>
 #include <windows.h>
 #include <dbghelp.h>
 #include <stdio.h>
@@ -96,7 +93,7 @@ int main(int argc, char **argv)
 	if(!CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) { printf("CreateProcess failed %lu\n", GetLastError()); return 1; }
 	SetThreadAffinityMask(pi.hThread, 2);
 	SetThreadAffinityMask(GetCurrentThread(), 8);
-	Sleep(1500); // warm up, translation done
+	Sleep(1500);
 
 	LARGE_INTEGER f, t0, t;
 	QueryPerformanceFrequency(&f);
@@ -111,7 +108,6 @@ int main(int argc, char **argv)
 		ctx.ContextFlags = CONTEXT_CONTROL;
 		if(GetThreadContext(pi.hThread, &ctx)) { add(ctx.Rip); ++n; }
 		ResumeThread(pi.hThread);
-		// ~20 kHz
 		LARGE_INTEGER w;
 		do { QueryPerformanceCounter(&w); } while((w.QuadPart - t.QuadPart) * 20000 < f.QuadPart);
 	}
@@ -120,7 +116,6 @@ int main(int argc, char **argv)
 	SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES);
 	SymInitialize(pi.hProcess, NULL, TRUE);
 
-	// Compact and sort the samples.
 	int m = 0;
 	for(unsigned i = 0; i < HSIZE; ++i) if(table[i].rip) table[m++] = table[i];
 	qsort(table, m, sizeof(bucket_t), cmp_bucket);
@@ -149,7 +144,6 @@ int main(int argc, char **argv)
 	fprintf(out, "outside JIT code:\n");
 	for(int i = 0; i < nsyms && i < 40; ++i) fprintf(out, "  %6.2f%%  %s\n", 100.0 * syms[i].samples / n, syms[i].name);
 
-	// Per block, then per host RIP (offset in block) for the hottest blocks.
 	block_t *sorted = malloc(nblocks * sizeof(block_t));
 	memcpy(sorted, blocks, nblocks * sizeof(block_t));
 	qsort(sorted, nblocks, sizeof(block_t), cmp_block);

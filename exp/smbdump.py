@@ -1,13 +1,3 @@
-# Dump all JIT code under the original SMB source lines.
-#
-#   bin\pnes_dump.exe smb.nes --blockmap exp\smbdump\bm.txt --graphs <frames> exp\smbdump\graphs
-#   python exp\smbdump.py
-#
-# Inputs : smb.asm, smb.nes, exp\smbdump\bm.txt (+ .il, written by stats.c /
-#          jit_build_x64.c), bin\pnes_dump.map (link /MAP, names the C helpers the JIT calls).
-# Outputs: exp\smbdump\smb_jit.asm  smb.asm with the host code of every guest instruction under it
-#          exp\smbdump\blocks.txt   every block linear, guest source interleaved
-#          exp\smbdump\labels.txt   label -> address (from smb.asm aligned against the ROM)
 import bisect, collections, json, os, re, sys
 import capstone
 from capstone import x86
@@ -25,10 +15,6 @@ OPCODES = json.load(open(os.path.join(root, 'libpnes', 'gen', 'opcodes.json')))
 OPLEN = {'NONE': 1, 'ACC': 1, 'IMM': 2, 'ZPG': 2, 'ZPG_X': 2, 'ZPG_Y': 2, 'IND_X': 2, 'IND_Y': 2, 'REL': 2,
          'ABS': 3, 'ABS_X': 3, 'ABS_Y': 3, 'IND': 3, 'JMP': 3}
 
-#
-# smb.asm: walk it from .org $8000, instruction sizes from the opcode in the ROM (so no need to
-# know x816's zero page / absolute choices), .db / .dw sizes from the item count.
-#
 rom = open(ROM, 'rb').read()[16:16 + 0x8000]
 
 def strip_comment(s):
@@ -64,9 +50,9 @@ def parse_num(s):
 
 src = open(ASM, encoding='latin-1').read().split('\n')
 src = [l.rstrip('\r') for l in src]
-line_addr = {}      # source line index -> guest address (instructions only)
-addr_line = {}      # guest address -> source line index
-labels = {}         # name -> address
+line_addr = {}
+addr_line = {}
+labels = {}
 addr_labels = collections.defaultdict(list)
 ram_names = collections.defaultdict(list)
 pc = None
@@ -128,9 +114,6 @@ def ram_name(a):
             return '%s+%d' % (ram_names[a - d][0], d)
     return ''
 
-#
-# pnes state fields and image base from the .il header, C symbols from the map.
-#
 image_base = 0
 fields = []
 il_lines = []
@@ -181,9 +164,6 @@ def c_symbol(a):
         return None
     return syms[i][1] + ('+%X' % (a - sym_addrs[i]) if a != sym_addrs[i] else '')
 
-#
-# Blocks: bm.txt and bm.txt.il are written one line per block in the same order.
-#
 Block = collections.namedtuple('Block', 'idx host end entry guest bank code ils')
 blocks = []
 bm_lines = [l.split() for l in open(BM) if len(l.split()) == 5]
@@ -248,17 +228,13 @@ def disasm(b):
         res.append((ins.address - b.host, ins.size, text))
     return res
 
-#
-# Bucket each block's host instructions under its IL instructions, then group consecutive IL
-# instructions of the same guest instruction (and inline copy).
-#
 Chunk = collections.namedtuple('Chunk', 'block guest ctx ops insns nbytes')
-chunks_at = collections.defaultdict(list)   # guest address -> [Chunk]
+chunks_at = collections.defaultdict(list)
 block_chunks = {}
 block_pre = {}
 for b in blocks:
-    groups = []     # [guest, ctx, il ops, insns, bytes]
-    il_group = []   # IL index -> group index
+    groups = []
+    il_group = []
     for o, g, ctx, op in b.ils:
         if not groups or (groups[-1][0], groups[-1][1]) != (g, ctx):
             groups.append([g, ctx, [], [], 0])
@@ -288,9 +264,6 @@ def block_header(b):
     return '==== %s (%s) bank %d host %016X size %X entry +%X' % (bname(b), guest_label(b.guest), b.bank,
                                                                    b.host, len(b.code), b.entry - b.host)
 
-#
-# smb_jit.asm
-#
 starts_at = collections.defaultdict(list)
 for b in blocks:
     starts_at[b.guest].append(b)
@@ -309,9 +282,6 @@ with open(os.path.join(out_dir, 'smb_jit.asm'), 'w', encoding='latin-1') as f:
             for o, t in c.insns:
                 f.write(';|      %4X  %s\n' % (o, t))
 
-#
-# blocks.txt
-#
 with open(os.path.join(out_dir, 'blocks.txt'), 'w', encoding='latin-1') as f:
     for b in sorted(blocks, key=lambda b: (b.guest, b.idx)):
         f.write('\n' + block_header(b) + '\n')

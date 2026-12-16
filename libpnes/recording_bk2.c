@@ -5,33 +5,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-//
-// BK2 is BizHawk's movie format: a zip archive. Two of its files matter here:
-//
-//   Header.txt     "Key Value" lines. Platform must be NES, SHA1 names the ROM: the hash of
-//                  the whole ROM file, iNES header included (pnes->rom_sha1 has the candidates).
-//   Input Log.txt  "[Input]", a "LogKey:" line naming the columns, one line per frame, "[/Input]":
-//
-//                  LogKey:#Power|Reset|#P1 Up|P1 Down|P1 Left|P1 Right|P1 Start|P1 Select|P1 B|P1 A|
-//                  |..|.......A|
-//
-//                  '#' starts a group, groups are the '|' separated parts of a frame line. A
-//                  button is one character, '.' when it is not pressed. An axis (not used by a
-//                  NES pad) is a number followed by a comma.
-//
-// A movie that starts from a savestate cannot be played.
-//
-// A recording counts frames the way FCEUX does, whose power-on pnes follows, and that takes
-// one frame more than BizHawk's before the same input is read: the movie's frames are put one
-// frame later, behind an empty one. (Found with a full-length NesHawk movie, which only stays
-// in sync that way.)
-//
+// LogKey:#Power|Reset|#P1 Up|P1 Down|P1 Left|P1 Right|P1 Start|P1 Select|P1 B|P1 A|
+// |..|.......A|
+// BizHawk reads the same input one frame earlier than FCEUX: the movie is put one frame later.
 #define BK2_LEAD_FRAMES 1
 
-
-// ---------------------------------------------------------------------------------------
-// Inflate (RFC 1951), the only compression a BK2 uses. Decodes into a buffer of known size.
-// ---------------------------------------------------------------------------------------
 
 #define HUFF_MAX_BITS 15
 #define HUFF_MAX_SYMBOLS 288
@@ -44,13 +22,12 @@ typedef struct inflate
 	u8 *out;
 	size_t out_size;
 	size_t out_pos;
-	u32 bits;		// not yet consumed, lowest bit first
+	u32 bits;
 	u32 num_bits;
-	bool failed;	// ran out of input
+	bool failed;
 }
 inflate_t;
 
-// Canonical Huffman code: how many codes of each length, and the symbols ordered by code.
 typedef struct huffman
 {
 	u16 count[HUFF_MAX_BITS + 1];
@@ -58,7 +35,7 @@ typedef struct huffman
 }
 huffman_t;
 
-static u32 take_bits(inflate_t *s, u32 n) // n <= 16
+static u32 take_bits(inflate_t *s, u32 n)
 {
 	while(s->num_bits < n)
 	{
@@ -77,7 +54,6 @@ static u32 take_bits(inflate_t *s, u32 n) // n <= 16
 	return v;
 }
 
-// Returns 0 for a complete code, > 0 for an incomplete one, < 0 for an impossible one.
 static int huffman_build(huffman_t *h, const u8 *lengths, u32 n)
 {
 	u16 offset[HUFF_MAX_BITS + 1];
@@ -90,7 +66,7 @@ static int huffman_build(huffman_t *h, const u8 *lengths, u32 n)
 	}
 	if(h->count[0] == n)
 	{
-		return 0; // no codes at all: fine as long as none is ever decoded
+		return 0;
 	}
 
 	for(u32 len = 1; len <= HUFF_MAX_BITS; ++len)
@@ -117,12 +93,11 @@ static int huffman_build(huffman_t *h, const u8 *lengths, u32 n)
 	return left;
 }
 
-// One symbol, or -1 if the bits are not a code (or the input ended).
 static int huffman_decode(inflate_t *s, const huffman_t *h)
 {
-	int code = 0;	// the bits so far
-	int first = 0;	// first code of this length
-	int index = 0;	// of that code's symbol
+	int code = 0;
+	int first = 0;
+	int index = 0;
 
 	for(u32 len = 1; len <= HUFF_MAX_BITS; ++len)
 	{
@@ -146,7 +121,6 @@ static int huffman_decode(inflate_t *s, const huffman_t *h)
 
 static bool inflate_stored(inflate_t *s)
 {
-	// Starts at the next byte: the length and its complement, then the bytes.
 	s->bits = 0;
 	s->num_bits = 0;
 	if((s->in_size - s->in_pos) < 4)
@@ -197,7 +171,6 @@ static bool inflate_codes(inflate_t *s, const huffman_t *lit, const huffman_t *d
 			return true;
 		}
 
-		// A copy of len bytes from d bytes back (it may overlap what it writes).
 		sym -= 257;
 		if(sym >= 29)
 		{
@@ -254,7 +227,6 @@ static bool inflate_dynamic(inflate_t *s)
 		return false;
 	}
 
-	// The code the two tables' lengths are written in.
 	memset(lengths, 0, 19);
 	for(u32 i = 0; i < num_code; ++i)
 	{
@@ -305,7 +277,6 @@ static bool inflate_dynamic(inflate_t *s)
 		i += repeat;
 	}
 
-	// There has to be an end-of-block code. A table may be incomplete only with a single code.
 	if(0 == lengths[256])
 	{
 		return false;
@@ -324,7 +295,6 @@ static bool inflate_dynamic(inflate_t *s)
 	return inflate_codes(s, &lit, &dist);
 }
 
-// True if in inflates to exactly out_size bytes.
 static bool inflate(const u8 *in, size_t in_size, u8 *out, size_t out_size)
 {
 	inflate_t s = { in, in_size, 0, out, out_size, 0, 0, 0, false };
@@ -352,10 +322,6 @@ static bool inflate(const u8 *in, size_t in_size, u8 *out, size_t out_size)
 		}
 	}
 }
-
-// ---------------------------------------------------------------------------------------
-// Zip: one named file out of the archive.
-// ---------------------------------------------------------------------------------------
 
 static u32 rd16(const u8 *p)
 {
@@ -398,14 +364,9 @@ static bool name_is(const u8 *name, u32 len, const char *want)
 	return true;
 }
 
-//
-// The file called name (case does not matter), NUL terminated, or NULL: not a zip, not in
-// it, damaged, or stored in a way that is not handled (encrypted, zip64, a compression other
-// than deflate). The sizes come from the central directory: a local header may not have them.
-//
 static u8 *zip_extract(const u8 *zip, size_t size, const char *name, size_t *out_size)
 {
-	// The end record is the last thing in the file, only an archive comment may follow it.
+	// The end record is last; only an archive comment may follow it.
 	if(size < 22)
 	{
 		return NULL;
@@ -492,16 +453,11 @@ static u8 *zip_extract(const u8 *zip, size_t size, const char *name, size_t *out
 	return NULL;
 }
 
-// ---------------------------------------------------------------------------------------
-// The movie.
-// ---------------------------------------------------------------------------------------
-
-// What a column of the input log drives: a bit of one of the three streams, or nothing.
 enum { stream_none, stream_pad0, stream_pad1, stream_cmd };
 
 typedef struct bk2_column
 {
-	u8 group;	// which '|' separated part of a frame line it is in
+	u8 group;
 	u8 stream;
 	u8 bit;
 }
@@ -509,7 +465,6 @@ bk2_column_t;
 
 #define BK2_MAX_COLUMNS 96
 
-// The log key BizHawk writes for a NES with two standard pads, for a movie that has none.
 static const char default_log_key[] =
 	"#Power|Reset|#P1 Up|P1 Down|P1 Left|P1 Right|P1 Start|P1 Select|P1 B|P1 A|"
 	"#P2 Up|P2 Down|P2 Left|P2 Right|P2 Start|P2 Select|P2 B|P2 A|";
@@ -537,7 +492,6 @@ static bool text_is(const char *p, size_t len, const char *want)
 	return (len == strlen(want)) && (0 == memcmp(p, want, len));
 }
 
-// Header "Key Value": true (and the value, up to the end of the line) if the line has that key.
 static bool header_value(const char *line, const char *eol, const char *key, const char **value, size_t *value_len)
 {
 	const size_t klen = strlen(key);
@@ -563,7 +517,6 @@ static bool header_is_true(const char *value, size_t len)
 	return text_is(value, len, "True") || text_is(value, len, "true") || text_is(value, len, "1");
 }
 
-// Platform and ROM checks. Messages name what is wrong.
 static bool check_header(const char *text)
 {
 	bool have_sha1 = false;
@@ -621,7 +574,6 @@ static bool check_header(const char *text)
 	return true;
 }
 
-// "P1 Up" and the like to a stream and bit. Anything else (other devices, FDS, ...) is ignored.
 static void map_column(bk2_column_t *col, const char *name, size_t len)
 {
 	static const struct { const char *name; u8 bit; } buttons[] =
@@ -652,7 +604,6 @@ static void map_column(bk2_column_t *col, const char *name, size_t len)
 	}
 }
 
-// The columns of a log key ("#Power|Reset|#P1 Up|..."), in order. Returns how many.
 static u32 parse_log_key(const char *key, const char *end, bk2_column_t *cols)
 {
 	u32 n = 0;
@@ -681,10 +632,9 @@ static u32 parse_log_key(const char *key, const char *end, bk2_column_t *cols)
 	return n;
 }
 
-// One frame line ("|..|.......A|") into the three bytes of the frame.
 static void parse_frame(const char *line, const char *eol, const bk2_column_t *cols, u32 num_cols, u8 out[4])
 {
-	const char *p = line + 1; // after the leading '|'
+	const char *p = line + 1;
 	u32 c = 0;
 
 	for(u32 group = 0; (p < eol) && (c < num_cols); ++group)
@@ -699,10 +649,9 @@ static void parse_frame(const char *line, const char *eol, const bk2_column_t *c
 		{
 			if(p >= bar)
 			{
-				continue; // the line has fewer columns than the key
+				continue;
 			}
 
-			// An axis is a number and a comma, a button a single character.
 			const char *comma = p;
 			while((comma < bar) && ((' ' == *comma) || ('-' == *comma) || ((*comma >= '0') && (*comma <= '9'))))
 			{
@@ -744,9 +693,6 @@ pnes_recording_t *recording_parse_bk2(const u8 *zip, size_t size)
 		goto done;
 	}
 
-	//
-	// Pass 1: the log key and the number of frames.
-	//
 	u32 num_cols = parse_log_key(default_log_key, default_log_key + strlen(default_log_key), cols);
 	u32 num_frames = BK2_LEAD_FRAMES;
 	for(const char *line = log; *line; )
@@ -776,9 +722,6 @@ pnes_recording_t *recording_parse_bk2(const u8 *zip, size_t size)
 		has_pad[1] = has_pad[1] || (stream_pad1 == cols[c].stream);
 	}
 
-	//
-	// Pass 2: the frames.
-	//
 	pad0 = malloc(num_frames);
 	pad1 = malloc(num_frames);
 	cmd = malloc(num_frames);
@@ -798,7 +741,7 @@ pnes_recording_t *recording_parse_bk2(const u8 *zip, size_t size)
 		const char *eol = line_end(line);
 		if('|' == *line)
 		{
-			u8 frame[4] = { 0, 0, 0, 0 }; // indexed by stream
+			u8 frame[4] = { 0, 0, 0, 0 };
 			parse_frame(line, eol, cols, num_cols, frame);
 			pad0[f] = frame[stream_pad0];
 			pad1[f] = frame[stream_pad1];

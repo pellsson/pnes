@@ -54,7 +54,7 @@ pnes_inline static void interrupt(int_type_t type)
 	}
 	else
 	{
-		// Reset goes through the same three pushes with writes suppressed: SP is $FD after power on.
+		// Reset does the three pushes without writing: SP ends at $FD.
 		pnes->sp -= 3;
 	}
 	pnes->status |= PNES_FLAG_I;
@@ -99,7 +99,6 @@ pnes_inline static void interrupt(int_type_t type)
 	pnes->status = (pnes->status & ~PNES_FLAG_C) | ((reg >= v) ? PNES_FLAG_C : 0)
 #define EXECUTE_LOAD(reg) update_nz(reg = v)
 #define EXECUTE_STORE(reg) pnes_write_u8(addr, reg)
-// A taken branch costs one more cycle, two if it lands in another page.
 #define EXECUTE_BRANCH(flag, c) \
 	if((c) == (pnes->status & (flag))) \
 	{ \
@@ -214,7 +213,6 @@ pnes_inline static void interrupt(int_type_t type)
 	pnes->emuclk += PNES_CPU_TO_MASTER(n); \
 	pnes->intclk -= PNES_CPU_TO_MASTER(n)
 
-// Indexed reads cost one more cycle when the index carries into the next page.
 #define UPDATE_CYCLES_PAGE_CROSS(base, addr) \
 	if(((base) ^ (addr)) & 0xFF00) \
 	{ \

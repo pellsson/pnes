@@ -1,4 +1,3 @@
-# classify.py <blockmap> <prof>: samples and static counts per host instruction class, all JIT blocks.
 import os, re, subprocess, sys, collections
 bm, prof = sys.argv[1], sys.argv[2]
 here = os.path.dirname(os.path.abspath(__file__))
@@ -64,7 +63,6 @@ for l in dis.splitlines():
 top.sort(reverse=True)
 for n, b, o, i in top[:40]: print('%6.2f%%  %s+%-5d %s' % (100.0*n/total, b, o, i))
 print()
-# RTS windows: from 'movzx rdx,word ptr [rdi+r14+...141h]' to the next 'jmp qword ptr [rdi+rdx*8'
 cur=None; hot={}; inrts=False; rts=0; disp=0; nrts=0; ind=0
 for l in dis.splitlines():
     m = re.match(r'(blk_[0-9A-F]+):', l)

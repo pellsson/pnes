@@ -1,11 +1,6 @@
 #include "expr.h"
 #include "test.h"
 
-//
-// Expression tests: known values, syntax errors, and random expressions where the compiled
-// code must agree with the interpreter on random states.
-//
-
 static pnes_snapshot_t *g_prev;
 static expr_ctx_t g_ctx;
 
@@ -36,7 +31,6 @@ static void randomize_state(void)
 	pnes->pc = (u16)rnd();
 	pnes_snapshot_save(g_prev);
 
-	// The live state differs from the reference in some bytes, so prev() is visible.
 	for(u32 i = 0; i < 300; ++i)
 	{
 		pnes->ram[rnd() & 0x7FF] = (u8)rnd();
@@ -51,7 +45,6 @@ static void randomize_state(void)
 	g_ctx.input[1] = rnd() & 0xFF;
 }
 
-// Evaluate text both ways; they must agree. Returns the value.
 static s64 both(const char *text)
 {
 	static expr_t e;
@@ -102,7 +95,6 @@ static void test_values(void)
 	g_ctx.input[0] = 0x81;
 	g_ctx.input[1] = 0x02;
 
-	// numbers and arithmetic
 	VALUE("42", 42);
 	VALUE("$FF", 255);
 	VALUE("0x1f", 31);
@@ -135,7 +127,6 @@ static void test_values(void)
 	VALUE("(0 - 9223372036854775807 - 1) / -1", (s64)0x8000000000000000ULL);
 	VALUE("(0 - 9223372036854775807 - 1) % -1", 0);
 
-	// comparisons and logic
 	VALUE("3 < 4", 1);
 	VALUE("4 < 3", 0);
 	VALUE("3 <= 3", 1);
@@ -155,7 +146,6 @@ static void test_values(void)
 	VALUE("3!=4", 1);
 	VALUE("!1==0", 1);
 
-	// functions
 	VALUE("s8($FF)", -1);
 	VALUE("s8($7F)", 127);
 	VALUE("s8($180)", -128);
@@ -169,23 +159,22 @@ static void test_values(void)
 	VALUE("min(max(1, 2), 3)", 2);
 	VALUE("MAX(1,2)", 2);
 
-	// memory
 	VALUE("ram[$86]", 0x7B);
 	VALUE("ram[134]", 0x7B);
 	VALUE("RAM[$86]", 0x7B);
 	VALUE("ram16[$86]", 0x027B);
-	VALUE("ram[$886]", 0x7B); // RAM is mirrored every 2K
+	VALUE("ram[$886]", 0x7B);
 	VALUE("ram[$1886]", 0x7B);
-	VALUE("ram16[$7FF]", 0x2211); // wraps into the mirror
+	VALUE("ram16[$7FF]", 0x2211);
 	VALUE("ram[$6010]", 0x99);
-	VALUE("ram16[$7FFF]", 0x44); // the second byte is outside memory
-	VALUE("ram[$2002]", 0); // registers are not memory
+	VALUE("ram16[$7FFF]", 0x44);
+	VALUE("ram[$2002]", 0);
 	VALUE("ram[$8000]", 0);
 	VALUE("ram[-1]", 0);
-	VALUE("ram[$80 + 6]", 0x7B); // constant address arithmetic
-	VALUE("ram[x + $81]", 0x7B); // computed address
+	VALUE("ram[$80 + 6]", 0x7B);
+	VALUE("ram[x + $81]", 0x7B);
 	VALUE("ram16[x + $81]", 0x027B);
-	VALUE("ram[ram[$87] * $43]", 0x7B); // $02 * $43 = $86
+	VALUE("ram[ram[$87] * $43]", 0x7B);
 	VALUE("prev(ram[$86])", 0x70);
 	VALUE("prev(ram16[$86])", 0x0170);
 	VALUE("prev(ram[x + $81])", 0x70);
@@ -194,7 +183,6 @@ static void test_values(void)
 	VALUE("ram[$86] != prev(ram[$86])", 1);
 	VALUE("prev(ram[$86] + 1) + ram[$86]", 0x71 + 0x7B);
 
-	// registers and context
 	VALUE("a", 0x80);
 	VALUE("x", 5);
 	VALUE("y", 0xFE);
@@ -227,7 +215,6 @@ static void test_errors(void)
 		CHECK(ok || !expr_compile(&e), "'%s' compiled after failing to parse", bad[i]);
 	}
 
-	// Nesting: fine while the evaluation stack is shallow, refused when it is not.
 	char deep[4096];
 	size_t n = 0;
 	for(u32 i = 0; i < 20; ++i)
@@ -253,7 +240,6 @@ static void test_errors(void)
 	}
 	CHECK(!expr_parse(&e, deep, NULL, 0), "an expression needing a 41 deep stack should be refused");
 
-	// Thousands of parentheses or unary operators must not overflow the C stack.
 	static char abuse[40000];
 	memset(abuse, '(', 20000);
 	abuse[20000] = 0;
@@ -263,7 +249,6 @@ static void test_errors(void)
 	abuse[20001] = 0;
 	CHECK(!expr_parse(&e, abuse, NULL, 0), "20000 unary minuses should be refused");
 
-	// So must an overlong one.
 	static char huge[8192];
 	n = 0;
 	for(u32 i = 0; i < 400; ++i)
@@ -274,7 +259,6 @@ static void test_errors(void)
 	CHECK(!expr_parse(&e, huge, NULL, 0), "an 800 op expression should be refused");
 }
 
-// A random expression as text.
 static size_t gen(char *out, size_t cap, u32 depth)
 {
 	static const char *bin[] = { "+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "==", "!=", "<", "<=", ">", ">=", "&&", "||" };
@@ -327,7 +311,6 @@ static size_t gen(char *out, size_t cap, u32 depth)
 	}
 	else
 	{
-		// computed address, sometimes against the reference state
 		const bool prev = (rnd() & 1);
 		n += (size_t)snprintf(out + n, cap - n, "%sram%s[", prev ? "prev(" : "", (rnd() & 1) ? "16" : "");
 		n += gen(out + n, cap - n, depth - 1);
@@ -349,7 +332,7 @@ static void test_random(void)
 
 		if(!expr_parse(&e, text, NULL, 0))
 		{
-			continue; // too long or too deep: fine, it was refused
+			continue;
 		}
 		++parsed;
 

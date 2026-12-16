@@ -104,7 +104,6 @@ static void write_u8(pnes_state_t *s, u16 addr, u8 val)
 {
 	if(addr < 0x2000)
 	{
-		// CHR RAM takes the write, CHR ROM ignores it.
 		const page_info_t *pg = s->chr_table + chr_page_idx(addr);
 		if(pg->flags & PAGE_FLAG_VOLATILE)
 		{
@@ -121,7 +120,7 @@ static void write_u8(pnes_state_t *s, u16 addr, u8 val)
 		{
 			addr ^= 0x10;
 		}
-		PPU.palette[addr & 0x1F] = val & 0x3F; // palette RAM is 6 bits wide
+		PPU.palette[addr & 0x1F] = val & 0x3F;
 	}
 	else
 	{
@@ -154,10 +153,7 @@ static pnes_inline void get_t_at(const pnes_state_t *s, u64 clk, ppu_addr_t *add
 	}
 }
 
-//
-// Collision bits of one 8x8 tile: both bit planes or'ed, row r in bits 8*(7-r), i.e. the
-// big endian value of each 8 byte plane. A tile never crosses a CHR page.
-//
+// Collision bits of an 8x8 tile: both planes or'ed, row r in bits 8*(7-r).
 static u64 tile_coll(const u8 *tile)
 {
 	u64 plane0;
@@ -177,11 +173,6 @@ static u64 get_coll(const pnes_state_t *s, u16 chr_addr)
 	return tile_coll(s->chr_table[index].data + chr_page_off(chr_addr));
 }
 
-//
-// Nametable address of the tile col columns right of and row rows below the one t points at,
-// stepping the way the PPU does: past column 31 into the nametable beside, past row 29 into
-// the one below.
-//
 static pnes_inline u16 nt_addr_from(ppu_addr_t t, u32 col, u32 row)
 {
 	u32 nt = t.nt;
@@ -198,17 +189,7 @@ static pnes_inline u16 nt_addr_from(ppu_addr_t t, u32 col, u32 row)
 	return (u16)(0x2000 + (nt * 0x400) + ((cy & 31) * 32) + cx);
 }
 
-//
-// MMC2 (mapper 9) sets a CHR latch whenever the PPU fetches tile $FD or $FE, and the latch
-// picks the bank a pattern table shows from the next fetch on (mappers/mmc2.h). The fetches
-// are not emulated one by one, so what a latch holds is worked out where it decides
-// something: for the sprite 0 hit, from the tiles and sprites the PPU went through before.
-//
-// The background's table, when the PPU is about to fetch the tile col columns right of and
-// row rows below t: a scanline fetches 34 tiles, two of them past the right edge of the
-// picture, so the last $FD/$FE before this one is looked for back along this row, round to
-// its other end (fetched on the scanline above), and then in the row above.
-//
+// MMC2: a latch is worked out from the tiles and sprites fetched before (mappers/mmc2.h).
 static u32 mmc2_bg_latch(const pnes_state_t *s, u32 table, ppu_addr_t t, u32 col, u32 row)
 {
 	for(u32 back = 0; back <= ((row > 0) ? 1u : 0u); ++back)
@@ -226,11 +207,7 @@ static u32 mmc2_bg_latch(const pnes_state_t *s, u32 table, ppu_addr_t t, u32 col
 	return mmc2_latch(s, table);
 }
 
-//
-// The sprites' table, when the PPU fetches sprite patterns on scanline line: set by the last
-// sprite with tile $FD/$FE fetched on a scanline above (the table at $0000 only reacts to a
-// tile's first row). 8x8 sprites only.
-//
+// The table at $0000 only reacts to a tile's first row. 8x8 sprites only.
 static u32 mmc2_sprite_latch(const pnes_state_t *s, u32 table, u32 line)
 {
 	u32 latch = mmc2_latch(s, table);
@@ -244,7 +221,6 @@ static u32 mmc2_sprite_latch(const pnes_state_t *s, u32 table, u32 line)
 			continue;
 		}
 
-		// 1 + the last scanline its fetch moves the latch
 		const u32 when = 1 + PPU.oam[i].y + ((table || (PPU.oam[i].attr & 0x80)) ? 7u : 0u);
 		if((when <= line) && (when >= best))
 		{
@@ -265,7 +241,6 @@ static u64 get_spr_coll(const pnes_state_t *s, u8 pattern)
 	return get_coll(s, (u16)((table * 0x1000) + (((u16)pattern) * 16)));
 }
 
-// The background tile col columns right of and row rows below the one t points at.
 static u64 get_bg_coll(const pnes_state_t *s, ppu_addr_t t, u32 col, u32 row)
 {
 	const u32 table = (s->ppu.ctrl & 0x10) ? 1 : 0;
@@ -290,7 +265,6 @@ static const u64 left_x_coll_mask[] =
 	0x0000000000000000
 };
 
-// Collision bits of the 8 pixel wide strip that starts sx pixels into that tile.
 static pnes_inline u64 bg_collision_strip(const pnes_state_t *s, ppu_addr_t t, u32 col, u32 row, u32 sx)
 {
 	u64 left = get_bg_coll(s, t, col, row);
@@ -309,7 +283,6 @@ static pnes_inline u64 bg_collision_strip(const pnes_state_t *s, ppu_addr_t t, u
 	return left;
 }
 
-// The 8x8 pixels of background that start sx, sy pixels into that tile (sx, sy < 8).
 static pnes_inline u64 bg_collision_map(const pnes_state_t *s, ppu_addr_t t, u32 col, u32 row, u32 sx, u32 sy)
 {
 	const u64 top = bg_collision_strip(s, t, col, row, sx);
@@ -318,15 +291,10 @@ static pnes_inline u64 bg_collision_map(const pnes_state_t *s, ppu_addr_t t, u32
 		return top;
 	}
 
-	// Rows sy..7 of this tile row, then rows 0..sy-1 of the one below.
 	const u64 bottom = bg_collision_strip(s, t, col, row + 1, sx);
 	return (top << (8 * sy)) | (bottom >> (8 * (8 - sy)));
 }
 
-//
-// Sprite 0 against the background at its position. Returns the collision bits (see
-// tile_coll) and the clock of the sprite's top left corner as stored in OAM.
-//
 static pnes_inline u64 spr0_collision(const pnes_state_t *s, u64 *out_clk)
 {
 	ppu_addr_t t;
@@ -340,14 +308,13 @@ static pnes_inline u64 spr0_collision(const pnes_state_t *s, u64 *out_clk)
 	//
 	get_t_at(s, clk, &t, &fx);
 
-	// Where the sprite's top left pixel is, in pixels from the tile t points at.
 	const u32 x = fx + PPU.oam[0].x;
 	const u32 y = t.y + PPU.oam[0].y;
 
 	u64 bg_coll = bg_collision_map(s, t, x >> 3, y >> 3, x & 0x07, y & 0x07); // TODO XXX y+1?
 	u64 spr_coll = get_spr_coll(s, PPU.oam[0].tile);
 
-	// Nothing hits past the right edge of the picture, nor in its last column (x 255).
+	// Nothing hits past the right edge, nor at x 255.
 	if(PPU.oam[0].x > 247)
 	{
 		spr_coll &= ~left_x_coll_mask[255 - PPU.oam[0].x];
@@ -356,13 +323,7 @@ static pnes_inline u64 spr0_collision(const pnes_state_t *s, u64 *out_clk)
 	return bg_coll & spr_coll;
 }
 
-//
-// When the sprite 0 hit flag gets set this frame. The flag is raised at the first pixel
-// where sprite 0 and the background are both opaque: the sprite is drawn one line below
-// its OAM y, and the first overlap can be several rows into the tile. Games time their
-// frame from this (SMB starts its game logic at the hit), so being a few lines early is
-// enough to miss a real lag frame. Without an overlap: the sprite's OAM position.
-//
+// The hit is at the first pixel where sprite 0 and background are both opaque; the sprite is drawn one line below its OAM y.
 static pnes_inline u64 spr0_hit_clk(const pnes_state_t *s, bool *out_hit)
 {
 	u64 clk;
@@ -386,9 +347,7 @@ static pnes_inline u64 spr0_hit_clk(const pnes_state_t *s, bool *out_hit)
 	return clk;
 }
 
-//
 // Fast-forward the CPU past a poll loop: the NMI gets as much closer.
-//
 static pnes_inline void ffwd_cpuclk(pnes_state_t *s, u64 clk)
 {
 	s->intclk -= (s32)((s64)clk - (s64)s->cpuclk);
@@ -503,20 +462,13 @@ static pnes_inline void update_2002(pnes_state_t *s, s64 clks)
 	}
 }
 
-//
 // Any other register access means the $2002 reads are not a poll loop.
-//
 static pnes_inline void end_wait(pnes_state_t *s)
 {
 	PPU.flags &= ~(FLAG_IS_WAIT_PRE | FLAG_IS_WAIT_HIT);
 }
 
-//
-// Per register handlers. ppu_read_u8 / ppu_write_u8 dispatch to them, the JIT calls them
-// directly when the register is known at translation time (ppu_read_regs / ppu_write_regs).
-// Each one serves a single register and takes no address (fixed), except the open bus read.
-//
-static u8 ppu_read_open(pnes_state_t *s, u16 addr) // $2000/1/3/5/6: open bus
+static u8 ppu_read_open(pnes_state_t *s, u16 addr)
 {
 	end_wait(s);
 	(void)addr;
@@ -589,9 +541,7 @@ static pnes_inline void push_t_update(pnes_state_t *s)
 		return;	
 	}
 
-	// The list is only there for the renderer. A game (or a glitched one) that writes more
-	// often than it holds must not take the emulator down: the last entry is reused, so the
-	// newest write still wins from there on.
+	// Full: the last entry is reused, the newest write wins.
 	if(PPU.num_t_updates >= pnes_countof(PPU.t_updates))
 	{
 		--PPU.num_t_updates;
@@ -651,9 +601,7 @@ static void ppu_write_2005(pnes_state_t *s, u8 val)
 	end_wait(s);
 	PNES_STAT(pnes_stats->io_write[0x2005]++);
 	push_t_update(s);
-	//
 	// t is updated as a whole. cx: bits 0-4, cy: bits 5-9, y: bits 12-14.
-	//
 	u16 t = PPU.t.reg;
 	if(!PPU.latch)
 	{
@@ -729,16 +677,13 @@ void ppu_raise_nmi(void)
 	pnes_state_t *s = pnes;
 	// pnes_trap_assert(clks_in_frame() >= PPU_START_TO_NMI_CLKS, "NMI too early?");
 
-	// A frame in which the game never read the controller is a lag frame (FCEUX's
-	// definition). On such a frame a replay still advances, so its input is dropped.
+	// No controller read this frame: a lag frame (FCEUX's definition).
 	if(!s->pad_polled)
 	{
 		s->lag_frames++;
 	}
 	s->pad_polled = 0;
 
-	// Dead frames after power/reset end silently; the boundary that ends the last one is
-	// the first real vblank (see ppu_reset).
 	bool live = true;
 	if(PPU.dead_frames)
 	{
@@ -763,8 +708,7 @@ void ppu_raise_nmi(void)
 	PPU.flags = FLAG_RESET_AT_PRE;
 	s->frame_start_clk += PPU_FRAME_CLKS;
 	s->intclk = (u32)((s->frame_start_clk + PPU_START_TO_NMI_CLKS) - s->cpuclk);
-	// v is reloaded from t at the pre-render line only while rendering. With it off, v is
-	// the game's $2007 address and must stay (CHR RAM uploads span several frames).
+	// With rendering off, v is the game's $2007 address and must stay.
 	if(is_rendering(s))
 	{
 		PPU.v.reg = PPU.t.reg;
@@ -785,14 +729,7 @@ void ppu_ffwd_nmi(void)
 	ppu_raise_nmi();
 }
 
-//
-// Power-on / reset timing. FCEUX (which FM2 movies are recorded against) runs two "dead"
-// frames after power-on and after a reset: 262 scanlines each, with no vblank flag and no
-// NMI. The first vblank is the start of the frame after them. We do the same: the frame
-// boundaries still happen every 262 lines (callbacks, replay input), but the first
-// PPU_DEAD_FRAMES boundaries raise neither the flag nor the NMI. Games that spin on $2002
-// at boot (SMB) then leave their wait loops on the same movie frame as FCEUX.
-//
+// FCEUX runs two frames without vblank flag or NMI after power-on and reset. Its movies need the same.
 #define PPU_DEAD_FRAMES			2
 
 void ppu_reset(void)
@@ -807,7 +744,6 @@ void ppu_reset(void)
 	PPU.num_t_updates = 0;
 	PPU.dead_frames = PPU_DEAD_FRAMES;
 
-	// The first boundary (the "NMI point") is exactly one frame from now.
 	s->frame_start_clk = s->cpuclk + (PPU_FRAME_CLKS - PPU_START_TO_NMI_CLKS);
 	s->intclk = (u32)((s->frame_start_clk + PPU_START_TO_NMI_CLKS) - s->cpuclk);
 }

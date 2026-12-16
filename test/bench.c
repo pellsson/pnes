@@ -1,7 +1,3 @@
-//
-// Benchmark harness (Windows), run via bench-windows.bat. Pinned to core 0 at high priority,
-// every run timed with QueryPerformanceCounter.
-//
 #include "pnes.h"
 #include "emulator.h"
 #include "mapper.h"
@@ -37,7 +33,6 @@ static int is_success_pc(u16 pc)
 	return (0xAF6D == pc) || (0xAE30 == pc);
 }
 
-// Returns instruction count, 0 on failure. *consumed = intclk units consumed.
 static u64 run_emu(s64 *consumed)
 {
 	u16 pc_old = pnes->pc;
@@ -57,7 +52,6 @@ static u64 run_emu(s64 *consumed)
 	}
 }
 
-// Returns 1 on success. *consumed = intclk units consumed, *ints = interrupt exits.
 static int run_jit(s64 *consumed, u32 *ints)
 {
 	s64 used = 0;
@@ -146,8 +140,8 @@ error_exit:
 int main(int argc, char **argv)
 {
 	int rc = 1;
-	int emu_runs = (argc > 1) ? atoi(argv[1]) : 30;	// ~0.3 s each
-	int jit_runs = (argc > 2) ? atoi(argv[2]) : 600;	// ~0.03 s each, ~30 s total
+	int emu_runs = (argc > 1) ? atoi(argv[1]) : 30;
+	int jit_runs = (argc > 2) ? atoi(argv[2]) : 600;
 	double *t = NULL;
 
 	SetThreadAffinityMask(GetCurrentThread(), 1);
@@ -167,9 +161,6 @@ int main(int argc, char **argv)
 	}
 	mapper_initialize(0, 0);
 
-	//
-	// Cycle accounting, one run each.
-	//
 	s64 emu_used;
 	s64 jit_used;
 	u32 ints;
@@ -202,9 +193,6 @@ int main(int argc, char **argv)
 		pnes->cpuclk - c0, jit_used, (double)jit_used / (double)instr, ints);
 	printf("emu/jit intclk ratio: %.3f\n\n", (double)emu_used / (double)jit_used);
 
-	//
-	// Benchmark.
-	//
 	if(NULL == (t = malloc(sizeof(double) * ((emu_runs > jit_runs) ? emu_runs : jit_runs))))
 	{
 		printf("Unable to allocate bytes.\n");
@@ -214,7 +202,7 @@ int main(int argc, char **argv)
 	emu_power();
 	load_rom();
 	setup();
-	run_emu(&emu_used); // warmup
+	run_emu(&emu_used);
 	for(int i = 0; i < emu_runs; ++i)
 	{
 		emu_power();
@@ -231,7 +219,6 @@ int main(int argc, char **argv)
 	report("interpreter", t, emu_runs, instr);
 	double emu_med = t[emu_runs / 2];
 
-	// JIT: translate once (cold run timed above), then warm runs.
 	emu_power();
 	load_rom();
 	setup();

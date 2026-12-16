@@ -1,5 +1,3 @@
-// Single threaded frame bench: fresh power on per rep, 300 warm-up frames, then times N frames.
-//   fbench [frames] [reps]
 #include "pnes.h"
 #include <stdio.h>
 #include <stdlib.h>

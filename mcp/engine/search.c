@@ -18,7 +18,6 @@ typedef struct worker
 	bool ready;
 	bool failed;
 
-	// The share of the current search.
 	u64 lo;
 	u64 hi;
 	u64 budget;
@@ -26,7 +25,6 @@ typedef struct worker
 
 	hit_list_t hits;
 
-	// Read by the status call while the search runs.
 	_Alignas(64) atomic_ullong done;
 	atomic_ullong num_hits;
 	atomic_ullong frames;
@@ -36,27 +34,27 @@ worker_t;
 static struct
 {
 	pthread_mutex_t lock;
-	pthread_cond_t wake;	// workers: a search started (or the pool is stopping)
-	pthread_cond_t idle;	// main: a worker finished or came up
+	pthread_cond_t wake;
+	pthread_cond_t idle;
 
 	worker_t *workers;
 	u32 num_workers;
 	char rom[1024];
 	bool stopping;
 
-	search_spec_t spec;		// the search being run
+	search_spec_t spec;
 	u32 depth;
-	u8 radix[SEARCH_MAX_DEPTH];		// inputs of the frame other than the default
-	u8 seg_end[SEARCH_MAX_DEPTH];	// the frame after the frame's segment
+	u8 radix[SEARCH_MAX_DEPTH];
+	u8 seg_end[SEARCH_MAX_DEPTH];
 	const u8 *alphabet[SEARCH_MAX_DEPTH];
-	u32 presses;			// presses a sequence may have
-	u32 hold;				// frames a press is held
+	u32 presses;
+	u32 hold;
 	// count[j][b]: ways to go on from frame j with b presses left. count[0][presses] is the total.
 	u64 count[SEARCH_MAX_DEPTH + 1][SEARCH_MAX_DEPTH + 1];
 	u64 total;
-	u64 generation;			// bumped per search
-	u32 active;				// workers still searching
-	void (*job)(void *arg, u32 thread, u32 threads);	// search_pool_run: what to run instead of a search
+	u64 generation;
+	u32 active;
+	void (*job)(void *arg, u32 thread, u32 threads);
 	void *job_arg;
 	u32 job_threads;
 	u32 used_threads;
@@ -91,7 +89,7 @@ static void set_err(char *err, size_t err_size, const char *msg)
 
 static u64 sat_add(u64 a, u64 b)
 {
-	return (a >= (SATURATED - b)) ? SATURATED : (a + b); // both are at most 2^63
+	return (a >= (SATURATED - b)) ? SATURATED : (a + b);
 }
 
 static u64 sat_mul(u64 a, u64 b)
@@ -99,7 +97,6 @@ static u64 sat_mul(u64 a, u64 b)
 	return (b && (a > (SATURATED / b))) ? SATURATED : (a * b);
 }
 
-// How many presses a sequence may have: the limit, or as many as there are frames.
 static u32 press_limit(const search_spec_t *spec, u32 depth)
 {
 	return (spec->max_presses && (spec->max_presses < depth)) ? spec->max_presses : depth;
@@ -110,7 +107,6 @@ static u32 press_hold(const search_spec_t *spec)
 	return spec->press_frames ? spec->press_frames : 1;
 }
 
-// The window frame by frame: how many inputs other than the default, and where its segment ends.
 static u32 lay_out(const search_spec_t *spec, u8 *others, u8 *seg_end, const u8 **alphabet)
 {
 	u32 depth = 0;
@@ -130,10 +126,6 @@ static u32 lay_out(const search_spec_t *spec, u8 *others, u8 *seg_end, const u8 
 	return depth;
 }
 
-//
-// count[j][b]: the ways to go on from frame j with b presses left. A frame keeps the default
-// input, or starts a press: one of its other inputs, held for `hold` frames of its segment.
-//
 static void count_ways(u64 (*count)[SEARCH_MAX_DEPTH + 1], const u8 *others, const u8 *seg_end, u32 depth, u32 presses, u32 hold)
 {
 	for(u32 b = 0; b <= presses; ++b)
@@ -250,9 +242,6 @@ static bool dedups(const search_spec_t *spec)
 	return spec->has_key || (spec->num_values > 0);
 }
 
-//
-// Keep the SEARCH_MAX_RESULTS best hits, one per key.
-//
 static void hit_list_add(const search_spec_t *spec, hit_list_t *l, const search_hit_t *h)
 {
 	const bool dedup = dedups(spec);
@@ -262,7 +251,6 @@ static void hit_list_add(const search_spec_t *spec, hit_list_t *l, const search_
 	{
 		search_hit_t *o = l->hit + i;
 
-		// The same hit can be found by two threads (see the ownership rule in run_range).
 		const bool same = dedup
 			? (o->key == h->key)
 			: ((o->sequence == h->sequence) && (o->depth == h->depth));
@@ -318,12 +306,12 @@ static u64 fnv_values(const s64 *values, u32 n, u32 sampled)
 
 typedef struct path
 {
-	pnes_snapshot_t **snap;					// snap[j]: the state after j window frames
+	pnes_snapshot_t **snap;
 	u32 lag[SEARCH_MAX_DEPTH + 1];
 	s64 values[SEARCH_MAX_DEPTH + 1][SEARCH_MAX_VALUES];
 	u32 sampled[SEARCH_MAX_DEPTH + 1];
-	u8 digit[SEARCH_MAX_DEPTH];				// input index per frame of the path the snapshots belong to
-	u32 valid;								// snap[0 .. valid] are current
+	u8 digit[SEARCH_MAX_DEPTH];
+	u32 valid;
 }
 path_t;
 
@@ -381,8 +369,7 @@ static void record_hit(worker_t *w, const search_spec_t *spec, const expr_ctx_t 
 	h.objective = spec->has_objective ? expr_run(&spec->objective, ctx) : 0;
 	h.key = spec->has_key ? (u64)expr_run(&spec->key, ctx) : fnv_values(h.values, spec->num_values, 0);
 
-	// A hit shared with another thread's share is counted by the thread that owns its
-	// first sequence only, but both keep it: the merge removes the copy.
+	// A hit in two threads' shares is counted by the owner of its first sequence; the merge removes the copy.
 	if(owned)
 	{
 		atomic_fetch_add_explicit(&w->num_hits, 1, memory_order_relaxed);
@@ -417,8 +404,6 @@ static void run_range(worker_t *w, path_t *p)
 		u32 k = 0;
 		bool skipped = false;
 
-		// The inputs of sequence idx. below[j]: its number among the sequences that share
-		// its first j + 1 frames, span[j]: how many those are.
 		u32 left = g.presses;
 		for(u32 j = 0; j < depth; )
 		{
@@ -432,7 +417,6 @@ static void run_range(worker_t *w, path_t *p)
 				continue;
 			}
 
-			// A press: the frames it is held all have its input.
 			rest -= plain;
 			--left;
 			const u64 after = g.count[j + g.hold][left];
@@ -446,7 +430,6 @@ static void run_range(worker_t *w, path_t *p)
 			}
 		}
 
-		// Reuse the snapshots of the frames this sequence shares with the previous one.
 		while((k < p->valid) && (p->digit[k] == digit[k]))
 		{
 			++k;
@@ -476,7 +459,6 @@ static void run_range(worker_t *w, path_t *p)
 
 			if(pruned || early)
 			{
-				// Everything that starts with these j + 1 frames has the same outcome.
 				const u64 first = idx - below[j];
 				u64 next = first + span[j];
 
@@ -562,7 +544,7 @@ static void *worker_main(void *arg)
 
 	if(ok)
 	{
-		pnes_jit_set_exact_timing(true); // as the session does (tas_load)
+		pnes_jit_set_exact_timing(true);
 	}
 
 	if(ok)
@@ -639,7 +621,6 @@ bool search_pool_start(const char *rom, u32 threads)
 	snprintf(g.rom, sizeof(g.rom), "%s", rom);
 	g.stopping = false;
 
-	// Nothing of an earlier pool's last search survives: its workers are gone.
 	g.used_threads = 0;
 	g.total = 0;
 	g.merged.count = 0;
@@ -710,7 +691,6 @@ void search_pool_stop(void)
 	g.have_results = false;
 }
 
-// floor(total * i / threads) without needing more than 64 bits.
 static u64 split_point(u64 total, u32 i, u32 threads)
 {
 	return ((total / threads) * i) + (((total % threads) * i) / threads);
@@ -802,9 +782,6 @@ bool search_start(const search_spec_t *spec, u32 threads, char *err, size_t err_
 		threads = (u32)total;
 	}
 
-	//
-	// Equal shares: thread i gets [i * total / n, (i + 1) * total / n).
-	//
 	u64 budget_left = g.spec.max_sequences ? g.spec.max_sequences : ~(u64)0;
 	for(u32 i = 0; i < g.num_workers; ++i)
 	{
@@ -823,7 +800,6 @@ bool search_start(const search_spec_t *spec, u32 threads, char *err, size_t err_
 		w->lo = split_point(total, i, threads);
 		w->hi = split_point(total, i + 1, threads);
 
-		// A limit on the number of sequences is split the same way.
 		if(g.spec.max_sequences)
 		{
 			const u64 share = (g.spec.max_sequences / threads) + ((i < (g.spec.max_sequences % threads)) ? 1 : 0);
@@ -862,7 +838,6 @@ static double elapsed(void)
 	return (double)(now.tv_sec - g.started.tv_sec) + ((double)(now.tv_nsec - g.started.tv_nsec) / 1e9);
 }
 
-// With the lock held and no search running: merge the per thread lists once.
 static void finish_locked(void)
 {
 	if(g.have_results || (0 == g.generation))
@@ -900,7 +875,7 @@ bool search_pool_run(void (*fn)(void *arg, u32 thread, u32 threads), void *arg, 
 		pthread_mutex_unlock(&g.lock);
 		return false;
 	}
-	finish_locked(); // a search that has ended keeps its results and its time
+	finish_locked();
 
 	if((0 == threads) || (threads > g.num_workers))
 	{

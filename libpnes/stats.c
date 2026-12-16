@@ -28,10 +28,6 @@ bool pnes_stats_block_map(const char *path)
 	}
 	pnes_stats->emit_counters = false;
 
-	//
-	// <block map>.il: the image base, the pnes_state_t fields (name, offset, size) and then one
-	// line per block with the host offset of every IL instruction (jit_assemble_block).
-	//
 	char il_path[1024];
 	snprintf(il_path, sizeof(il_path), "%s.il", path);
 	if((pnes_stats->block_il = fopen(il_path, "w")))
@@ -85,9 +81,7 @@ bool pnes_stats_block_map(const char *path)
 	return true;
 }
 
-//
 // <host start> <host end> <host entry> <guest addr> <code bytes as hex>
-//
 void pnes_stats_note_block(u16 addr, const u8 *code, u64 size, u64 entry_offset)
 {
 	FILE *fp = pnes_stats ? pnes_stats->block_map : NULL;
@@ -107,9 +101,6 @@ void pnes_stats_note_block(u16 addr, const u8 *code, u64 size, u64 entry_offset)
 	fflush(fp);
 }
 
-//
-// Zero all counters, keep the sites (the generated code points at them).
-//
 void pnes_stats_reset(void)
 {
 	pnes_stats_t *s = pnes_stats;
@@ -149,9 +140,9 @@ u64 *pnes_stats_new_site(u16 addr, u8 kind, u32 instrs)
 
 typedef struct addr_total
 {
-	u64 instrs;		// 6502 instructions executed in segments starting here
-	u64 entries;	// segment entries
-	u32 seg_instrs;	// instructions per entry (of the largest site)
+	u64 instrs;
+	u64 entries;
+	u32 seg_instrs;
 	u16 addr;
 	u8 kind;
 }
@@ -161,7 +152,7 @@ static int cmp_addr_total(const void *a, const void *b)
 {
 	const addr_total_t *x = a;
 	const addr_total_t *y = b;
-	return (x->instrs < y->instrs) - (x->instrs > y->instrs); // descending
+	return (x->instrs < y->instrs) - (x->instrs > y->instrs);
 }
 
 typedef struct io_total
@@ -178,7 +169,7 @@ static int cmp_io_total(const void *a, const void *b)
 	const io_total_t *y = b;
 	u64 tx = x->reads + x->writes;
 	u64 ty = y->reads + y->writes;
-	return (tx < ty) - (tx > ty); // descending
+	return (tx < ty) - (tx > ty);
 }
 
 static const char *kind_str(u8 kind)
@@ -211,10 +202,6 @@ void pnes_stats_dump(FILE *fp)
 
 	double frames = s->frames ? (double)s->frames : 1.0;
 
-	//
-	// Aggregate sites per guest address. The same address can start segments in
-	// several blocks (inlined code), and be both a block entry and a loop head.
-	//
 	addr_total_t *at = calloc(0x10000, sizeof(*at));
 	if(!at)
 	{
@@ -320,4 +307,4 @@ void pnes_stats_dump(FILE *fp)
 	fflush(fp);
 }
 
-#endif // PNES_STATS
+#endif

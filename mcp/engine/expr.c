@@ -6,34 +6,28 @@
 
 enum
 {
-	// operands
-	x_const,		// imm
-	x_ram8,			// imm = offset into the state
-	x_ram16,		// imm = offset into the state (never the last byte of a region)
+	x_const,
+	x_ram8,
+	x_ram16,
 	x_prev8,
 	x_prev16,
-	x_dyn8,			// address on the stack
+	x_dyn8,
 	x_dyn16,
 	x_dynprev8,
 	x_dynprev16,
-	x_reg8,			// imm = offset into the state
+	x_reg8,
 	x_reg16,
-	x_ctx,			// imm = offset into the context (an s64)
-	// binary
+	x_ctx,
 	x_add, x_sub, x_mul, x_div, x_mod,
 	x_and, x_or, x_xor, x_shl, x_shr,
 	x_eq, x_ne, x_lt, x_le, x_gt, x_ge,
 	x_land, x_lor, x_min, x_max,
-	// unary
 	x_neg, x_not, x_bnot, x_s8, x_s16, x_abs,
 };
 
 #define OFF_RAM		((s64)pnes_offsetof(pnes_state_t, ram))
 #define OFF_EXRAM	((s64)pnes_offsetof(pnes_state_t, ex_ram))
 
-//
-// Offset of a memory address inside the state, or -1 if it is not plain memory.
-//
 static s64 mem_offset(s64 addr)
 {
 	if((addr >= 0) && (addr < 0x2000))
@@ -58,7 +52,7 @@ static s64 mem_read16(const u8 *base, s64 addr)
 	return mem_read8(base, addr) | (mem_read8(base, addr + 1) << 8);
 }
 
-// kind: bit 0 = 16 bit, bit 1 = reference state. Called from compiled code.
+// kind: bit 0 = 16 bit, bit 1 = reference state.
 static s64 dyn_read(const expr_ctx_t *ctx, s64 addr, s64 kind)
 {
 	const u8 *base = (kind & 2) ? ctx->prev : (const u8 *)ctx->state;
@@ -87,9 +81,7 @@ static s64 safe_mod(s64 a, s64 b)
 	return a % b;
 }
 
-// ---------------------------------------------------------------------------------------
 // Parser (recursive descent, emits postfix)
-// ---------------------------------------------------------------------------------------
 
 typedef struct parser
 {
@@ -131,9 +123,6 @@ static void emit(parser_t *ps, u8 op, s64 imm)
 		return;
 	}
 
-	//
-	// Fold operators on constants, so ram[$700 + 5] is still a direct read.
-	//
 	{
 		expr_t *e = ps->e;
 		const u32 args = (op >= x_neg) ? 1 : ((op >= x_add) ? 2 : 0);
@@ -188,7 +177,6 @@ static bool accept(parser_t *ps, const char *tok)
 	return true;
 }
 
-// Accept an operator that must not be the prefix of a longer one ("<" but not "<<" / "<=").
 static bool accept_op(parser_t *ps, const char *tok, const char *not_followed_by)
 {
 	skip_ws(ps);
@@ -298,7 +286,6 @@ static bool parse_number(parser_t *ps, s64 *out)
 	return true;
 }
 
-// The last op emitted is a constant: take it back and return its value.
 static bool pop_const(parser_t *ps, u32 first_op, s64 *out)
 {
 	expr_t *e = ps->e;
@@ -340,7 +327,6 @@ static void parse_memory(parser_t *ps, bool wide)
 	}
 	else
 	{
-		// Straddles a mirror or the end of memory: two byte reads.
 		emit(ps, (lo < 0) ? x_const : op8, (lo < 0) ? 0 : lo);
 		emit(ps, (hi < 0) ? x_const : op8, (hi < 0) ? 0 : hi);
 		emit(ps, x_const, 8);
@@ -511,7 +497,6 @@ static void parse_level(parser_t *ps, int level)
 
 static void parse_expr(parser_t *ps)
 {
-	// Bound the recursion: the input is whatever a client sent.
 	if(ps->nesting >= 64)
 	{
 		fail(ps, "expression nests too deep");
@@ -548,7 +533,6 @@ bool expr_parse(expr_t *e, const char *text, char *err, size_t err_size)
 		fail(&ps, "unexpected '%c'", *ps.p);
 	}
 
-	// The parser cannot produce an unbalanced program; the depth limit is what can fail.
 	int depth = 0;
 	for(u32 i = 0; !ps.failed && (i < e->num_ops); ++i)
 	{
@@ -566,10 +550,6 @@ bool expr_parse(expr_t *e, const char *text, char *err, size_t err_size)
 	}
 	return true;
 }
-
-// ---------------------------------------------------------------------------------------
-// Interpreter
-// ---------------------------------------------------------------------------------------
 
 s64 expr_eval(const expr_t *e, const expr_ctx_t *ctx)
 {
@@ -647,18 +627,14 @@ s64 expr_eval(const expr_t *e, const expr_ctx_t *ctx)
 	return n ? st[n - 1] : 0;
 }
 
-// ---------------------------------------------------------------------------------------
-// x64 (System V and Windows): a stack machine on the native stack.
-//   rbx = state, r12 = context. Operands live on the stack; binary ops pop rcx then rax.
-//   Only entry and the helper calls depend on the calling convention.
-// ---------------------------------------------------------------------------------------
+// x64: a stack machine on the native stack. rbx = state, r12 = context; binary ops pop rcx then rax.
 
 typedef struct emitter
 {
 	u8 *code;
 	size_t size;
 	size_t cap;
-	int depth;	// values on the native stack
+	int depth;
 }
 emitter_t;
 
@@ -668,7 +644,7 @@ static void put(emitter_t *m, const void *bytes, size_t n)
 	{
 		memcpy(m->code + m->size, bytes, n);
 	}
-	m->size += n; // overflow is detected by the caller
+	m->size += n;
 }
 
 #define PUT(m, ...) do { const u8 b_[] = { __VA_ARGS__ }; put((m), b_, sizeof(b_)); } while(0)
@@ -701,8 +677,7 @@ static void pop_rcx(emitter_t *m)
 	--m->depth;
 }
 
-// call fn with the stack 16 byte aligned (it is aligned when depth is even). Windows
-// also wants 32 bytes of shadow space for the callee.
+// The stack is 16 byte aligned when depth is even. Windows wants 32 bytes of shadow space.
 static void call_helper(emitter_t *m, void *fn)
 {
 #ifdef PNES_WIN

@@ -75,7 +75,6 @@ bool pnes_initialize(const pheap_alloc_config_t *mem_alloc, const pheap_alloc_co
 		goto cleanup;
 	}
 
-	// Kept so jit_clear_all can recreate the exec heap on ROM load (caller owns it).
 	pnes->exec_alloc_config = (void *)exec_alloc;
 
 #ifdef PNES_STATS
@@ -86,7 +85,7 @@ bool pnes_initialize(const pheap_alloc_config_t *mem_alloc, const pheap_alloc_co
 #endif
 
 	pnes->mapper_id = 0;
-	pnes->num_prg_banks = 2; // 32K until a ROM is loaded (the tests load one by hand)
+	pnes->num_prg_banks = 2;
 
 	pnes->jit_find_branch = (void *)jit_find_branch;
 	pnes->jit_exit = (void *)jit_exit;
@@ -96,11 +95,8 @@ bool pnes_initialize(const pheap_alloc_config_t *mem_alloc, const pheap_alloc_co
 	{
 		pnes->jit_entry[i] = (void *)jit_not_translated;
 	}
-	pnes->jit_entry_bank = 0xFF; // no bank variants mapped
+	pnes->jit_entry_bank = 0xFF;
 
-	//
-	// $0000-$1FFF: 2K of RAM, mapped 4 times (pages are 2K).
-	//
 	for(u32 addr = 0x0000; addr < 0x2000; addr += PAGE_SIZE)
 	{
 		pnes->page_table[pnes_page_idx(addr)].flags = (u64)(PAGE_FLAG_FIXED | PAGE_FLAG_VOLATILE);
@@ -264,7 +260,6 @@ bool pnes_load_rom_mem(const void *data, size_t size)
 
 	pnes->is_powered = 0;
 
-	// New ROM: drop the old ROM's translations (snapshots keep them, ROM loads don't).
 	jit_clear_all();
 
 	if(size < sizeof(*h))
@@ -327,10 +322,7 @@ bool pnes_load_rom_mem(const void *data, size_t size)
 		return false;
 	}
 
-	//
-	// ROM identity hash (matches FCEUX): MD5 over trainer + PRG + CHR, i.e. the file after
-	// the 16-byte iNES header. Used to validate FM2 movies against the loaded ROM.
-	//
+	// ROM id as FCEUX: MD5 of the file after the 16-byte iNES header.
 	{
 		MD5_CTX md5;
 		const u8 *hashed = (const u8 *)(h + 1);
@@ -341,12 +333,7 @@ bool pnes_load_rom_mem(const void *data, size_t size)
 		MD5_Final(pnes->rom_md5, &md5);
 	}
 
-	//
-	// BizHawk movies name their ROM by the SHA-1 of the whole file, header included, so the same
-	// game dumped with another header has another one. Kept here: the file as it is, the file
-	// with a plain iNES header (flags 6 and the mapper bits of flags 7, the rest zero), and the
-	// file without its header.
-	//
+	// BizHawk: SHA-1 of the file, of the file with a plain header, and of the file without its header.
 	{
 		const u8 *bytes = data;
 		u8 plain[sizeof(*h)] = { 0 };
@@ -374,14 +361,13 @@ bool pnes_load_rom_mem(const void *data, size_t size)
 
 	memcpy(pnes->chr, rom + (INES_ROM_BLOCK_SIZE * h->prg_banks), INES_CHR_BLOCK_SIZE * h->chr_banks);
 
-	// Translations are kept per 16K bank, with one domain reserved for bank independent code.
 	if(actual_banks >= 0x7F)
 	{
 		pnes_errorf("Too many PRG banks for the JIT (%u, max 126).\n", actual_banks);
 		return false;
 	}
 	pnes->num_prg_banks = (u8)actual_banks;
-	pnes->num_chr_banks = h->chr_banks; // 0: 8K CHR RAM
+	pnes->num_chr_banks = h->chr_banks;
 
 	if(!mapper_initialize(mapper, sub_mapper))
 	{
@@ -390,10 +376,6 @@ bool pnes_load_rom_mem(const void *data, size_t size)
 
 	mapper_set_mirroring(h->mirroring ? mirroring_vertical : mirroring_horizontal);
 
-	//
-	// Loading a ROM cancels any in-progress replay (its recording is tied to the old ROM).
-	// pnes_play_recording reinstalls the callback afterwards if the caller wants it.
-	//
 	pnes->start_of_frame_callback = NULL;
 	pnes->start_of_frame_context = NULL;
 	pnes->replay_frame = 0;
@@ -403,10 +385,6 @@ bool pnes_load_rom_mem(const void *data, size_t size)
 	return true;
 }
 
-//
-// Power cycle: volatile memory cleared (a clean, reproducible start, needed for deterministic
-// replay), CPU and PPU restarted. Translations are kept; they only depend on the ROM.
-//
 void pnes_power_on(void)
 {
 	memset(pnes->ram, 0, sizeof(pnes->ram));
@@ -419,7 +397,6 @@ void pnes_power_on(void)
 	ppu_power();
 }
 
-// Soft reset (the console's reset button): CPU and PPU restart, memory is kept.
 void pnes_reset(void)
 {
 	emu_reset();
@@ -472,7 +449,6 @@ cleanup:
 	return rc;
 }
 
-// Size of the saved prefix: everything before the save_state_offset marker.
 #define PNES_SAVE_SIZE pnes_offsetof(pnes_state_t, save_state_offset)
 
 pnes_snapshot_t *pnes_snapshot_create(void)
@@ -488,7 +464,7 @@ pnes_snapshot_t *pnes_snapshot_create(void)
 void pnes_snapshot_save(pnes_snapshot_t *out)
 {
 	out->size = PNES_SAVE_SIZE;
-	memcpy(out->data, pnes, PNES_SAVE_SIZE); // the saved prefix starts at offset 0.
+	memcpy(out->data, pnes, PNES_SAVE_SIZE);
 }
 
 bool pnes_snapshot_load(const pnes_snapshot_t *in)
@@ -499,9 +475,8 @@ bool pnes_snapshot_load(const pnes_snapshot_t *in)
 			in->size, (u32)PNES_SAVE_SIZE);
 		return false;
 	}
-	// Overwrites only the saved prefix; the suffix (pointers/JIT/ROM) stays valid.
 	memcpy(pnes, in->data, PNES_SAVE_SIZE);
-	mapper_restore(); // page tables from the restored mapper registers
+	mapper_restore();
 	return true;
 }
 
@@ -548,16 +523,10 @@ bool pnes_emu_run_frame(void)
 	return true;
 }
 
-//
-// Exact timing: the JIT stopped in front of a segment that may not fit in what is left of
-// the frame (or in a loop that only waits). The interpreter runs the last instructions, so
-// the frame ends on the instruction an interpreter frame ends on.
-//
 static void jit_exact_frame_end(bool idle_loop)
 {
 	if(idle_loop && (pnes->intclk > 0))
 	{
-		// One turn of the loop, then all the others at once.
 		const u16 pc = pnes->pc;
 		const s32 before = pnes->intclk;
 		emu_step();

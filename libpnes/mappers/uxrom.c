@@ -2,7 +2,7 @@
 #include "../mapper.h"
 #include "uxrom.h"
 
-// regs[0]: bank at $8000, written anywhere in $8000-$FFFF. Bus conflicts are not emulated.
+// regs[0]: bank at $8000. Bus conflicts are not emulated.
 #define BANK(s) ((s)->mapper_regs[0])
 
 static void apply(void)

@@ -46,18 +46,12 @@ static void chain_add_fixup(jit_chain_ctx_t *ctx, u32 offset, u8 *target)
 	++ctx->num_fixups;
 }
 
-// Domain of the block being assembled.
 static pnes_inline u8 cur_domain(void)
 {
 	return ((const block_t *)pnes->jit_block)->bank_id;
 }
 
-//
-// Block at addr that a block of domain may jump into directly. Pure code chains only to pure
-// code (a bank variant is wrong once the bank changes under it). A bank variant chains to
-// the same bank's variant, or to pure code when the target is in a fixed slot. Anything else
-// goes through jit_entry, which follows the mapping.
-//
+// Pure code chains only to pure code; a variant to its own bank or to fixed code.
 static u8 *chain_target(u8 domain, u16 addr)
 {
 	if(addr < ROM_BASE)
@@ -146,13 +140,8 @@ static void apply_patch(jit_patch_site_t *p, u8 *taken_ep, u8 *fallthrough_ep)
 	}
 }
 
-//
-// Only one side of a conditional epilogue is compiled. The bcc template is
-//   mov ecx, taken; mov edx, fallthrough; cmovcc edx, ecx; jmp [pnes + jit_find_branch]
-// (the jmp starts at offset 13). Rewrite it to
-//   jcc known; mov edx, other; jmp [pnes + jit_find_branch]
-// and turn the site into a plain JMP site for the other side (at offset 6).
-//
+// bcc template: mov ecx, taken; mov edx, fallthrough; cmovcc edx, ecx; jmp [find_branch]
+// rewritten to: jcc known; mov edx, other; jmp [find_branch]
 static void apply_patch_one_side(jit_patch_site_t *p, u8 *known_ep, bool taken_known)
 {
 	u8 *ep = p->epilogue_addr;
@@ -163,7 +152,7 @@ static void apply_patch_one_side(jit_patch_site_t *p, u8 *known_ep, bool taken_k
 	pnes_trap_assert(p->is_conditional && tail_size <= sizeof(tail), "Bad bcc epilogue for one sided patch");
 	if(tail_size > sizeof(tail))
 	{
-		tail_size = sizeof(tail); // unreachable (asserted above); keeps the copy bounded in release builds
+		tail_size = sizeof(tail);
 	}
 	memcpy(tail, ep + 13, tail_size);
 
@@ -222,7 +211,6 @@ static void resolve_pending_patches(u16 nes_addr)
 			pnes_logf("Backpatch BCC (one side): -> $%04X / $%04X\n",
 				p->taken_addr, p->fallthrough_addr);
 			apply_patch_one_side(p, taken_ep ? taken_ep : fallthrough_ep, NULL != taken_ep);
-			// Still pending, now as a JMP site for the other side.
 		}
 
 		if(resolved)
@@ -465,7 +453,7 @@ static u32 emit_enc_op(u8 op, u8 reg_or_grp, const rm_operand_t *rm, u64 imm, em
 
 		if(!force_disp)
 		{
-			// mod=00 with rbp/r13 as base means rip/disp32, so those always need a displacement.
+			// mod=00 with rbp/r13 as base means rip/disp32
 			if((0 == rm->disp) && (5 != (rm->base & 0x07)))
 			{
 				modrm |= 0x00; // no displacement
@@ -670,7 +658,7 @@ static void emit_sub_r32_i32(u8 dst, u32 src)
 	create_rm_b(rm, dst);
 	if(src <= 0x7F || src >= 0xFFFFFF80)
 	{
-		emit_enc_op(0x83, 0x05, &rm, src, EMIT_USE_GROUP | EMIT_IMM8); // sign-extended imm8
+		emit_enc_op(0x83, 0x05, &rm, src, EMIT_USE_GROUP | EMIT_IMM8);
 	}
 	else
 	{
@@ -678,7 +666,7 @@ static void emit_sub_r32_i32(u8 dst, u32 src)
 	}
 }
 
-// add r32, imm32 — always imm32 so the length is fixed (used by the fixed-stride exit stub).
+// always imm32: fixed length
 static void emit_add_r32_i32(u8 dst, u32 src)
 {
 	create_rm_b(rm, dst);
@@ -687,7 +675,7 @@ static void emit_add_r32_i32(u8 dst, u32 src)
 
 static u32 len_add_r32_i32(u8 dst)
 {
-	return (dst >= 0x08) ? 7 : 6; // REX? + opcode + modrm + imm32
+	return (dst >= 0x08) ? 7 : 6;
 }
 
 static void emit_sub_m32_i32(const rm_operand_t *rm, u32 src)
@@ -873,9 +861,6 @@ static void emit_cmp_r32_i32(u8 dst, u32 imm)
 	emit_enc_op(0x81, 7, &rm, imm, EMIT_USE_GROUP | EMIT_IMM32);
 }
 
-//
-// [pnes + rdx*8 + jit_entry]: host entry for the guest PC in edx (<= 0x10000).
-//
 static void set_rm_dispatch(rm_operand_t *rm)
 {
 	rm->base = pnes_reg;
@@ -884,7 +869,6 @@ static void set_rm_dispatch(rm_operand_t *rm)
 	rm->disp = pnes_offsetof(pnes_state_t, jit_entry);
 }
 
-// Indirect jump straight through the entry table, untranslated PCs exit to C.
 static void emit_dispatch_jmp(void)
 {
 	rm_operand_t rm;
@@ -1057,11 +1041,6 @@ static void commit_vc(u8 flags)
 	}
 }
 
-//
-// pnes->host_flags: flags the in-block branch right after the current instruction reads
-// from host EFLAGS (instruction_t.host_flags). They must be valid in host after the
-// instruction, but are only stored to memory if also in commit_flags.
-//
 static void reg_commit_flags(u8 reg, u8 flags)
 {
 	if(!flags && !(pnes->host_flags & (PNES_FLAG_N | PNES_FLAG_Z)))
@@ -1210,13 +1189,6 @@ static u32 emit_jcc_rel32_fwd(u8 cc);
 static u32 emit_jmp_rel32_fwd(void);
 static void patch_rel32_here(u32 site);
 
-//
-// After a write that may have hit a mapper register, on the IO path: leave the block if the
-// translations were dropped (a PRG mode change), or, in a bank variant, if its bank is no
-// longer mapped. The exit gives the segment's un-run cycles back and dispatches to the next
-// instruction through jit_entry, which follows the mapping. A bank variant ends after a
-// write with a known address anyway (translate_at), so only pointer stores check the bank.
-//
 static void emit_mapper_write_check(const instruction_t *p, u16 next_pc, bool check_bank)
 {
 	const block_t *b = pnes->jit_block;
@@ -1282,17 +1254,8 @@ static void quick_load_flags_rax(void)
 	emit_sahf();
 }
 
-//
-// Around an IO handler call. intclk lives in rbp while JIT code runs; handlers may read it
-// (to know the current time, see pnes_sync_clocks) and change it (sprite 0 fast-forward,
-// OAM DMA stall), so it is spilled before the call and reloaded after.
-//
-// Exact timing: the segment was charged up front, also for the calling instruction and what
-// follows it (exact_pending, master clocks). The handler must not see that.
-//
+// intclk lives in rbp; handlers may read and change it.
 static pnes_tls u32 exact_pending;
-// Exact timing: the pc an interpreter handler would see (past the instruction), or 0.
-// $2002 tells a poll loop by it.
 static pnes_tls u32 exact_pc;
 
 static pnes_inline void begin_call(void)
@@ -1309,9 +1272,7 @@ static pnes_inline void begin_call(void)
 	}
 	create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, intclk));
 	emit_mov_m32_r32(&rm, rbp);
-	//
 	// lea rsp, [rsp-0x20] ; shadow space
-	//
 	set_rm_bd(rm, rsp, (0x20 ^ 0xFFFFFFFF) + 1); // -1
 	emit_lea_r64_m64(rsp, &rm);
 }
@@ -1347,11 +1308,6 @@ static bool emit_io_inst_abs(const instruction_t *p, u16 addr, u8 offset_reg, en
 		addr, pnes->page_table[pnes_page_idx(addr)].io_read,
 		pnes->page_table[pnes_page_idx(addr)].io_write);
 
-	//
-	// Address known at translation time (not indexed): call the handler directly, for the
-	// PPU the handler of that register. Every handler gets the instance (pnes_reg) first, a
-	// fixed handler takes no address. r11 is free in both ABIs.
-	//
 	io_handler_t direct_read = { NULL, io_arg_open };
 	io_handler_t direct_write = { NULL, io_arg_open };
 	if(emit_no_reg == offset_reg)
@@ -1383,7 +1339,6 @@ static bool emit_io_inst_abs(const instruction_t *p, u16 addr, u8 offset_reg, en
 
 	if(io_read_memory(p) && !(pnes->page_table[pnes_page_idx(addr)].flags & PAGE_FLAG_IO_READ))
 	{
-		// RMW on a mapper register (INC $8000): the read is plain ROM.
 		const page_info_t *pg = pnes->page_table + pnes_page_idx(addr);
 		pnes_trap_assert(pg->data, "RMW on a page without data at $%04X\n", addr);
 		u32 off = (u32)(uptr)(pg->data - (u8 *)pnes) + pnes_page_off(addr);
@@ -1442,7 +1397,7 @@ static bool emit_io_inst_abs(const instruction_t *p, u16 addr, u8 offset_reg, en
 		}
 		else
 		{
-			emit_mov_r32_r32(arg1_reg, rax); // fixed: the value is the only argument after pnes
+			emit_mov_r32_r32(arg1_reg, rax);
 		}
 		emit_mov_r64_r64(arg0_reg, pnes_reg);
 		if(direct_write.fn)
@@ -1460,7 +1415,6 @@ static bool emit_io_inst_abs(const instruction_t *p, u16 addr, u8 offset_reg, en
 
 	end_call();
 
-	// Pure code goes on after a mapper write; it must not run stale code after a reset.
 	if(io_write_memory(p) && (addr >= ROM_BASE) && (JIT_FIXED_BANK == cur_domain()))
 	{
 		emit_mapper_write_check(p, (u16)(p->org_addr + 3), false);
@@ -1484,14 +1438,7 @@ static bool emit_io_inst_abs(const instruction_t *p, u16 addr, u8 offset_reg, en
 	return true;
 }
 
-//
-// Access through a pointer, the guest address is in memory_reg (ecx, $0000-$FFFF). Picks the
-// region by comparing the address:
-//     cmp ecx, 0x800  / jb ram          ; [pnes + ram + rcx]
-//     cmp ecx, 0x8000 / jb slow         ; reads only, when $8000-$FFFF is one fixed buffer
-//     mov rax, rom - 0x8000 / add rcx, rax / jmp access
-//   slow: page walk (RAM mirrors, SRAM, ROM writes), IO pages call their handler
-//
+// ecx = guest address: below 0x800 RAM, from 0x8000 fixed ROM (reads), else page walk.
 static bool emit_pointer_access(const instruction_t *p, enc_srcmem read, enc_dstmem write, enc_iomem io, u8 arg, enc_ba after)
 {
 	const int read_access = (0 == write);
@@ -1507,10 +1454,8 @@ static bool emit_pointer_access(const instruction_t *p, enc_srcmem read, enc_dst
 	}
 	pnes_trap_assert((1u << page_shift) == page_info_size, "sizeof(page_info_t) is not a power of 2");
 
-	// The address math above clobbered host flags.
 	pnes->valid_flags = 0;
 
-	// ROM fast path: reads, with $8000-$FFFF fixed, direct and contiguous.
 	const page_info_t *rom_pg = pnes->page_table + pnes_page_idx(ROM_BASE);
 	bool rom_direct = read_access;
 	for(u32 a = ROM_BASE; rom_direct && (a <= 0xFFFF); a += PAGE_SIZE)
@@ -1546,7 +1491,6 @@ static bool emit_pointer_access(const instruction_t *p, enc_srcmem read, enc_dst
 	emit_add_r64_r64(memory_reg, r11);
 	const u32 slow_to_access = emit_jmp_rel32_fwd();
 
-	// ram: [pnes + ram + rcx]
 	patch_rel32_here(to_ram);
 	set_rm_bid(rm, pnes_reg, memory_reg, (u32)(uptr)(ram_pg->data - (u8 *)pnes));
 	emit_lea_r64_m64(memory_reg, &rm);
@@ -1564,15 +1508,12 @@ static bool emit_pointer_access(const instruction_t *p, enc_srcmem read, enc_dst
 	const u8 valid_after_access = pnes->valid_flags;
 	const u32 access_to_done = emit_jmp_rel32_fwd();
 
-	//
-	// IO page: call its handler (r11 = page offset, ecx = address), like emit_io_inst_abs.
-	//
 	patch_rel32_here(to_io);
 	pnes->valid_flags = 0;
 	begin_call();
 	if(io_read_memory(p))
 	{
-		emit_mov_r32_r32(arg1_reg, memory_reg); // before arg0, memory_reg is arg0 on Windows
+		emit_mov_r32_r32(arg1_reg, memory_reg); // before arg0: memory_reg is arg0 on Windows
 		emit_mov_r64_r64(arg0_reg, pnes_reg);
 		set_rm_bid(rm, pnes_reg, r11, pnes_offsetof(pnes_state_t, page_table) + pnes_offsetof(page_info_t, io_read));
 		emit_call_m64(&rm);
@@ -1582,9 +1523,8 @@ static bool emit_pointer_access(const instruction_t *p, enc_srcmem read, enc_dst
 	io(p, arg);
 	if(io_write_memory(p))
 	{
-		// io() above only touches rax: the address and page offset are still in ecx / r11.
 		emit_mov_r32_r32(arg2_reg, rax);
-		emit_mov_r32_r32(arg1_reg, memory_reg); // before arg0, memory_reg is arg0 on Windows
+		emit_mov_r32_r32(arg1_reg, memory_reg); // before arg0: memory_reg is arg0 on Windows
 		emit_mov_r64_r64(arg0_reg, pnes_reg);
 		set_rm_bid(rm, pnes_reg, r11, pnes_offsetof(pnes_state_t, page_table) + pnes_offsetof(page_info_t, io_write));
 		emit_call_m64(&rm);
@@ -1593,7 +1533,6 @@ static bool emit_pointer_access(const instruction_t *p, enc_srcmem read, enc_dst
 	end_call();
 	if(io_write_memory(p))
 	{
-		// May have been a mapper register.
 		emit_mapper_write_check(p, (u16)(p->org_addr + 2), JIT_FIXED_BANK != cur_domain());
 	}
 
@@ -1620,7 +1559,6 @@ static pnes_inline bool emit_memory_operation(const instruction_t *p, const il_o
 		{
 			return emit_io_inst_abs(p, opr->addr, emit_no_reg, io, arg);
 		}
-		// Baked, also for a switchable page: translate_at made this block that bank's variant.
 		pnes_trap_assert(pg->data, "Access to a page without data at $%04X\n", opr->addr);
 		u32 base_off = (u32)(uptr)(pg->data - (u8 *)pnes);
 		set_rm_bd(rm, pnes_reg, (base_off + pnes_page_off(opr->addr)));
@@ -1657,7 +1595,6 @@ static pnes_inline bool emit_memory_operation(const instruction_t *p, const il_o
 
 		if(is_io(p, pg))
 		{
-			// The handler gets the full address, IO regions mirror internally.
 			return emit_io_inst_abs(p, opr->addr, index_reg, io, arg);
 		}
 		else
@@ -1667,17 +1604,14 @@ static pnes_inline bool emit_memory_operation(const instruction_t *p, const il_o
 
 			if(opr->addr < 0x2000)
 			{
-				//
-				// RAM is mirrored every 0x800. Only bases in the last 0xFF bytes can cross
-				// the mirror boundary, those wrap at runtime: lea ecx, [idx+off]; and ecx, 0x7FF
-				//
+				// RAM mirrors every 0x800: bases in the last 0xFF bytes wrap at runtime.
 				u32 off = (opr->addr & 0x7FF);
 				if((off + 0xFF) > 0x7FF)
 				{
 					set_rm_bd(rm, index_reg, off);
 					emit_lea_r64_m64(memory_reg, &rm);
 					emit_and_r32_i32(memory_reg, 0x7FF);
-					pnes->valid_flags = 0; // and clobbers host flags
+					pnes->valid_flags = 0;
 					set_rm_bid(rm, pnes_reg, memory_reg, base_off);
 				}
 				else
@@ -1687,10 +1621,7 @@ static pnes_inline bool emit_memory_operation(const instruction_t *p, const il_o
 				return emit_memory_inst(p, &rm, read, write, arg, after);
 			}
 
-			//
-			// base+index may cross into the next page. Direct access is only valid if that
-			// page continues the same memory (ROM within a bank, ex_ram), and not past $FFFF.
-			//
+			// base+index may cross into a page that does not continue this memory.
 			u32 last = (u32)opr->addr + 0xFF;
 			bool direct = (pnes_page_idx((u32)opr->addr) == pnes_page_idx(last));
 			if(!direct && (last <= 0xFFFF))
@@ -1705,9 +1636,6 @@ static pnes_inline bool emit_memory_operation(const instruction_t *p, const il_o
 			}
 			else
 			{
-				//
-				// Rare: resolve the page at runtime. lea ecx, [idx+addr]; and ecx, 0xFFFF; page walk
-				//
 				set_rm_bd(rm, index_reg, opr->addr);
 				emit_lea_r64_m64(memory_reg, &rm);
 				emit_and_r32_i32(memory_reg, 0xFFFF);
@@ -1756,7 +1684,6 @@ static pnes_inline bool emit_memory_operation(const instruction_t *p, const il_o
 			// mov mr, word [zpg_addr]
 			emit_movzx_r64_m16(memory_reg, &rm);
 		}
-		// add mr, y ; with carry, wraps at $FFFF
 		emit_add_r64_r64(memory_reg, y_reg);
 		emit_and_r32_i32(memory_reg, 0xFFFF);
 
@@ -1910,7 +1837,7 @@ static void clear_nz_valid(void)
 
 static void clear_valid(void)
 {
-	pnes->valid_flags = 0; // 
+	pnes->valid_flags = 0;
 }
 
 static void mov_io(const instruction_t *p, u8 arg)
@@ -1945,7 +1872,6 @@ static bool write_op_load(const instruction_t *p)
 
 static bool write_op_store(const instruction_t *p)
 {
-	// Memory stores and TXS leave flags alone, register transfers (TAX etc) set N/Z.
 	enc_ba valid = ((il_oper_mem == p->operand[0].type) || (mnem_txs == p->org_op->mnem))
 		? no_flag_update
 		: clear_nz_valid;
@@ -1998,9 +1924,6 @@ static bool write_op_add(const instruction_t *p)
 {
 	const il_operand_t * const src = p->operand + 1;
 
-	//
-	// Add by one: inc/dec keep host CF.
-	//
 	if((il_oper_imm == src->type) && ((1 == src->immidiate) || (0xFF == src->immidiate)))
 	{
 		if(1 == src->immidiate)
@@ -2063,7 +1986,6 @@ static bool write_op_adc(const instruction_t *p)
 {
 	if(0 == pnes->known_c)
 	{
-		// C known clear: add.
 		return encode_many(p, emit_add_r8_i8, emit_add_r8_r8, emit_add_r8_m8,
 			emit_add_m8_r8, emit_add_m8_i8, adc_io, set_all_valid);
 	}
@@ -2112,7 +2034,6 @@ static bool write_op_sbc(const instruction_t *p)
 	pnes->hack_commit_flags = p->commit_flags;
 	if(1 == pnes->known_c)
 	{
-		// C known set: sub.
 		return encode_many(p, emit_sub_r8_i8, do_emit_sbb_r8_r8, do_emit_sbb_r8_m8,
 			do_emit_sbb_m8_r8, do_emit_sbb_m8_i8, sbc_io, after_sbc);
 	}
@@ -2227,15 +2148,7 @@ extern void bcc_epilogue_bvs(void);
 
 extern const u32 bcc_epilogue_size;
 
-//
-// Exact timing: an indexed read that crosses a page costs one more cycle. Flag free (the host
-// flags may be live), in rax / rdx:
-//   movzx eax, index8 / lea eax, [rax + lo] / movzx eax, ah      -> 1 if it crosses
-//   lea eax, [rax + rax * 2] / lea eax, [rax * 4] / not eax / lea ebp, [rbp + rax + 1]
-//
-// A register value known at translation time only holds on the straight path from the block
-// entry: past the first branch target the code can be reached with another value (a loop's
-// LDY #0 ... INY).
+// Exact timing: +1 cycle when an indexed read crosses a page, worked out flag free in rax / rdx.
 static pnes_tls bool exact_trust_consts;
 
 static void write_page_cross_penalty(const instruction_t *p)
@@ -2267,7 +2180,7 @@ static void write_page_cross_penalty(const instruction_t *p)
 		}
 		if(0 == operand)
 		{
-			return; // a page aligned base never crosses
+			return;
 		}
 		emit_movzx_r64_r8(rax, to_x64reg(index));
 		create_rm_bd(rm, rax, operand);
@@ -2360,10 +2273,7 @@ static bool write_cc_end(const instruction_t *p, jit_chain_ctx_t *ctx)
 	// Extract the x86 cc nibble from the cmov template (0x0F 0x4X -> X).
 	u8 cc = code[11] & 0x0F;
 
-	//
-	// Exact timing: the segment was charged for a taken branch; give it back if it is not.
-	//   lea ecx, [rbp + clocks] / cmov!cc ebp, ecx      (neither touches the flags)
-	//
+	// lea ecx, [rbp + clocks] / cmov!cc ebp, ecx: neither touches the flags
 	{
 		const u32 penalty = jit_branch_penalty(p);
 		if(penalty)
@@ -2372,7 +2282,7 @@ static bool write_cc_end(const instruction_t *p, jit_chain_ctx_t *ctx)
 			emit_lea_r32_m32(rcx, &rm_refund);
 			emit_u8(0x0F);
 			emit_u8(0x40 | (cc ^ 1));
-			emit_u8(0xE9); // ebp, ecx
+			emit_u8(0xE9);
 		}
 	}
 
@@ -2466,27 +2376,20 @@ static bool write_op_push(const instruction_t *p)
 	rm_sp.index = sp_reg;
 	rm_sp.scale = 1;
 
-	// The previous push stored this one as well.
 	if(pnes->push_fused)
 	{
 		pnes->push_fused = 0;
 		return true;
 	}
 
-	//
-	// JSR return address: one 16-bit store. SP == 0 wraps ($0100, $01FF), byte stores then:
-	//     mov ecx, r14d / jrcxz wrap / mov word [ram + 0xFF + sp], ret / jmp done
-	//     wrap: mov byte [ram + 0x100], hi / mov byte [ram + 0x1FF], lo
-	//     done: lea r14d, [r14 - 2] / movzx r14, r14b
-	// jrcxz / lea / movzx leave host flags alone.
-	//
+	// One 16-bit store; SP == 0 wraps, then byte stores. jrcxz / lea / movzx keep host flags.
 	const instruction_t *n = p + 1;
 	if((il_oper_imm == p->operand[1].type) && (op_push == n->operation) && (il_oper_imm == n->operand[1].type)
 		&& p->org_op && (mnem_jsr == p->org_op->mnem) && (n->org_addr == p->org_addr)
 		&& !(n->flags & (JIT_IFLAG_DONT_ASSEMBLE | JIT_IFLAG_BRANCH_TARGET)))
 	{
 		const u32 ram = pnes_offsetof(pnes_state_t, ram);
-		emit_mov_r32_r32(memory_reg, sp_reg); // rcx
+		emit_mov_r32_r32(memory_reg, sp_reg);
 		emit_u8(0xE3); // jrcxz wrap
 		u32 jrcxz_site = emit_current_offset();
 		emit_u8(0);
@@ -2620,7 +2523,7 @@ static bool write_op_jmp(const instruction_t *p, jit_chain_ctx_t *ctx)
 
 		if(((addr + 1) & 0xFF00) != (addr & 0xFF00))
 		{
-			// IND is add without carry: the pointer at $xxFF takes its high byte from $xx00.
+			// JMP (ind): the pointer at $xxFF takes its high byte from $xx00.
 			emit_movzx_r32_m8(transfer_reg, &rm);
 			set_rm_bd(rm, memory_reg, (u32)-0xFF);
 			emit_movzx_r32_m8(clobber0_reg, &rm);
@@ -2679,10 +2582,6 @@ static bool write_op_jmp(const instruction_t *p, jit_chain_ctx_t *ctx)
 	return true;
 }
 
-//
-// Collapsed RTS: the return address stays on the stack (the JSR pushed it), SP moves past it.
-// lea / movzx leave host flags alone.
-//
 static bool write_op_drop(const instruction_t *p)
 {
 	create_rm_bd(rm, sp_reg, p->operand[1].immidiate);
@@ -2695,14 +2594,7 @@ static bool write_op_ret(const block_t *b, const instruction_t *p, jit_chain_ctx
 {
 	const il_operand_t * const dst = p->operand;
 
-	//
-	// One 16-bit read of the return address, unless it wraps around the stack page
-	// (SP >= $FE: the bytes are at $01FF/$0100 or $0100/$0101), then two byte reads:
-	//     cmp r14b, 0xFE / jae wrap / movzx edx, word [ram + 0x101 + sp] / jmp done
-	//     wrap: lea ecx, [r14 + 1] / movzx ecx, cl / movzx edx, byte [ram + 0x100 + rcx]
-	//           inc cl / movzx eax, byte [ram + 0x100 + rcx] / shl eax, 8 / or edx, eax
-	//     done: add r14b, 2
-	//
+	// One 16-bit read, unless it wraps around the stack page (SP >= $FE).
 	const u32 ram = pnes_offsetof(pnes_state_t, ram);
 	emit_cmp_r8_i8(sp_reg, 0xFE);
 	emit_u8(0x73); // jae wrap
@@ -2721,7 +2613,7 @@ static bool write_op_ret(const block_t *b, const instruction_t *p, jit_chain_ctx
 	emit_movzx_r64_r8(memory_reg, memory_reg);
 	set_rm_bid(rm, pnes_reg, memory_reg, ram + 0x100);
 	emit_movzx_r32_m8(transfer_reg, &rm);
-	emit_inc_r8(memory_reg); // wraps within the page
+	emit_inc_r8(memory_reg);
 	emit_movzx_r32_m8(clobber0_reg, &rm);
 	emit_shl_r32_i8(clobber0_reg, 8);
 	emit_or_r32_r32(transfer_reg, clobber0_reg);
@@ -2744,13 +2636,10 @@ static bool write_op_ret(const block_t *b, const instruction_t *p, jit_chain_ctx
 		}
 	}
 
-	//
-	// RTS in a block with an inlined JSR: the expected return address is known.
 	// cmp edx, expected; jne generic; jmp <expected block> (chained or patched later)
 	//
 	if(1 == dst->immidiate)
 	{
-		// The innermost inlined JSR still open: skip the ones a collapsed RTS (op_drop) closed.
 		const instruction_t *jsr = NULL;
 		u32 closed = 0;
 		for(const instruction_t *it = p - 1; it >= b->instr; --it)
@@ -2791,7 +2680,6 @@ static bool write_op_ret(const block_t *b, const instruction_t *p, jit_chain_ctx
 			}
 			else
 			{
-				// Until patched this is just the generic dispatch, edx == expected.
 				pnes_logf("Deferred RTS: $%04X -> $%04X\n", p->org_addr, expected);
 				emit_jmp_m64(&rm_d);
 
@@ -2810,12 +2698,7 @@ static bool write_op_ret(const block_t *b, const instruction_t *p, jit_chain_ctx
 	return true;
 }
 
-//
-// BIT with the operand already in al:
-//   V = bit 6, N = bit 7, Z = (A & operand) == 0
-// Only flags that must be stored are computed, and the one the following branch reads
-// from host (N or Z, pnes->bit_host_flags) is computed last so it stays valid in EFLAGS.
-//
+// V = bit 6, N = bit 7, Z = (A & operand) == 0. The flag the next branch reads from host comes last.
 static void emit_bit_flags_from_al(void)
 {
 	rm_operand_t rm_flag;
@@ -2870,7 +2753,6 @@ static void do_bit_io(const instruction_t *inst, u8 arg)
 	(void)arg;
 	(void)inst;
 
-	// The IO read left the operand in al.
 	emit_bit_flags_from_al();
 }
 
@@ -2890,7 +2772,6 @@ static bool write_op_bit(instruction_t *p)
 	pnes->hack_commit_flags = p->commit_flags;
 	p->commit_flags = 0;
 
-	// BIT handles both itself, the generic commit after the read must not touch the flags.
 	pnes->bit_host_flags = pnes->host_flags;
 	pnes->host_flags = 0;
 	bool rc = emit_memory_operation(p, p->operand + 1, do_bit, 0, do_bit_io, a_reg, no_flag_update);
@@ -2920,28 +2801,21 @@ static bool write_op_cycles(const instruction_t *p, u32 exit_to)
 		pnes_fatal("Broken operand type clocks\n");
 	}
 
-	u32 clocks = PNES_CPU_TO_MASTER(operand->value); // intclk is in master clocks
+	u32 clocks = PNES_CPU_TO_MASTER(operand->value);
 
 	if(op_ccycles == p->operation)
 	{
-		//
-		// Hot path: one sub. If the budget is exhausted the exit stub (write_prologue) adds
-		// the segment's clocks back, since this segment is re-entered next frame — so intclk
-		// stays exact without an over-decrement.
-		//
 		emit_sub_r32_i32(rbp, clocks);
 		pnes->valid_flags = 0;
 		if(operand[1].value)
 		{
-			// Exact timing: leave unless the segment fits whatever its page crossings add.
 			emit_cmp_r32_i32(rbp, PNES_CPU_TO_MASTER(operand[1].value));
 		}
 		emit_rel_jle(emit_current_offset(), exit_to);
 	}
 	else
 	{
-		// lea keeps the host flags.
-		create_rm_bd(rm, rbp, (clocks ^ 0xFFFFFFFF) + 1); // -clocks
+		create_rm_bd(rm, rbp, (clocks ^ 0xFFFFFFFF) + 1);
 		emit_lea_r32_m32(rbp, &rm);
 	}
 
@@ -2949,10 +2823,6 @@ static bool write_op_cycles(const instruction_t *p, u32 exit_to)
 }
 
 #ifdef PNES_STATS
-//
-// 6502 instructions in the segment that starts with the cycle op at index i
-// (up to the next cycle op). Merged ops count as the instructions they were.
-//
 static u32 stats_segment_instructions(const block_t *b, u32 i)
 {
 	u32 n = 0;
@@ -2971,10 +2841,6 @@ static u32 stats_segment_instructions(const block_t *b, u32 i)
 	return n;
 }
 
-//
-// ++*counter without touching flags (plain cycle ops keep host flags valid):
-// mov rax, counter; mov rcx, [rax]; lea rcx, [rcx+1]; mov [rax], rcx
-//
 static void emit_stats_counter(u64 *counter)
 {
 	rm_operand_t rm;
@@ -3022,9 +2888,6 @@ const instruction_t *get_target_instruction(const block_t *b, u16 addr, u16 ctx)
 	return NULL;
 }
 
-//
-// Forward in-block branches: rel32 sites patched when their target gets emitted.
-//
 typedef struct jit_fwd_ctx
 {
 	struct { u32 site; const instruction_t *to; } sites[JIT_MAX_FWD_BRANCHES];
@@ -3035,7 +2898,6 @@ jit_fwd_ctx_t;
 static u32 emit_jcc_rel32_fwd(u8 cc);
 static void patch_rel32_here(u32 site);
 
-// Emit position is at the start of p: link the forward branches to it.
 static bool resolve_fwd_branches(jit_fwd_ctx_t *fwd, const instruction_t *p)
 {
 	bool any = false;
@@ -3128,10 +2990,7 @@ static bool write_op_jcc(const block_t *b, const instruction_t *p, jit_fwd_ctx_t
 		return true;
 	}
 
-	//
-	// Host flags are stale (IO call, BIT, ...): test the flag byte in memory instead.
-	// cmp [flag], 0 sets ZF when the flag is clear.
-	//
+	// Host flags are stale: test the flag byte in memory.
 	u32 flag_off;
 	bool taken_if_set;
 	switch(p->org_op->mnem)
@@ -3177,9 +3036,7 @@ static u32 write_prologue(const block_t *b)
 		const instruction_t *p = b->instr + i;
 		if(op_ccycles == p->operation)
 		{
-			// The op_ccycles sub over-decremented intclk by this (un-run) segment on exit;
-			// add it back so intclk reflects only executed clocks. Fixed size (imm32) so the
-			// stubs stay uniform for the exit_to = curr_ccycle * cycle_exit_len indexing.
+			// Fixed size (imm32): the stubs are indexed by curr_ccycle * cycle_exit_len.
 			emit_add_r32_i32(rbp, PNES_CPU_TO_MASTER(p->operand[0].value));
 			emit_mov_r32_i32(transfer_reg, p->org_addr);
 			create_rm_bd(rm, pnes_reg, pnes_offsetof(pnes_state_t, jit_exit_int_reason));
@@ -3193,39 +3050,28 @@ static u32 write_prologue(const block_t *b)
 	return entrypoint;
 }
 
-//
-// Store loops: an in-block loop whose body only stores loop-invariant registers to
-// base + index, steps the index by a constant, optionally compares it with an immediate
-// and branches back:
-//     L: STA $0200,Y / INY x4 / BNE L
-// gets a lean version in front of the normal loop:
+// Store loop: L: STA $0200,Y / INY x4 / BNE L gets a lean version in front of the normal loop:
 //     L: mov [base + idx], v / add idx, k / [cmp idx, m] / jcc L
-// Cycles and flags are settled once at the exit. The normal loop follows as the fallback
-// for a failed guard, or 256 iterations without exiting.
 // TODO: rep stosb / SSE for longer stride 1 loops, copy loops.
 //
 #define MEMSET_MAX_STORES 4
 
 typedef struct memset_loop
 {
-	u32 head;					// index of the loop head cycle op
-	u32 jcc;					// index of the back edge
-	const instruction_t *writer;	// add or cmp, the flags the loop leaves behind
+	u32 head;
+	u32 jcc;
+	const instruction_t *writer;
 	il_oper_type_t index;
 	u8 step;
 	u8 cmp_imm;
 	bool has_cmp;
-	u8 cc_continue;				// condition code for "branch back"
-	u32 seg_clocks;				// master clocks per iteration
+	u8 cc_continue;
+	u32 seg_clocks;
 	u32 num_stores;
 	const instruction_t *stores[MEMSET_MAX_STORES];
 }
 memset_loop_t;
 
-//
-// Is [addr, addr + 0xFF] one run of plain writable memory (RAM within one mirror, ex_ram)?
-// Optionally returns the offset of addr from pnes.
-//
 static bool memset_window(u32 addr, u32 *pnes_off)
 {
 	const u64 bad = PAGE_FLAG_IO_READ | PAGE_FLAG_IO_WRITE;
@@ -3323,7 +3169,6 @@ static bool find_memset_loop(const block_t *b, u32 j, memset_loop_t *m)
 						return false;
 				}
 
-				// One index register, and the stored value must not change in the loop.
 				if(((il_oper_none != m->index) && (si != m->index)) || (q->operand[1].type == si))
 				{
 					return false;
@@ -3422,7 +3267,6 @@ static u32 emit_jmp_rel32_fwd(void)
 	return site;
 }
 
-// Point the rel32 at site to the current emit position.
 static void patch_rel32_here(u32 site)
 {
 	s32 rel = (s32)(emit_current_offset() - (site + 4));
@@ -3441,10 +3285,6 @@ static void emit_imul_r32_r32_i32(u8 dst, u8 src, u32 imm)
 	emit_enc_op(0x69, dst, &rm, imm, EMIT_IMM32);
 }
 
-//
-// Emits the lean loop. Returns the rel32 site of its jump to the code after the loop,
-// patched when that is emitted.
-//
 static u32 emit_memset_loop(const memset_loop_t *m)
 {
 	rm_operand_t rm;
@@ -3456,10 +3296,6 @@ static u32 emit_memset_loop(const memset_loop_t *m)
 	pnes_logf("Memset loop at $%04X: %u stores, step %d\n",
 		m->stores[0]->org_addr, m->num_stores, (s8)m->step);
 
-	//
-	// (zp),Y: read the pointer once. It must point into RAM pages 1-7 so the whole
-	// window is RAM and cannot contain the pointer itself, otherwise use the normal loop.
-	//
 	for(u32 s = 0; s < m->num_stores; ++s)
 	{
 		const instruction_t *q = m->stores[s];
@@ -3472,7 +3308,7 @@ static u32 emit_memset_loop(const memset_loop_t *m)
 			emit_cmp_r32_i32(transfer_reg, 0x700);
 			normal_sites[num_normal++] = emit_jcc_rel32_fwd(0x7); // ja
 			set_rm_bid(rm, pnes_reg, transfer_reg, ram_off);
-			emit_lea_r64_m64(transfer_reg, &rm); // rdx = host address of the pointer target
+			emit_lea_r64_m64(transfer_reg, &rm);
 		}
 	}
 
@@ -3491,7 +3327,6 @@ static u32 emit_memset_loop(const memset_loop_t *m)
 				break;
 			case oper_zpg_x:
 			case oper_zpg_y:
-				// Zero page indexing wraps within the page.
 				set_rm_bd(rm, idx, (q->operand[0].addr & 0xFF));
 				emit_lea_r64_m64(rax, &rm);
 				emit_movzx_r64_r8(rax, rax);
@@ -3517,15 +3352,11 @@ static u32 emit_memset_loop(const memset_loop_t *m)
 	emit_dec_r32(rcx);
 	emit_rel_jnz(emit_current_offset(), loop_off);
 
-	// 256 iterations and still looping: it never ends. Hand over to the normal loop.
+	// 256 iterations and still looping: hand over to the normal loop.
 	create_rm_bd(rm_cap, rbp, ((m->seg_clocks * 256) ^ 0xFFFFFFFF) + 1);
 	emit_lea_r32_m32(rbp, &rm_cap);
 	normal_sites[num_normal++] = emit_jmp_rel32_fwd();
 
-	//
-	// Exit: the add/cmp flags are still in host EFLAGS. Store what is needed, then
-	// charge the cycles of the n = 257 - ecx iterations.
-	//
 	patch_rel32_here(exit_site);
 	{
 		u8 f = m->writer->commit_flags;
@@ -3557,7 +3388,6 @@ static u32 emit_memset_loop(const memset_loop_t *m)
 		patch_rel32_here(normal_sites[s]);
 	}
 
-	// The normal loop follows. Its head cycle op resets the flag state anyway.
 	pnes->valid_flags = 0;
 	return after_site;
 }
@@ -3573,14 +3403,12 @@ static jit_page_t *insert_jit_block(const block_t *b, u8 *alloc, u8 *ep)
 
 	if(JIT_FIXED_BANK != b->bank_id)
 	{
-		// A variant of the mapped bank: it is the entry until the bank changes (jit_sync_entries).
 		pnes_trap_assert(b->bank_id == pnes->jit_entry_bank, "Variant for a bank that is not mapped\n");
 		jit_note_bank_block(b->bank_id, b->addr);
 		pnes->jit_entry[b->addr] = ep;
 	}
 	else
 	{
-		// Pure: the entry, unless the mapped bank has its own variant here.
 		const u8 cur = jit_cur_bank();
 		if((JIT_FIXED_BANK == cur) || !jit_slot(cur, b->addr)->allocation)
 		{
@@ -3613,7 +3441,6 @@ jit_page_t *jit_assemble_block(block_t *b)
 	memset_loop_t memset_loops[4];
 	u32 num_memset_loops = 0;
 	u32 memset_after_site[4] = { 0 };
-	// Not with exact timing: the lean loop runs without looking at the budget.
 	for(i = 0; !pnes->jit_exact_timing && (i < b->num_instr) && (num_memset_loops < pnes_countof(memset_loops)); ++i)
 	{
 		if((op_jcc == b->instr[i].operation) && find_memset_loop(b, i, memset_loops + num_memset_loops))
@@ -3658,25 +3485,22 @@ jit_page_t *jit_assemble_block(block_t *b)
 
 		pnes->host_flags = p->host_flags;
 
-		// Carry known at translation time (optimize_block).
 		pnes->known_c = (p->flags & JIT_IFLAG_KNOWN_C0) ? 0 : ((p->flags & JIT_IFLAG_KNOWN_C1) ? 1 : -1);
 
 		for(u32 l = 0; l < num_memset_loops; ++l)
 		{
 			if(memset_loops[l].head == i)
 			{
-				// Before the head's emit_offset, the back edge must not jump into the lean loop.
+				// Before the head's emit_offset: the back edge must not jump into the lean loop.
 				memset_after_site[l] = emit_memset_loop(memset_loops + l);
 			}
 			else if((memset_loops[l].jcc + 1) == i)
 			{
-				// Lean loop exit lands here, with flags only in memory.
 				patch_rel32_here(memset_after_site[l]);
 				pnes->valid_flags = 0;
 			}
 		}
 
-		// Merge point.
 		if(resolve_fwd_branches(&fwd_ctx, p))
 		{
 			pnes->valid_flags = 0;
@@ -3784,7 +3608,6 @@ jit_page_t *jit_assemble_block(block_t *b)
 			pnes_fatal("Unsupported operand: 0x%02X\n", p->operation);
 		}
 
-		// Flags the following branch reads from host must be valid.
 		pnes_trap_assert(p->host_flags == (pnes->valid_flags & p->host_flags),
 			"Host flags %02X not valid after op %d at $%04X\n", p->host_flags, p->operation, p->org_addr);
 		pnes->host_flags = 0;
@@ -3829,7 +3652,6 @@ jit_page_t *jit_assemble_block(block_t *b)
 #ifdef PNES_STATS
 	pnes_stats_note_block(b->addr, allocation, code_size, ep_offset);
 
-	// <host start> <bank> then <host offset>:<guest addr>:<ctx>:<il op> per IL instruction.
 	if(pnes_stats && pnes_stats->block_il)
 	{
 		fprintf(pnes_stats->block_il, "%016llX %02X", (unsigned long long)(uptr)allocation, b->bank_id);
@@ -3848,7 +3670,6 @@ jit_page_t *jit_assemble_block(block_t *b)
 
 	resolve_pending_patches(b->addr);
 
-	// A conditional exit with one side already compiled can be linked right away.
 	if(chain_ctx.has_deferred && chain_ctx.deferred_is_conditional)
 	{
 		resolve_pending_patches(chain_ctx.deferred_taken);

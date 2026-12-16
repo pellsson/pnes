@@ -24,8 +24,8 @@ extern u32 g_failed;
 void test_expr(void);
 
 struct tas;
-void test_debug(struct tas *t); // needs the scripted movie loaded
+void test_debug(struct tas *t);
 void test_search(struct tas *t);
 void test_mapper(const char *tmp_dir); // loads its own ROMs: run it last
 
-#endif // __PNES_TAS_TEST_H_DEF__
+#endif

@@ -3,18 +3,13 @@
 
 #include <decode.h>
 
-//
-// Stepping and watchpoints, on the scripted SMB movie.
-//
-
-#define GAMEPLAY 400 // a frame in the middle of the scripted run
+#define GAMEPLAY 400
 
 static u16 nmi_vector(void)
 {
 	return pnes_read_u16(0xFFFA);
 }
 
-// Stepping instruction by instruction must give exactly what running whole frames gives.
 static void test_step_equals_run(tas_t *t)
 {
 	u64 want[6];
@@ -50,7 +45,6 @@ static void test_step_equals_run(tas_t *t)
 		CHECK((steps > 6000) && (steps < 200000), "6 frames took %llu instructions", (unsigned long long)steps);
 	}
 
-	// A seek or a frame run from the middle of a frame must still be exact.
 	pnes_debug_result_t r;
 	tas_seek(t, GAMEPLAY, tas_engine_emu);
 	tas_step(t, 500, false, &r);
@@ -58,7 +52,7 @@ static void test_step_equals_run(tas_t *t)
 	tas_run_frame(t, tas_engine_emu);
 	CHECK(!t->mid && (tas_hash(t) == want[0]), "finishing a frame from its middle");
 	tas_step(t, 500, false, &r);
-	tas_run_frame(t, tas_engine_jit); // the JIT cannot resume a frame: the interpreter finishes it
+	tas_run_frame(t, tas_engine_jit);
 	CHECK(t->pure && (tas_hash(t) == want[1]), "a JIT run from the middle of a frame must finish it on the interpreter");
 	tas_step(t, 500, false, &r);
 	tas_seek(t, GAMEPLAY + 1, tas_engine_emu);
@@ -68,10 +62,6 @@ static void test_step_equals_run(tas_t *t)
 	CHECK(tas_hash(t) == want[2], "seeking forward from the middle of a frame");
 }
 
-//
-// With all of RAM write-watched, every byte an instruction changes must be reported, with
-// the value it got. The memory diff is the oracle.
-//
 static void test_write_watch_oracle(tas_t *t)
 {
 	static u8 before[0x800];
@@ -111,7 +101,6 @@ static void test_write_watch_oracle(tas_t *t)
 				{
 					found = true;
 					wrong_value += (r.hits[h].value != pnes->ram[a]);
-					// The interrupt at the frame boundary pushes too; those are reported at the vector.
 					wrong_pc += (r.hits[h].pc != pc) && (r.hits[h].pc != nmi_vector());
 					stack_hits += ((a >= 0x100) && (a < 0x200));
 				}
@@ -161,7 +150,6 @@ static void test_page_table_untouched(tas_t *t)
 	pnes_debug_watch_clear();
 }
 
-// Watches that never match, or are ignored, must not change what the game does.
 static void test_watches_are_transparent(tas_t *t)
 {
 	tas_seek(t, GAMEPLAY + 30, tas_engine_emu);
@@ -171,7 +159,6 @@ static void test_watches_are_transparent(tas_t *t)
 	pnes_debug_watch_clear();
 	pnes_debug_watch_add(0x0000, 0xFFFF, PNES_DEBUG_READ | PNES_DEBUG_WRITE | PNES_DEBUG_EXEC);
 
-	// Everything watched, stopping all the time.
 	tas_seek(t, GAMEPLAY, tas_engine_emu);
 	u64 stops = 0;
 	while(t->frame < (GAMEPLAY + 30))
@@ -183,7 +170,6 @@ static void test_watches_are_transparent(tas_t *t)
 	CHECK(!t->mid && (tas_hash(t) == want), "running with everything watched changed the result");
 	CHECK(stops > 100000, "only %llu stops with everything watched", (unsigned long long)stops);
 
-	// Everything watched but ignored: no stops at all.
 	tas_seek(t, GAMEPLAY, tas_engine_emu);
 	while(t->frame < (GAMEPLAY + 30))
 	{
@@ -193,7 +179,6 @@ static void test_watches_are_transparent(tas_t *t)
 	}
 	CHECK(tas_hash(t) == want, "running with watches ignored changed the result");
 
-	// With watches still registered the other paths are unaffected, the JIT included.
 	tas_seek(t, GAMEPLAY, tas_engine_emu);
 	tas_seek(t, GAMEPLAY + 30, tas_engine_emu);
 	CHECK(tas_hash(t) == want, "registered watches changed a plain interpreter run");
@@ -212,7 +197,6 @@ static void test_exec_breakpoint(tas_t *t)
 	pnes_debug_watch_clear();
 	const int id = pnes_debug_watch_add(nmi, nmi, PNES_DEBUG_EXEC);
 
-	// At a frame boundary pc is already the handler; running must move on, not stick.
 	tas_seek(t, GAMEPLAY, tas_engine_emu);
 	CHECK(pnes->pc == nmi, "expected to stand on the NMI handler at a frame boundary (pc %04X)", pnes->pc);
 
@@ -227,7 +211,6 @@ static void test_exec_breakpoint(tas_t *t)
 		CHECK(r.steps > 1000, "run %u took %llu steps", i, (unsigned long long)r.steps);
 	}
 
-	// A breakpoint in the middle of the frame: the instruction after the handler's first.
 	decode_t d;
 	decode_at(&d, nmi);
 	const u16 second = (u16)(nmi + d.size);
@@ -245,7 +228,6 @@ static void test_who_wrote_and_read(tas_t *t)
 {
 	pnes_debug_result_t r;
 
-	// Who writes the player's x position ($86)?
 	pnes_debug_watch_clear();
 	pnes_debug_watch_add(0x0086, 0x0086, PNES_DEBUG_WRITE);
 	tas_seek(t, GAMEPLAY, tas_engine_emu);
@@ -258,21 +240,18 @@ static void test_who_wrote_and_read(tas_t *t)
 		CHECK(r.hits[0].value == pnes->ram[0x86], "reported value %02X, memory has %02X", r.hits[0].value, pnes->ram[0x86]);
 		CHECK(t->mid && (GAMEPLAY == t->frame), "the stop should be inside the frame");
 
-		// The instruction at that pc really is a store.
 		decode_t d;
 		const char *text = decode_at_get_disasm(&d, r.hits[0].pc);
 		CHECK(('S' == text[0]) || ('I' == text[0]) || ('D' == text[0]) || ('A' == text[0]) || ('L' == text[0]) || ('R' == text[0]),
 			"writer at %04X is '%s'", r.hits[0].pc, text);
 	}
 
-	// A mirror of the same byte is a different address and must not match.
 	pnes_debug_watch_clear();
 	pnes_debug_watch_add(0x0886, 0x0886, PNES_DEBUG_WRITE);
 	tas_seek(t, GAMEPLAY, tas_engine_emu);
 	tas_step(t, ~(u64)0, false, &r);
 	CHECK(pnes_debug_stop_frame == r.reason, "a watch on the mirror $0886 matched a write to $0086");
 
-	// The controller port: SMB strobes and reads it every frame. Button A comes first.
 	pnes_debug_watch_clear();
 	pnes_debug_watch_add(0x4016, 0x4016, PNES_DEBUG_READ);
 	for(u32 pass = 0; pass < 2; ++pass)
@@ -289,7 +268,6 @@ static void test_who_wrote_and_read(tas_t *t)
 		tas_branch_delete(t, b);
 	}
 
-	// PPU register writes are visible too (an IO page): SMB writes $2000 in its NMI handler.
 	pnes_debug_watch_clear();
 	pnes_debug_watch_add(0x2000, 0x2000, PNES_DEBUG_WRITE);
 	tas_seek(t, GAMEPLAY, tas_engine_emu);
@@ -320,7 +298,7 @@ static void test_stack_watch(tas_t *t)
 
 		tas_step(t, 1, false, &r);
 
-		if(0x20 == opcode) // JSR pushes the return address, high byte first
+		if(0x20 == opcode)
 		{
 			++jsr;
 			bad += !((r.num_hits >= 2)
@@ -328,7 +306,7 @@ static void test_stack_watch(tas_t *t)
 				&& (r.hits[1].addr == (0x100 | (u8)(sp - 1))) && (r.hits[1].value == (u8)(pc + 2))
 				&& (PNES_DEBUG_WRITE == r.hits[0].kind));
 		}
-		else if(0x60 == opcode) // RTS pops it
+		else if(0x60 == opcode)
 		{
 			++rts;
 			bad += !((r.num_hits >= 2)
@@ -375,7 +353,6 @@ static void test_watch_api(void)
 	CHECK(!pnes_debug_watch_get(0, &first, &last, &kinds), "watch_clear");
 }
 
-// The coverage map holds exactly the addresses of the instructions that ran.
 static void test_coverage(tas_t *t)
 {
 	static u8 map[PNES_DEBUG_COVERAGE_SIZE], want[PNES_DEBUG_COVERAGE_SIZE];
@@ -402,13 +379,11 @@ static void test_coverage(tas_t *t)
 	{
 		wrong += (map[a] != want[a]);
 		marked += (0 != map[a]);
-		// The entry gives its CPU address back.
 		wrong += map[a] && (pnes_debug_coverage_index(pnes_debug_coverage_addr(a, map[a]), pnes_debug_coverage_bank(a)) != a);
 	}
 	CHECK(0 == wrong, "%u addresses differ between the coverage map and single stepping", wrong);
 	CHECK((marked > 500) && (marked < 20000), "%u instructions covered in 3 frames", marked);
 
-	// Off again: nothing is written, and the run is the same.
 	memset(map, 0, sizeof(map));
 	tas_seek(t, GAMEPLAY, tas_engine_emu);
 	CHECK(tas_hash(t) == before, "coverage changed the state");

@@ -2,16 +2,12 @@
 
 #include <string.h>
 
-//
-// SHA-1 (FIPS 180-1), only used to tell which ROM a BizHawk movie was made for.
-//
-
 typedef struct sha1_ctx
 {
 	u32 h[5];
 	u8 block[64];
-	u32 used;	// bytes waiting in block
-	u64 size;	// bytes hashed so far
+	u32 used;
+	u64 size;
 }
 sha1_ctx_t;
 
@@ -105,7 +101,6 @@ void sha1(const void *head, size_t head_size, const void *data, size_t size, u8 
 	sha1_update(&ctx, head, head_size);
 	sha1_update(&ctx, data, size);
 
-	// 0x80, zeros up to 56 mod 64, then the message length in bits, big endian.
 	const u64 length = ctx.size * 8;
 	for(u32 i = 0; i < 8; ++i)
 	{

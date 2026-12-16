@@ -1,15 +1,5 @@
 #!/usr/bin/env python3
 #
-# Region graph viewer. Reads the JSON written by `pnes <rom> --graphs <dir>` (stats=yes builds)
-# and writes <dir>/index.html plus one self-contained HTML page per graph (cytoscape.js +
-# dagre from a CDN, no installs needed). Python stdlib only.
-#
-#   python tools/graphview.py <dir>
-#
-# Views:
-#   merged - one node per address (callee clones folded together, with a clone count)
-#   full   - one node per (address, call context), only offered for smaller graphs
-#
 import glob
 import html
 import json
@@ -116,7 +106,6 @@ INDEX = r"""<!doctype html>
 
 
 def heat(count, max_count):
-    # Clones of the same address: more clones, warmer.
     if max_count <= 1:
         return "#cfe3ff"
     t = (count - 1) / (max_count - 1)
@@ -151,7 +140,6 @@ def build_views(g):
 
     views = {}
 
-    # merged: one node per (bank, address)
     groups = {}
     for n in nodes:
         groups.setdefault((n["bank"], n["addr"]), []).append(n)
@@ -191,7 +179,6 @@ def build_views(g):
         elements.append({"data": {"id": eid + "_e", "source": a, "target": eid}, "classes": "toend"})
     views["merged"] = {"elements": elements}
 
-    # full: one node per (address, context)
     if len(nodes) <= FULL_VIEW_MAX_NODES:
         elements = []
         for n in nodes:

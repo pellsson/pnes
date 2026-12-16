@@ -1,4 +1,3 @@
-// spin <cpu> <kind>: kind 0 = dependent ALU chain, 1 = independent ALU, 2 = branchy loads over 16 KB
 #include <windows.h>
 #include <stdlib.h>
 #include <stdio.h>

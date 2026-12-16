@@ -7,13 +7,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-//
-// Movies, whatever their file format, become a pnes_recording_t: a single allocation with
-// one input byte per frame for each controller in use and for the reset/power commands.
-// The parsers are in recording_fm2.c and recording_bk2.c, this is what they share and the
-// playback.
-//
-
 static u8 *read_whole_file(const char *path, size_t *out_size)
 {
 	u8 *data = NULL;
@@ -39,7 +32,7 @@ static u8 *read_whole_file(const char *path, size_t *out_size)
 		return NULL;
 	}
 	fclose(fp);
-	data[size] = 0; // NUL terminate so text can be scanned line by line.
+	data[size] = 0;
 	*out_size = size;
 	return data;
 }
@@ -60,7 +53,6 @@ pnes_recording_t *recording_build(const u8 *pad0, const u8 *pad1, const u8 *cmd,
 		}
 	}
 
-	// The header, then each stream in use, 4-byte aligned.
 	for(u32 i = 0; i < 3; ++i)
 	{
 		if(src[i])
@@ -115,7 +107,6 @@ pnes_recording_t *pnes_recording_load(const char *path)
 		return NULL;
 	}
 
-	// A BK2 is a zip archive, an FM2 is text.
 	if((size >= 4) && (0 == memcmp(data, "PK\x03\x04", 4)))
 	{
 		rec = recording_parse_bk2(data, size);
@@ -141,10 +132,7 @@ static void replay_start_of_frame(pnes_state_t *s, void *ctx)
 
 	if(rec->repeat && (f >= rec->num_frames))
 	{
-		//
-		// Start over. The movie's own frame 0 command (applied below) restarts the console
-		// the way the movie expects; a movie without one began at power-on, so power cycle.
-		//
+		// A movie without a frame 0 command began at power-on.
 		if(0 == rec->start_command)
 		{
 			pnes_power_on();
@@ -155,7 +143,6 @@ static void replay_start_of_frame(pnes_state_t *s, void *ctx)
 	if(rec->commands && (f < rec->commands->num_input_frames))
 	{
 		const u8 c = rec->commands->input_frame[f];
-		// CPU and PPU both restart, like FCEUX's PowerNES / ResetNES.
 		if(c & 0x02)
 		{
 			pnes_power_on();

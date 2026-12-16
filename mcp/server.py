@@ -19,7 +19,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = ".exe" if os.name == "nt" else ""
 ENGINE = os.environ.get("PNES_TAS_ENGINE", os.path.join(ROOT, "bin", "pnes-tas" + EXE))
 DATA = os.environ.get("PNES_TAS_DATA", os.path.join(ROOT, "mcp", "data"))
-SAVE = os.environ.get("PNES_TAS_SAVE", os.path.join(ROOT, "save"))  # where the pnes window keeps save states and bookmarks
+SAVE = os.environ.get("PNES_TAS_SAVE", os.path.join(ROOT, "save"))
 
 BUTTONS = "RLDUTSBA"  # FM2 order; bit 7 .. bit 0
 ALIASES = {"<": "L", ">": "R", "^": "U", "V": "D"}
@@ -29,10 +29,6 @@ KEYWORDS = {"ram", "ram16", "prev", "s8", "s16", "abs", "min", "max", "input", "
 class ToolError(Exception):
     pass
 
-
-# ----------------------------------------------------------------------------------------
-# Inputs
-# ----------------------------------------------------------------------------------------
 
 def parse_input(value):
     """An input byte from 'R.....B.', 'RB', '<a', '', '.', '$82', '0x82' or a number."""
@@ -103,14 +99,9 @@ def expand_segment(seg):
             out.append(v)
     if not out:
         raise ToolError("a segment has no inputs left after exclusions")
-    # Fewest buttons first, so the lowest numbered sequences are the quiet ones.
     out.sort(key=lambda v: (bin(v).count("1"), v))
     return frames, out
 
-
-# ----------------------------------------------------------------------------------------
-# PNG
-# ----------------------------------------------------------------------------------------
 
 def png_from_rgba(raw, width, height, scale=1):
     rows = []
@@ -118,7 +109,6 @@ def png_from_rgba(raw, width, height, scale=1):
         row = raw[y * width * 4:(y + 1) * width * 4]
         if scale > 1:
             row = b"".join(row[i:i + 4] * scale for i in range(0, len(row), 4))
-        # opaque RGB is enough
         rgb = bytearray(len(row) // 4 * 3)
         rgb[0::3] = row[0::4]
         rgb[1::3] = row[1::4]
@@ -133,10 +123,6 @@ def png_from_rgba(raw, width, height, scale=1):
             + chunk(b"IDAT", zlib.compress(b"".join(rows), 6))
             + chunk(b"IEND", b""))
 
-
-# ----------------------------------------------------------------------------------------
-# Engine
-# ----------------------------------------------------------------------------------------
 
 class Engine:
     def __init__(self):
@@ -187,13 +173,11 @@ class Session:
     def __init__(self):
         self.engine = Engine()
         self.md5 = None
-        self.banked = False     # the cartridge switches PRG banks: code addresses need a bank
+        self.banked = False
         self.rom = None
         self.sha1 = None
         self.labels = {}
-        self.search = None  # what the last search asked for, to label its results
-
-    # -- per ROM storage ------------------------------------------------------------------
+        self.search = None
 
     def dir(self):
         if not self.md5:
@@ -294,10 +278,6 @@ def fmt_hits(hits):
         h["kind"], fmt_addr(h["addr"]), fmt_bank(h.get("bank")) if h["kind"] != "exec" else "", h["value"], h["pc"], fmt_bank(h.get("pc_bank")), h["watch"]) for h in hits)
 
 
-# ----------------------------------------------------------------------------------------
-# Tools
-# ----------------------------------------------------------------------------------------
-
 def t_load(a):
     r = S.engine.call("load", rom=os.path.abspath(os.path.join(ROOT, a["rom"])),
                       fm2=os.path.abspath(os.path.join(ROOT, a["fm2"])) if a.get("fm2") else None, threads=a.get("threads"))
@@ -305,7 +285,7 @@ def t_load(a):
     S.banked = bool(r.get("mapper"))
     S.rom = os.path.abspath(os.path.join(ROOT, a["rom"]))
     with open(S.rom, "rb") as f:
-        S.sha1 = hashlib.sha1(f.read()).hexdigest()  # what the pnes window names the ROM's files by
+        S.sha1 = hashlib.sha1(f.read()).hexdigest()
     S.search = None
     S.load_labels()
     return "Loaded %s (md5 %s%s), %d frames of movie, %d search threads, %d labels.\n%s" % (
@@ -401,7 +381,6 @@ def t_inputs(a):
     r = S.engine.call("inputs", **{"from": a.get("from"), "n": a.get("n", 60), "branch": a.get("branch")})
     p1, p2, cmd = (bytes.fromhex(r[k]) for k in ("pad1", "pad2", "cmd"))
     lines = ["branch %d, %d frames. Buttons: %s (T=start, S=select)" % (r["of_branch"], r["length"], BUTTONS)]
-    # Runs of identical frames are folded.
     i = 0
     while i < len(p1):
         j = i
@@ -1285,12 +1264,12 @@ def main():
             out.flush()
             continue
         if "id" not in msg:
-            continue  # a notification
+            continue
         try:
             reply = {"jsonrpc": "2.0", "id": msg["id"], "result": handle(msg)}
         except LookupError as e:
             reply = {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": str(e).strip("'\"")}}
-        except Exception as e:  # a bug here must not take the session down
+        except Exception as e:
             reply = {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32603, "message": "%s: %s" % (type(e).__name__, e)}}
         out.write(json.dumps(reply) + "\n")
         out.flush()

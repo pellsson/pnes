@@ -77,7 +77,6 @@ static void branch_free(tas_branch_t *b)
 	memset(b, 0, sizeof(*b));
 }
 
-// The movie's streams into a branch that has room for them.
 static void branch_fill(tas_branch_t *b, const pnes_recording_t *rec)
 {
 	for(u32 c = 0; c < 2; ++c)
@@ -114,7 +113,6 @@ u8 tas_branch_get(const tas_t *t, int b, u32 frame, int what)
 	}
 }
 
-// Save the current state as the keyframe for t->frame, if it is one and is missing.
 static void save_keyframe(tas_t *t)
 {
 	tas_branch_t *b = &t->br[t->cur];
@@ -134,7 +132,6 @@ static void save_keyframe(tas_t *t)
 	b->kf[idx].owned = 1;
 }
 
-// Start frame t->frame: the movie's command, then its input.
 static void begin_frame(tas_t *t)
 {
 	const u8 cmd = tas_branch_get(t, t->cur, t->frame, 2);
@@ -192,10 +189,7 @@ void tas_run_frame(tas_t *t, tas_engine_t engine)
 
 	begin_frame(t);
 
-	//
-	// The JIT keeps the flags unpacked (C/Z/V/N/...), the interpreter packed (status).
-	// Leave both forms valid after every frame so either engine can run the next one.
-	//
+	// The JIT keeps the flags unpacked, the interpreter packed: leave both valid.
 	if(tas_engine_jit == engine)
 	{
 		t->pure = false;
@@ -217,7 +211,6 @@ void tas_expr_ctx(const tas_t *t, expr_ctx_t *ctx, const pnes_snapshot_t *prev)
 	ctx->prev = prev ? prev->data : (const u8 *)pnes;
 	ctx->frame = t->frame;
 	ctx->lag = pnes->lag_frames;
-	// The input of the frame that produced this state.
 	ctx->input[0] = t->frame ? tas_branch_get(t, t->cur, t->frame - 1, 0) : 0;
 	ctx->input[1] = t->frame ? tas_branch_get(t, t->cur, t->frame - 1, 1) : 0;
 }
@@ -233,13 +226,12 @@ bool tas_seek(tas_t *t, u32 frame, tas_engine_t engine)
 	}
 	while(!b->kf[idx].snap)
 	{
-		--idx; // keyframe 0 always exists
+		--idx;
 	}
 
 	const u32 kf_frame = idx * TAS_KEYFRAME_INTERVAL;
 
-	// Already past the keyframe and not past the target: just keep running. An interpreter
-	// seek never continues from a state the JIT has touched.
+	// An interpreter seek never continues from a state the JIT has touched.
 	if(t->mid || !((t->frame >= kf_frame) && (t->frame <= frame) && (t->pure || (tas_engine_jit == engine))))
 	{
 		if(!pnes_snapshot_load(b->kf[idx].snap))
@@ -289,10 +281,6 @@ int tas_branch_new(tas_t *t, int from)
 		memcpy(b->cmd, src->cmd, src->num_frames);
 		b->num_frames = src->num_frames;
 
-		//
-		// Keyframes are copied, not shared: the source may drop or replace its own at any
-		// time. A snapshot is ~13 KB, so a full movie's worth is a couple of MB.
-		//
 		for(u32 k = 0; k < src->num_kf; ++k)
 		{
 			if(!src->kf[k].snap)
@@ -332,7 +320,7 @@ bool tas_branch_select(tas_t *t, int b)
 		return false;
 	}
 	t->cur = b;
-	t->frame = 0xFFFFFFFF; // force a keyframe load
+	t->frame = 0xFFFFFFFF;
 	return tas_seek(t, 0, tas_engine_emu);
 }
 
@@ -351,7 +339,7 @@ bool tas_branch_set(tas_t *t, int bi, u32 frame, int what, u8 value)
 	}
 	if(frame >= b->num_frames)
 	{
-		b->num_frames = frame + 1; // the gap is already zero
+		b->num_frames = frame + 1;
 	}
 
 	u8 *p = (2 == what) ? &b->cmd[frame] : &b->pad[what][frame];
@@ -361,11 +349,8 @@ bool tas_branch_set(tas_t *t, int bi, u32 frame, int what, u8 value)
 	}
 	*p = value;
 
-	// Frame `frame` itself is unchanged (it is the state before the input); later ones are not.
 	branch_drop_kf_after(b, (frame / TAS_KEYFRAME_INTERVAL) + 1);
 
-	// The live state is stale if it is past the edit (or inside the edited frame, whose
-	// input is already applied): reload from the last good keyframe.
 	if((bi == t->cur) && ((t->frame > frame) || (t->mid && (t->frame == frame))))
 	{
 		const u32 at = t->frame;
@@ -384,7 +369,6 @@ bool tas_load(tas_t *t, const char *rom, const char *fm2)
 		return false;
 	}
 
-	// JIT frames must take the time interpreter frames take, or long runs drift apart.
 	pnes_jit_set_exact_timing(true);
 
 
@@ -482,7 +466,6 @@ int tas_branch_import(tas_t *t, const char *path)
 		}
 		branch_fill(b, rec);
 
-		// Frame 0 is the console after loading the ROM, whatever the movie.
 		memcpy(b->kf[0].snap, src->kf[0].snap, sizeof(u32) + src->kf[0].snap->size);
 		b->kf[0].lag = src->kf[0].lag;
 		b->kf[0].owned = 1;
@@ -571,8 +554,7 @@ const char *tas_canon_diff(const tas_canon_t *a, const tas_canon_t *b)
 void tas_canon_soften(tas_canon_t *c)
 {
 	memset(c->ram + 0x100, 0, 0x100);
-	// A frame that ends in the middle of game code (a lag frame) is interrupted a few
-	// instructions apart on the two engines, so the registers differ as well.
+	// A lag frame is interrupted a few instructions apart on the two engines.
 	c->a = c->x = c->y = c->sp = 0;
 	c->p = 0;
 	c->pc = 0;
@@ -581,7 +563,6 @@ void tas_canon_soften(tas_canon_t *c)
 	c->ppu.flags = 0;
 	c->ppu.wait_hit_pc = 0;
 	c->ppu.wait_pre_pc = 0;
-	// Entries past the count are leftovers from earlier frames.
 	for(u32 i = c->ppu.num_t_updates; i < pnes_countof(c->ppu.t_updates); ++i)
 	{
 		memset(&c->ppu.t_updates[i], 0, sizeof(c->ppu.t_updates[i]));

@@ -9,7 +9,7 @@ typedef struct watch
 	u16 last;
 	u8 kinds;
 	bool used;
-	s16 bank;	// PNES_DEBUG_ANY_BANK, or the PRG bank a ROM address must be mapped to
+	s16 bank;
 }
 watch_t;
 
@@ -19,11 +19,11 @@ typedef struct debug_state
 {
 	watch_t watches[PNES_DEBUG_MAX_WATCHES];
 	page_info_t saved[NUM_PAGES];
-	u8 hooked[NUM_PAGES];	// PNES_DEBUG_READ / WRITE: which hooks the page has
+	u8 hooked[NUM_PAGES];
 	pnes_debug_result_t *out;
-	u16 pc;			// instruction being executed
-	u8 pc_bank;		// and the PRG bank it is in
-	u16 fetch_end;	// its bytes are [pc, fetch_end)
+	u16 pc;
+	u8 pc_bank;
+	u16 fetch_end;
 }
 debug_state_t;
 
@@ -132,13 +132,10 @@ static void record(u16 addr, u8 value, u8 kind)
 			a->pc_bank = dbg.pc_bank;
 		}
 		++out->num_hits;
-		return; // one hit per access, the lowest matching watch
+		return;
 	}
 }
 
-//
-// Page hooks: do what the page did before, then report the access.
-//
 static u8 hook_read(pnes_state_t *s, u16 addr)
 {
 	const page_info_t *pg = dbg.saved + pnes_page_idx(addr);
@@ -146,7 +143,6 @@ static u8 hook_read(pnes_state_t *s, u16 addr)
 		? pg->io_read(s, addr)
 		: pg->data[pnes_page_off(addr)];
 
-	// The instruction's own bytes are fetched through here too; those are not data reads.
 	if(!((addr >= dbg.pc) && (addr < dbg.fetch_end)))
 	{
 		record(addr, v, PNES_DEBUG_READ);
@@ -207,10 +203,6 @@ static void install_hooks(void)
 	}
 }
 
-//
-// A mapper that switches banks rewrites the page table entries of the ROM, hooks and all.
-// Pick up what it wrote as the page's real mapping and hook it again.
-//
 static void rehook_remapped(void)
 {
 	for(u32 p = pnes_page_idx(ROM_BASE); p < NUM_PAGES; ++p)
@@ -240,15 +232,12 @@ static void remove_hooks(void)
 	}
 }
 
-//
-// The stack is accessed directly by the interpreter (no page lookup), so pushes and pops
-// are reported from how the stack pointer moved.
-//
+// The interpreter accesses the stack directly: pushes and pops are told from how SP moved.
 static void record_stack(u8 sp_before, u8 opcode)
 {
 	const u8 sp_after = pnes->sp;
 
-	if((sp_before == sp_after) || (0x9A == opcode)) // TXS moves it without an access
+	if((sp_before == sp_after) || (0x9A == opcode))
 	{
 		return;
 	}
@@ -330,8 +319,6 @@ void pnes_debug_run(u64 max_steps, bool ignore_watches, pnes_debug_result_t *out
 			g_coverage[pnes_debug_coverage_index(pc, dbg.pc_bank)] = (u8)(1 + ((pc >= 0xC000) ? 1 : 0));
 		}
 
-		// Decoding reads the instruction through the hooks as well: cover the longest
-		// instruction first, then narrow it down.
 		dbg.pc = pc;
 		dbg.fetch_end = (u16)(pc + 3);
 		dbg.fetch_end = (u16)(pc + (decode_at(&d, pc) ? d.size : 1));
@@ -351,7 +338,6 @@ void pnes_debug_run(u64 max_steps, bool ignore_watches, pnes_debug_result_t *out
 		const bool frame_end = (pnes->intclk <= 0);
 		if(frame_end)
 		{
-			// The interrupt's own pushes belong to no instruction; report them at the vector.
 			const u8 sp_nmi = pnes->sp;
 			dbg.pc = pnes->pc; dbg.pc_bank = pnes_debug_bank(dbg.pc);
 			dbg.fetch_end = dbg.pc;
@@ -362,8 +348,6 @@ void pnes_debug_run(u64 max_steps, bool ignore_watches, pnes_debug_result_t *out
 				dbg.pc = pnes->pc; dbg.pc_bank = pnes_debug_bank(dbg.pc);
 				record_stack(sp_nmi, 0);
 
-				// A breakpoint on the first instruction of the next frame (the interrupt
-				// handler) is reported now: the next call would step over it as its first.
 				if(exec_watched(pnes->pc))
 				{
 					record(pnes->pc, pnes_page(pnes->pc).data ? pnes_page(pnes->pc).data[pnes_page_off(pnes->pc)] : 0, PNES_DEBUG_EXEC);

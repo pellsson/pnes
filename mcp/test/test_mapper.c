@@ -4,15 +4,7 @@
 
 #include "plat.h"
 
-//
-// Bank switching mappers, on ROMs assembled here (no commercial ROM needed).
-//
-// The program: every NMI it reads the controller; with Start held it switches the $8000 bank
-// to (A * 2 + B); then it calls the routine at $8000, which is different in each of the four
-// banks, and writes the result into CHR RAM. So which bank is mapped is hidden state that
-// decides what later frames do: exactly what a snapshot has to restore. A model of the program
-// in C is the oracle for both engines.
-//
+// Every NMI: with Start held the $8000 bank becomes A * 2 + B, then the routine at $8000 (different per bank) runs.
 
 #define FRAMES 700
 
@@ -28,7 +20,7 @@ model_t;
 static void model_nmi(model_t *m, u8 input)
 {
 	++m->count;
-	if(input & 0x08) // Start
+	if(input & 0x08)
 	{
 		m->bank = (u8)(((input & 1) << 1) | ((input >> 1) & 1));
 	}
@@ -64,7 +56,6 @@ static bool write_rom(const char *path, u32 mapper)
 	image[7] = (u8)(mapper & 0xF0);
 	memset(image + 8, 0, 8);
 
-	// The routine at the start of each bank.
 	g_p = prg + (0 * 0x4000); EMIT(0xA5, 0x20, 0x18, 0x69, 0x11, 0x85, 0x20, 0x60);				// LDA $20 / CLC / ADC #$11 / STA $20 / RTS
 	g_p = prg + (1 * 0x4000); EMIT(0xA5, 0x20, 0x0A, 0x49, 0x5A, 0x85, 0x20, 0xE6, 0x21, 0x60);	// LDA $20 / ASL A / EOR #$5A / STA $20 / INC $21 / RTS
 	g_p = prg + (2 * 0x4000); EMIT(0xA5, 0x20, 0x38, 0xE9, 0x07, 0x85, 0x20, 0xC6, 0x22, 0x60);	// LDA $20 / SEC / SBC #$07 / STA $20 / DEC $22 / RTS
@@ -147,7 +138,6 @@ static void test_one(const char *path, u32 mapper, const char *name)
 	static u8 inputs[FRAMES];
 	model_t m;
 	u32 bad = 0, nmis = 0, switches = 0;
-	// Bank numbers are the mapper's own: 8K ones on MMC2, where the 16K bank n starts at 8K bank 2n.
 	const u8 unit = (9 == mapper) ? 2 : 1;
 	const u16 reg = (1 == mapper) ? 0xE000 : (9 == mapper) ? 0xA000 : 0xFFF0;
 
@@ -170,7 +160,6 @@ static void test_one(const char *path, u32 mapper, const char *name)
 	}
 	tas_branch_select(&t, b);
 
-	// Interpreter, straight through, against the model.
 	memset(&m, 0, sizeof(m));
 	for(u32 f = 0; f < FRAMES; ++f)
 	{
@@ -192,7 +181,6 @@ static void test_one(const char *path, u32 mapper, const char *name)
 	CHECK((m.r21 > 0) && (m.r22 > 0) && (m.r23 > 0), "not every bank ran (%u %u %u)", m.r21, m.r22, m.r23);
 	CHECK(0 == bad, "interpreter: %u of %u frames differ from the model", bad, FRAMES);
 
-	// JIT, straight through.
 	t.pure = false;
 	tas_seek(&t, 0, tas_engine_emu);
 	bad = 0;
@@ -204,7 +192,6 @@ static void test_one(const char *path, u32 mapper, const char *name)
 	}
 	CHECK(0 == bad, "JIT: %u of %u frames differ from the model", bad, FRAMES);
 
-	// One JIT frame from every interpreter frame (each from a freshly restored mapping).
 	bad = 0;
 	for(u32 f = 0; f < FRAMES; f += 3)
 	{
@@ -215,7 +202,6 @@ static void test_one(const char *path, u32 mapper, const char *name)
 	}
 	CHECK(0 == bad, "JIT from interpreter states: %u frames differ from the model", bad);
 
-	// Seeking restores the mapping: every state is bit for bit what the straight run had.
 	bad = 0;
 	for(u32 i = 0; i < 80; ++i)
 	{
@@ -226,7 +212,6 @@ static void test_one(const char *path, u32 mapper, const char *name)
 	}
 	CHECK(0 == bad, "%u of 80 seeks land in a different state", bad);
 
-	// A snapshot taken under one bank and loaded under another.
 	u32 fa = 0, fb = 0;
 	for(u32 f = 300; f < FRAMES; ++f)
 	{
@@ -252,7 +237,6 @@ static void test_one(const char *path, u32 mapper, const char *name)
 		t.pure = false;
 	}
 
-	// Watches on the ROM survive bank switches, see the register writes, and change nothing.
 	static page_info_t before[0x10000 / PAGE_SIZE];
 	pnes_debug_watch_clear();
 	const int id = pnes_debug_watch_add(0x8000, 0xFFFF, PNES_DEBUG_WRITE);
@@ -282,10 +266,6 @@ static void test_one(const char *path, u32 mapper, const char *name)
 	CHECK(0 == memcmp(before, pnes->page_table, sizeof(before)), "the page table is not the real mapping after a watched run");
 	pnes_debug_watch_clear();
 
-	//
-	// The same CPU address is different code in every bank: breakpoints and coverage tell
-	// the banks apart. First a breakpoint on $8000 in any bank, to learn what ran.
-	//
 	{
 		static u8 map[PNES_DEBUG_COVERAGE_SIZE], want[PNES_DEBUG_COVERAGE_SIZE];
 		pnes_debug_result_t r;
@@ -313,7 +293,6 @@ static void test_one(const char *path, u32 mapper, const char *name)
 		CHECK((ran[0] > 0) + (ran[1] > 0) + (ran[2] > 0) + (ran[3] > 0) >= 3, "the routine only ran in few banks (%u %u %u %u)", ran[0], ran[1], ran[2], ran[3]);
 		pnes_debug_watch_clear();
 
-		// Then one bank at a time: only that bank's runs stop, and they are all found.
 		for(int bank = 0; bank < 4; ++bank)
 		{
 			u32 hits = 0, other = 0;
@@ -334,8 +313,6 @@ static void test_one(const char *path, u32 mapper, const char *name)
 			pnes_debug_watch_clear();
 		}
 
-		// A bank on a RAM watch means nothing: RAM is not banked. The hit names the bank of
-		// the code that wrote: the routines at $8000.
 		{
 			u32 plain = 0, banked = 0, from_other = 0;
 			for(u32 pass = 0; pass < 2; ++pass)
@@ -357,7 +334,6 @@ static void test_one(const char *path, u32 mapper, const char *name)
 			CHECK(0 == from_other, "%u writes to $20 are reported from the wrong place", from_other);
 		}
 
-		// Coverage: by bank, the same as single stepping says.
 		tas_seek(&t, 200, tas_engine_emu);
 		memset(want, 0, sizeof(want));
 		while(t.frame < 400)
@@ -382,16 +358,13 @@ static void test_one(const char *path, u32 mapper, const char *name)
 			CHECK(!v || (0x8000 == pnes_debug_coverage_addr(pnes_debug_coverage_index(0x8000, bank), v)), "coverage entry of bank %u gives another address", bank);
 			CHECK(pnes_debug_coverage_bank(pnes_debug_coverage_index(0x8000, bank)) == bank, "coverage index of bank %u", bank);
 		}
-		// Each bank's routine is a different length: the bytes after the shortest one only ran where there is code.
 		CHECK((0 != map[pnes_debug_coverage_index(0x8009, (u8)(3 * unit))]) == (0 != ran[3]), "the last bank's second INC");
 		CHECK(0 == map[pnes_debug_coverage_index(0x8009, 0)], "bank 0 has no code at $8009");
-		// The interrupt handler is in the last 16K, at $C200: slot 2.
 		CHECK(2 == map[pnes_debug_coverage_index(0xC200, (u8)(3 * unit))], "the handler at $C200 (bank %u) is not covered", 3 * unit);
 		CHECK(0xC200 == pnes_debug_coverage_addr(pnes_debug_coverage_index(0xC200, (u8)(3 * unit)), 2), "the handler's entry gives another address");
 		CHECK(0 == map[pnes_debug_coverage_index(0xC200, 0)], "bank 0 was never mapped at $C000");
 	}
 
-	// Brute force across bank switches: the hit count is what the model says, on any thread count.
 	static search_spec_t spec;
 	static const u8 alphabet[] = { 0, 1, 2, 3, 8, 9, 10, 11 };
 	static search_hit_t hits[SEARCH_MAX_RESULTS];
@@ -445,7 +418,6 @@ static void test_one(const char *path, u32 mapper, const char *name)
 		CHECK((st.done == 4096) && (st.hits == want) && (want >= 1), "%u threads: %llu hits, the model says %u",
 			threads[i], (unsigned long long)st.hits, want);
 
-		// And the best of them really ends there on the interpreter.
 		if(n)
 		{
 			const int vb = tas_branch_new(&t, b);
@@ -466,13 +438,7 @@ static void test_one(const char *path, u32 mapper, const char *name)
 	tas_free(&t);
 }
 
-//
-// Exact timing where SMB does not go: a main loop (NROM) that starts a sprite DMA every turn,
-// polls $2002, reads across pages and branches both ways, at a period that drifts against the
-// frame. So the frame nearly always ends inside the 513 cycle DMA stall: the interpreter takes
-// the interrupt right after the STA $4014, and the JIT has to stop on that very instruction.
-// The handler logs how far the loop got, so being one instruction off shows in RAM.
-//
+// A loop that starts a sprite DMA every turn: the frame nearly always ends inside the 513 cycle stall.
 static bool write_timing_rom(const char *path, bool poll)
 {
 	static u8 image[16 + (2 * 0x4000)];
@@ -510,13 +476,10 @@ static bool write_timing_rom(const char *path, bool poll)
 	EMIT(0x18, 0x65, 0x43, 0x85, 0x43);						// CLC / ADC $43 / STA $43
 	EMIT(0xA5, 0x40, 0x29, 0x03, 0xF0, 0x02, 0xE6, 0x44);	// LDA $40 / AND #3 / BEQ +2 / INC $44
 	EMIT(0xA6, 0x40, 0xBD, 0x80, 0xC0, 0x45, 0x45, 0x85, 0x45);	// LDX $40 / LDA $C080,X / EOR $45 / STA $45
-	// A loop whose index starts as a constant and crosses the page half way: the constant
-	// only holds for the first turn.
 	EMIT(0xA0, 0x00);										// LDY #0
 	EMIT(0xB1, 0x50, 0x45, 0x46, 0x85, 0x46);				// LDA ($50),Y / EOR $46 / STA $46
 	EMIT(0xB9, 0xF8, 0xC0, 0x45, 0x47, 0x85, 0x47);			// LDA $C0F8,Y / EOR $47 / STA $47
 	EMIT(0xC8, 0xC0, 0x10, 0xD0, 0xEE);						// INY / CPY #$10 / BNE
-	// Code in RAM that the program rewrites: the frame can end inside it too.
 	EMIT(0x20, 0x00, 0x06, 0xEE, 0x04, 0x06);				// JSR $0600 / INC $0604
 	EMIT(0x4C, (u8)loop, (u8)(loop >> 8));					// JMP loop
 
@@ -567,7 +530,6 @@ static void test_timing(const char *path, bool poll)
 	}
 	tas_branch_select(&t, br);
 
-	// One JIT frame from every interpreter frame: bit for bit.
 	for(u32 f = 0; f < TIMING_FRAMES; ++f)
 	{
 		t.pure = false;
@@ -587,7 +549,6 @@ static void test_timing(const char *path, bool poll)
 	}
 	CHECK(0 == bad, "%u of %u JIT frames differ from the interpreter's (first in %s)", bad, TIMING_FRAMES, first ? first : "");
 
-	// The interrupt did land between the two counters, and on different turns of the loop.
 	for(u32 i = 1; i < 256; ++i)
 	{
 		mid += (pnes->ram[0x300 + i] != pnes->ram[0x400 + i]);
@@ -598,7 +559,6 @@ static void test_timing(const char *path, bool poll)
 	printf("  (interrupt inside the DMA on %u of 255 frames, %u frames with another number of turns)\n", mid, turns_differ);
 	CHECK(poll || (turns_differ > 5), "every frame holds the same number of turns: the loop does not drift");
 
-	// The whole run on the JIT alone.
 	t.pure = false;
 	tas_seek(&t, 0, tas_engine_emu);
 	for(u32 f = 0; f < TIMING_FRAMES; ++f)
@@ -621,11 +581,6 @@ static void test_timing(const char *path, bool poll)
 	tas_free(&t);
 }
 
-//
-// Any other ROM (TAS_ROMS=path;path ./bin/tas-test): commercial games are not in the tree, but
-// whatever is at hand gets the same treatment. Scripted input (Start now and then, then
-// directions and buttons held for a while), and the JIT held to the interpreter bit for bit.
-//
 #define REAL_FRAMES 2400
 
 static void test_real_rom(const char *path)
@@ -655,7 +610,7 @@ static void test_real_rom(const char *path)
 	{
 		if(0 == (f % 16))
 		{
-			held = (u8)(rnd() & 0xC3);				// right, left, B, A
+			held = (u8)(rnd() & 0xC3);
 			held = ((held & 0xC0) == 0xC0) ? (held & 0x7F) : held;
 		}
 		const u8 start = (f < 900) ? ((60 == (f % 90)) ? 0x08 : 0) : ((0 == (rnd() % 600)) ? 0x08 : 0);
@@ -663,7 +618,6 @@ static void test_real_rom(const char *path)
 	}
 	tas_branch_select(&t, br);
 
-	// The interpreter's run.
 	for(u32 f = 0; f < REAL_FRAMES; ++f)
 	{
 		hashes[f] = tas_hash(&t);
@@ -676,7 +630,6 @@ static void test_real_rom(const char *path)
 	printf("  the bank at $8000 changed across %u frame boundaries\n", switches);
 	CHECK(!pnes->mapper_id || (switches > 0), "a banked game that never switches its bank in %u frames", REAL_FRAMES);
 
-	// The JIT alone, straight through.
 	t.pure = false;
 	tas_seek(&t, 0, tas_engine_emu);
 	for(u32 f = 0; f < REAL_FRAMES; ++f)
@@ -687,7 +640,6 @@ static void test_real_rom(const char *path)
 	const char *diff = tas_canon_diff(a, b);
 	CHECK(NULL == diff, "%u frames on the JIT alone end in another state than on the interpreter (%s)", REAL_FRAMES, diff ? diff : "");
 
-	// One JIT frame from every interpreter frame.
 	for(u32 f = 0; f < REAL_FRAMES; ++f)
 	{
 		t.pure = false;
@@ -710,7 +662,6 @@ static void test_real_rom(const char *path)
 	CHECK(0 == bad, "%u of %u frames: a JIT frame differs from the interpreter's, or a seek lands elsewhere (first: frame %u, %s)",
 		bad, REAL_FRAMES, first_bad, first ? first : "");
 
-	// Seeks, backwards and forwards, land on the straight run.
 	bad = 0;
 	for(u32 i = 0; i < 60; ++i)
 	{
@@ -735,7 +686,6 @@ void test_real_roms(const char *list)
 	}
 }
 
-// For the server test: the same ROM as a file.
 bool test_mapper_write_rom(const char *path, u32 mapper)
 {
 	return ((1 == mapper) || (2 == mapper) || (9 == mapper)) && write_rom(path, mapper);

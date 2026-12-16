@@ -1,5 +1,4 @@
 # annot.py <blockmap> <prof> <guest addr hex> [<guest addr> ...]
-# Disassembles the blocks (yasm + dumpbin) and prints sample counts per host instruction.
 import os, re, subprocess, sys, collections
 
 bm, prof = sys.argv[1], sys.argv[2]
@@ -12,7 +11,7 @@ blocks = {}
 for line in open(bm):
     p = line.split()
     if len(p) == 5 and p[3] in want:
-        blocks[p[3]] = (int(p[0], 16), int(p[2], 16), bytes.fromhex(p[4]))  # last one wins
+        blocks[p[3]] = (int(p[0], 16), int(p[2], 16), bytes.fromhex(p[4]))
 
 counts = collections.defaultdict(lambda: collections.Counter())
 total = 0

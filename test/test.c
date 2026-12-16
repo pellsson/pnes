@@ -302,8 +302,6 @@ static int test_emu_benchmark(void)
 	return 0;
 }
 
-// ========== Snapshot test ==========
-
 static u32 fnv1a(const void *p, u32 n)
 {
 	const u8 *b = p;
@@ -315,8 +313,6 @@ static u32 fnv1a(const void *p, u32 n)
 	return h;
 }
 
-// Verifies: a snapshot restores the saved state exactly (in memory and via disk), and
-// translations survive a load (the same ROM is still loaded).
 static int test_snapshot(void)
 {
 	printf("\n=== Snapshot test ===\n");
@@ -339,7 +335,6 @@ static int test_snapshot(void)
 
 	const u32 sig = fnv1a(pnes, a->size);
 
-	// Corrupt live state, then restore from the snapshot.
 	memset(pnes->ram, 0xCC, sizeof(pnes->ram));
 	pnes->a ^= 0xFF;
 	pnes->pc = 0x1234;
@@ -352,8 +347,6 @@ static int test_snapshot(void)
 	}
 	printf("  in-memory restore OK\n");
 
-	// Translations must survive the load: resuming from the restored (trapped) PC
-	// re-traps immediately on the already-translated code.
 	if(0 != test_jit(NULL))
 	{
 		pnes_errorf("translations invalid after load\n");
@@ -362,7 +355,6 @@ static int test_snapshot(void)
 	}
 	printf("  translations preserved after load\n");
 
-	// Disk round-trip.
 	{
 		const char *path = "bin\\snap.tmp";
 		FILE *fp = fopen(path, "wb");
@@ -414,11 +406,6 @@ static int test_snapshot(void)
 	return 0;
 }
 
-// ========== Replay test ==========
-
-// Loads smb.nes + the HappyLee FM2 (if present in the working dir), validates the ROM via
-// MD5, plays frames, and checks two independent replays produce identical RAM. Skipped if
-// the files are not present (they are not part of the repo).
 static int test_replay(void)
 {
 	const char *rom_path = "smb.nes";
@@ -470,13 +457,7 @@ static int test_replay(void)
 	return 0;
 }
 
-// ========== BK2 test ==========
-
-//
-// Two small BizHawk movies for the ROM of bk2_test_rom (made with Python's zipfile): the first
-// deflated, with two pads and resets, the second stored, with one pad and no commands. Pad 1
-// of frame f holds (f >> 3) * $35, pad 2 f >> 4, and frame f resets when f % 97 is 5.
-//
+// Pad 1 of frame f holds (f >> 3) * $35, pad 2 f >> 4, and frame f resets when f % 97 is 5.
 #define BK2_DEFLATED_LOG_AT 231
 #define BK2_DEFLATED_LOG_SIZE 352
 
@@ -558,12 +539,11 @@ static const u8 bk2_stored[886] =
 	0x50, 0x4B, 0x05, 0x06, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x03, 0x00, 0xAD, 0x00, 0x00, 0x00, 0xB3, 0x02, 0x00, 0x00, 0x00, 0x00,
 };
 
-// A 16K NROM cartridge that only spins. other: a byte that makes it another ROM.
 static bool bk2_test_rom(u8 other)
 {
 	static u8 image[16 + 0x4000 + 0x2000];
-	static const u8 code[4] = { 0x4C, 0x00, 0xC0, 0x40 };					// JMP $C000 / RTI
-	static const u8 vectors[6] = { 0x03, 0xC0, 0x00, 0xC0, 0x03, 0xC0 };	// NMI, reset, IRQ
+	static const u8 code[4] = { 0x4C, 0x00, 0xC0, 0x40 };
+	static const u8 vectors[6] = { 0x03, 0xC0, 0x00, 0xC0, 0x03, 0xC0 };
 
 	memset(image, 0, sizeof(image));
 	memcpy(image, "NES\x1A", 4);
@@ -591,7 +571,6 @@ static pnes_recording_t *bk2_load(const u8 *zip, size_t size)
 	return rec;
 }
 
-// The frames of a BK2 come one later: BizHawk starts counting a frame after FCEUX does.
 static u32 bk2_wrong_frames(const pnes_recording_t *rec, u32 frames)
 {
 	u32 bad = (rec->num_frames != (frames + 1)) || !rec->controllers[0] || (0 != rec->controllers[0]->input_frame[0]);
@@ -633,10 +612,6 @@ static int test_bk2(void)
 	}
 	pnes_recording_free(rec);
 
-	//
-	// A changed byte (every seventh is tried): the file is refused or still makes a movie, inside the
-	// compressed input log (checked by its CRC) it is always refused. The messages are expected.
-	//
 	u32 loaded = 0;
 	for(u32 i = 0; i < sizeof(copy); i += 7)
 	{
@@ -660,7 +635,6 @@ static int test_bk2(void)
 		}
 	}
 
-	// Another ROM is not the movie's.
 	if(!bk2_test_rom(1) || (NULL != (rec = bk2_load(bk2_deflated, sizeof(bk2_deflated)))))
 	{
 		pnes_errorf("bk2: the movie loaded for another ROM\n");
@@ -672,18 +646,14 @@ static int test_bk2(void)
 	return 0;
 }
 
-// ========== Replay diagnostic ==========
-// test.exe --lagdiag [emu|jit] [frames] [lo] [hi]  prints each lag frame (and every frame in lo..hi)
-// test.exe --lagdiag [emu|jit] [frames] dump      one line per frame with SMB state fields and a RAM
-//                                                 checksum, in the same format as an FCEUX Lua dump
-//                                                 so the two can be diffed frame by frame.
+// test.exe --lagdiag [emu|jit] [frames] [lo hi | dump]
 typedef struct { u32 last_lag; u32 lo; u32 hi; } lagdiag_t;
 
 static void lagdiag_eof(pnes_state_t *s, void *ctx)
 {
 	lagdiag_t *d = (lagdiag_t *)ctx;
 	bool lag = (s->lag_frames != d->last_lag);
-	if(d->lo == 0xFFFFFFFE) // dump mode: same fields as the FCEUX Lua dump
+	if(d->lo == 0xFFFFFFFE)
 	{
 		static const u16 addrs[] = { 0x86, 0xCE, 0x6D, 0x71C, 0x09, 0x747, 0x0E, 0x770, 0x772, 0x756, 0x7A7, 0x33, 0x45, 0x57, 0x1D, 0x6D5 };
 		u64 sum = 0;
@@ -710,7 +680,7 @@ static int lag_diag(bool jit, int frames, u32 lo, u32 hi)
 	if(!pnes_load_rom("smb.nes")) return 1;
 	pnes_recording_t *rec = pnes_recording_load("happylee-smbwarpless.fm2");
 	if(!rec) return 1;
-	rec->repeat = true; // past the movie's end it starts over (exercises --repeat)
+	rec->repeat = true;
 	if(!pnes_play_recording(rec)) return 1;
 	pnes_set_end_of_frame_callback(lagdiag_eof, &d);
 	for(int i = 0; i < frames; ++i)
@@ -724,12 +694,7 @@ static int lag_diag(bool jit, int frames, u32 lo, u32 hi)
 
 // ========== Main ==========
 
-// ========== Interpreter / JIT agreement on a ROM ==========
-// test.exe --agree <rom> [frames]: runs the ROM from power-on, no input, under the interpreter
-// and under the JIT, and compares the state after every frame: RAM, PPU memory (CIRAM,
-// palette, OAM), CHR RAM, mapper registers / mirroring and the CPU registers. Half way the
-// JIT run takes a snapshot, wrecks the state (bank mapping included) and restores it.
-// Exercises PRG banking, CHR RAM uploads and mapper controlled mirroring.
+// test.exe --agree <rom> [frames]
 
 typedef struct agree_sig
 {
@@ -757,7 +722,6 @@ static void agree_sig(agree_sig_t *s)
 	s->cpu = fnv1a(cpu, sizeof(cpu));
 }
 
-// Start held for 8 frames from start_frame (into the game: bank switching, mirroring changes).
 static void agree_input(int f, int start_frame)
 {
 	pnes_set_input(0, ((start_frame >= 0) && (f >= start_frame) && (f < (start_frame + 8))) ? 0x08 : 0x00);
@@ -805,7 +769,6 @@ static int test_agree(const char *rom, int frames, int start_frame)
 
 		if(f == (frames / 2))
 		{
-			// Snapshot round trip over a wrecked state: RAM, CHR RAM and the bank mapping.
 			pnes_snapshot_t *snap = pnes_snapshot_create();
 			pnes_snapshot_save(snap);
 			memset(pnes->ram, 0xA5, sizeof(pnes->ram));
@@ -855,13 +818,7 @@ static int test_agree(const char *rom, int frames, int start_frame)
 	free(emu_ram);
 	free(emu_pc);
 
-	//
-	// The NMI lands a few instructions apart under the two cores (the JIT exits at segment
-	// granularity), so RAM temporaries, stack bytes and the CPU registers differ at frame
-	// boundaries by design; they are reported only. What the PPU has (nametables, palette,
-	// OAM, CHR RAM) and the mapper state must converge: they decide the verdict, on the
-	// last frame.
-	//
+	// The NMI lands a few instructions apart under the two cores: PPU and mapper state decide the verdict.
 	static const char *names[5] = { "RAM", "PPU memory", "CHR RAM", "mapper", "CPU regs" };
 	for(int c = 0; c < 5; ++c)
 	{
@@ -885,7 +842,6 @@ static int test_agree(const char *rom, int frames, int start_frame)
 	return rc;
 }
 
-// test.exe --pcs <rom> [frames] [jit]: PC, registers, PPU ctrl/mask and mapper regs at every frame end.
 static int test_pcs(const char *rom, int frames, bool jit)
 {
 	if(!pnes_load_rom(rom))
@@ -942,7 +898,6 @@ int main(int argc, char **argv)
 
 	if(argc > 4 && 0 == strcmp(argv[1], "--trace"))
 	{
-		// --trace <rom> <frames> <steps>: interpret <frames>, then single step and print instructions.
 		if(!pnes_initialize(NULL, NULL) || !pnes_load_rom(argv[2])) return 1;
 		for(int f = atoi(argv[3]); f > 0; --f) pnes_emu_run_frame();
 		for(int n = atoi(argv[4]); n > 0; --n) { pnes_dump(); pnes_emu_step(); if(pnes->intclk <= 0) ppu_raise_nmi(); }
@@ -1013,7 +968,6 @@ int main(int argc, char **argv)
 		goto cleanup;
 	}
 
-	// Test 2b: Save states round-trip and keep translations
 	if(0 != test_snapshot())
 	{
 		printf("*** SNAPSHOT TEST FAILED ***\n");
@@ -1046,7 +1000,6 @@ int main(int argc, char **argv)
 		goto cleanup;
 	}
 
-	// Test 5: supertest (JIT edge cases), at $C000+ so it shares no JIT entries with the test above.
 	printf("\n=== Supertest ===\n");
 	free(test_image);
 #ifdef PNES_WIN
@@ -1072,7 +1025,6 @@ int main(int argc, char **argv)
 		goto cleanup;
 	}
 
-	// Test 6: FM2 replay (skipped if smb.nes / the movie are absent)
 	if(0 != test_replay())
 	{
 		printf("*** REPLAY TEST FAILED ***\n");
@@ -1088,13 +1040,12 @@ int main(int argc, char **argv)
 		goto cleanup;
 	}
 
-	// Test 7: banked ROMs, interpreter vs JIT into the game (skipped if the ROMs are absent)
 	{
 		static const struct { const char *rom; int frames; int start; } banked[] =
 		{
-			{ "mm2.nes", 900, 300 },		// UxROM, CHR RAM
-			{ "metroid.nes", 900, 400 },	// MMC1, CHR RAM, mapper mirroring
-			{ "mtpo.nes", 900, 300 },		// MMC2, 8K PRG banks, CHR latches
+			{ "mm2.nes", 900, 300 },
+			{ "metroid.nes", 900, 400 },
+			{ "mtpo.nes", 900, 300 },
 		};
 		for(u32 i = 0; i < pnes_countof(banked); ++i)
 		{
@@ -1115,7 +1066,6 @@ int main(int argc, char **argv)
 		}
 	}
 
-	// Any other ROMs at hand: PNES_TEST_ROMS=path;path
 	if(getenv("PNES_TEST_ROMS"))
 	{
 		char list[2048];

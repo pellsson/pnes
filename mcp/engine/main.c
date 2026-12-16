@@ -1,10 +1,4 @@
-//
-// pnes-tas: the engine behind the MCP server.
-//
-// One request per line on stdin: `command key=value key=value ...` (values percent-encoded).
-// One reply per line on stdout: a JSON object, {"ok":true,...} or {"ok":false,"error":"..."}.
-// Everything interactive runs on the interpreter; searches run on the JIT (see search.h).
-//
+// stdin: `command key=value ...` (values percent-encoded). stdout: one JSON object per line.
 
 #include "tas.h"
 #include "search.h"
@@ -26,7 +20,6 @@ static struct
 	bool shot;
 	u32 pixels[SCREEN_W * SCREEN_H];
 
-	// The last search: what it started from, for results, verification and apply.
 	search_spec_t spec;
 	pnes_snapshot_t *start;
 	pnes_snapshot_t *scratch;
@@ -36,10 +29,6 @@ static struct
 	bool tail_fixed;
 }
 g;
-
-// ---------------------------------------------------------------------------------------
-// Reply buffer
-// ---------------------------------------------------------------------------------------
 
 static char *g_buf;
 static size_t g_len, g_cap;
@@ -97,10 +86,6 @@ static bool fail(const char *fmt, ...)
 	jb_str(msg);
 	return false;
 }
-
-// ---------------------------------------------------------------------------------------
-// Arguments
-// ---------------------------------------------------------------------------------------
 
 #define MAX_ARGS 96
 static struct { char *key; char *value; } g_args[MAX_ARGS];
@@ -190,7 +175,6 @@ static bool parse_num(const char *s, s64 *out)
 	return end && !*end && (end != s) && !(('$' == *s) && (end == (s + 1)));
 }
 
-// Optional number: false (with the error set) if present but malformed or out of range.
 static bool num(const char *key, s64 def, s64 lo, s64 hi, s64 *out)
 {
 	const char *s = arg(key);
@@ -206,10 +190,6 @@ static bool num(const char *key, s64 def, s64 lo, s64 hi, s64 *out)
 	return true;
 }
 
-// ---------------------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------------------
-
 typedef struct pos
 {
 	int branch;
@@ -223,14 +203,13 @@ static pos_t pos_save(void)
 	return p;
 }
 
-// Back to the start of the frame the session was on, exactly as the movie has it.
 static void pos_restore(pos_t p)
 {
 	if(g.t.cur != p.branch)
 	{
 		tas_branch_select(&g.t, p.branch);
 	}
-	g.t.pure = false; // whatever ran in between, reload
+	g.t.pure = false;
 	tas_seek(&g.t, p.frame, tas_engine_emu);
 }
 
@@ -309,10 +288,6 @@ static void on_end_of_frame(pnes_state_t *inst, void *context)
 		pnes_render_frame(inst, g.pixels);
 	}
 }
-
-// ---------------------------------------------------------------------------------------
-// Commands: session
-// ---------------------------------------------------------------------------------------
 
 static bool cmd_load(void)
 {
@@ -539,10 +514,6 @@ static bool cmd_until(void)
 	return fail("until needs expr, pc or watch");
 }
 
-// ---------------------------------------------------------------------------------------
-// Commands: looking
-// ---------------------------------------------------------------------------------------
-
 static u8 peek(u32 addr)
 {
 	addr &= 0xFFFF;
@@ -589,7 +560,6 @@ static bool cmd_state(void)
 	memcpy(&t, &pnes->ppu.t, sizeof(t));
 	jb("{\"ok\":true");
 	jb_cpu();
-	// The PRG banks mapped at $8000 and $C000, in the mapper's own bank size: 16K, 8K on MMC2.
 	const unsigned bank_k = (9 == pnes->mapper_id) ? 8 : 16;
 	jb(",\"mapper\":%u,\"bank_k\":%u,\"prg_banks\":%u,\"prg\":[%u,%u]", (unsigned)pnes->mapper_id, bank_k,
 		(unsigned)pnes->num_prg_banks * (16 / bank_k), (unsigned)pnes_debug_bank(0x8000), (unsigned)pnes_debug_bank(0xC000));
@@ -722,10 +692,6 @@ static bool cmd_watch_list(void)
 	return true;
 }
 
-// ---------------------------------------------------------------------------------------
-// Commands: branches
-// ---------------------------------------------------------------------------------------
-
 static bool branch_arg(const char *key, s64 def, s64 *b)
 {
 	if(!num(key, def, 0, TAS_MAX_BRANCHES - 1, b))
@@ -818,7 +784,6 @@ static bool cmd_branch_list(void)
 		{
 			continue;
 		}
-		// Where it first differs from the movie as loaded.
 		s64 differs = -1;
 		const u32 n = (br->num_frames > g.t.br[0].num_frames) ? br->num_frames : g.t.br[0].num_frames;
 		for(u32 f = 0; b && (f < n) && (differs < 0); ++f)
@@ -891,10 +856,6 @@ static bool cmd_export(void)
 	return true;
 }
 
-// ---------------------------------------------------------------------------------------
-// Commands: series, screenshot
-// ---------------------------------------------------------------------------------------
-
 #define SERIES_MAX_EXPRS 8
 
 static bool cmd_series(void)
@@ -943,7 +904,7 @@ static bool cmd_series(void)
 		{
 			if(((s64)g.t.frame + 1) == f)
 			{
-				pnes_snapshot_save(g.scratch); // prev() is the frame before the sample
+				pnes_snapshot_save(g.scratch);
 			}
 			tas_run_frame(&g.t, engine);
 		}
@@ -1015,11 +976,6 @@ static bool cmd_screenshot(void)
 	return true;
 }
 
-// ---------------------------------------------------------------------------------------
-// Commands: search
-// ---------------------------------------------------------------------------------------
-
-// seg<i> = frames:hh,hh,... ; fills g.spec from the arguments and the session.
 static bool build_spec(void)
 {
 	search_spec_t *s = &g.spec;
@@ -1073,7 +1029,6 @@ static bool build_spec(void)
 		return fail("%s", err);
 	}
 
-	// Controller 2 keeps doing what the movie says; so does controller 1 in the tail, unless told.
 	text = arg("tail_input");
 	s64 fixed = 0;
 	g.tail_fixed = text && (0 != strcmp(text, "movie"));
@@ -1131,7 +1086,6 @@ static bool build_spec(void)
 	}
 	s->max_sequences = (u64)max;
 
-	// The start state, from the interpreter.
 	const pos_t pos = pos_save();
 	const bool moved = g.t.mid || (g.t.frame != (u32)frame) || !g.t.pure;
 	if(moved)
@@ -1153,7 +1107,6 @@ static bool build_spec(void)
 	return true;
 }
 
-// Frames a full search emulates when nothing is pruned or cut short.
 static double spec_frames(const search_spec_t *s)
 {
 	double frames = 0, prefix = 1;
@@ -1168,12 +1121,6 @@ static double spec_frames(const search_spec_t *s)
 	return frames + (prefix * s->tail_frames);
 }
 
-//
-// How long would it take: measured, not guessed. The search itself is run for a moment
-// (every thread on the start of its own share, with the real condition, pruning and tail)
-// and the rest is extrapolated from how far it got. A search that fits in the sample is
-// simply done; its results are not kept. Whatever an earlier search found is dropped.
-//
 #define ESTIMATE_SAMPLE_MS 250
 
 static bool cmd_search_estimate(void)
@@ -1273,7 +1220,6 @@ static bool cmd_search_status(void)
 	{
 		return fail("no search has been started");
 	}
-	// Optionally give a running search a moment to finish before answering.
 	for(s64 waited = 0; ; waited += 10)
 	{
 		search_status(&st);
@@ -1304,7 +1250,6 @@ static bool cmd_search_cancel(void)
 	return true;
 }
 
-// A branch holding hit h on top of the branch the search started from, or -1.
 static int branch_for_hit(const search_hit_t *h)
 {
 	const search_spec_t *s = &g.spec;
@@ -1331,17 +1276,13 @@ static int branch_for_hit(const search_hit_t *h)
 typedef struct verdict
 {
 	bool ok;
-	bool cond;			// the condition held where the JIT said it did
-	s64 first_frame;	// any: frames until the condition first held on the interpreter (-1: never / pruned)
+	bool cond;
+	s64 first_frame;
 	s64 values[SEARCH_MAX_VALUES];
 	s64 objective;
 }
 verdict_t;
 
-//
-// Replay a hit on the interpreter: the same condition, at the same frame, with the same
-// collected values. The JIT is not cycle exact (see MCPPLAN.md), so this is the last word.
-//
 static bool verify_hit(const search_hit_t *h, verdict_t *v)
 {
 	const search_spec_t *s = &g.spec;
@@ -1364,7 +1305,6 @@ static bool verify_hit(const search_hit_t *h, verdict_t *v)
 	{
 		tas_run_frame(&g.t, tas_engine_emu);
 		tas_expr_ctx(&g.t, &ctx, g.start);
-		// Controller 2 and the tail come from the search, which may differ from the branch.
 		ctx.input[1] = s->pad1[f - 1];
 
 		for(u32 i = 0; i < s->num_values; ++i)
@@ -1510,10 +1450,6 @@ static bool cmd_search_apply(void)
 	return true;
 }
 
-// ---------------------------------------------------------------------------------------
-// Commands: poke, coverage
-// ---------------------------------------------------------------------------------------
-
 static bool cmd_poke(void)
 {
 	s64 addr, value;
@@ -1537,7 +1473,6 @@ static bool cmd_poke(void)
 	{
 		return fail("only RAM ($0000-$1FFF, $6000-$7FFF) can be poked");
 	}
-	// The state is no longer what the movie produces: never keyframe it, drop it on the next seek.
 	g.t.pure = false;
 	jb("{\"ok\":true");
 	jb_where();
@@ -1595,12 +1530,6 @@ static bool cmd_coverage(void)
 	}
 	pos_restore(pos);
 
-	//
-	// Instructions executed in [from, to) and not in the base range, as address ranges
-	// (consecutive instruction starts; gaps of operand bytes do not split a range). Code is
-	// kept apart by PRG bank: a range is [first, last, instructions, bank], bank -1 below ROM.
-	// A range never runs from one bank (or from RAM) into another.
-	//
 	const u32 size = PNES_DEBUG_COVERAGE_SIZE;
 	u32 count = 0, ranges = 0, executed = 0;
 	for(u32 a = 0; a < size; ++a)
@@ -1623,14 +1552,14 @@ static bool cmd_coverage(void)
 			{
 				if(g_cov[0][b] != g_cov[0][a])
 				{
-					break; // the same bank, mapped at the other slot
+					break;
 				}
 				last = b;
 				++n;
 			}
 			else if(g_cov[0][b])
 			{
-				break; // also executed in the base
+				break;
 			}
 		}
 		if(ranges < 400)
@@ -1648,10 +1577,6 @@ static bool cmd_coverage(void)
 	return true;
 }
 
-// ---------------------------------------------------------------------------------------
-// Commands: beam search (state space, breadth first with dedup)
-// ---------------------------------------------------------------------------------------
-
 #define BEAM_MAX_WIDTH	(1 << 18)
 #define BEAM_MAX_DEPTH	3600
 #define BEAM_MAX_INPUTS	64
@@ -1663,7 +1588,7 @@ typedef struct beam_cand
 	u64 key;
 	s64 objective;
 	s64 bucket;
-	u32 rank;					// place within its bucket (0 = best); 0 for all without buckets
+	u32 rank;
 	u32 parent;
 	u8 input;
 	u8 hit;
@@ -1715,7 +1640,6 @@ static int cand_by_bucket(const void *pa, const void *pb)
 	return cand_by_objective(pa, pb);
 }
 
-// Afterwards a[0..k) are the k best by cand_by_objective, in no particular order.
 static void cand_select(beam_cand_t *a, u32 n, u32 k)
 {
 	s64 lo = 0, hi = (s64)n - 1;
@@ -1751,26 +1675,20 @@ static void cand_select(beam_cand_t *a, u32 n, u32 k)
 	}
 }
 
-//
-// One level of the beam search is two loops over independent items: try every kept state
-// with every input, then run the survivors again to keep their states. Both are shared out
-// over the search pool's threads (each has its own emulator). Every item has its own slot,
-// so the result does not depend on how many threads there are or who took what.
-//
 typedef struct beam_job
 {
-	bool survivors;				// which loop
-	pnes_snapshot_t **in;		// kept states
+	bool survivors;
+	pnes_snapshot_t **in;
 	const u32 *lag_in;
-	pnes_snapshot_t **out;		// survivors: their states
+	pnes_snapshot_t **out;
 	u32 *lag_out;
 	u32 items;
 	const u8 *inputs;
 	u32 num_inputs;
 	u8 pad1;
-	beam_cand_t *cand;			// expand: slot state * num_inputs + input; survivors: who to run
+	beam_cand_t *cand;
 	u8 *pruned;
-	expr_ctx_t ctx;				// frame, prev and controller 2 are the same for all
+	expr_ctx_t ctx;
 	const expr_t *prune, *key, *bucket;
 	atomic_uint next;
 	atomic_ullong frames;
@@ -1838,7 +1756,6 @@ static void beam_work(void *arg, u32 thread, u32 threads)
 	atomic_fetch_add(&j->frames, frames);
 }
 
-// On the pool, or right here if there is none.
 static void beam_run(beam_job_t *j, u32 threads)
 {
 	atomic_store(&j->next, 0);
@@ -1848,9 +1765,6 @@ static void beam_run(beam_job_t *j, u32 threads)
 	}
 }
 
-// Bytes left out of the default state key (ignore=lo-hi,addr,... in hex). What a game rewrites
-// every frame without reading it back (controller latches, sprite and name table buffers, sound)
-// only tells apart states that play on identically, and those copies use up the width.
 static u8 g_key_mask[sizeof(((pnes_state_t *)0)->ram)];
 static bool g_key_masked;
 
@@ -1873,11 +1787,6 @@ static u64 ram_key(void)
 	return h;
 }
 
-//
-// Level by level: every kept state is tried with every input; states with the same key are
-// merged; the best `width` by objective go on. Finds the earliest frame at which cond can hold
-// (exactly, as long as no level had to drop states), or the best objective after `depth` frames.
-//
 static bool cmd_beam(void)
 {
 	static expr_t prune, key, bucket;
@@ -1974,7 +1883,6 @@ static bool cmd_beam(void)
 		pool_size = (u32)width;
 	}
 
-	// Per level: who each kept state came from, and by which input.
 	u32 *parents = malloc(sizeof(u32) * (size_t)depth * (size_t)width);
 	u8 *via = malloc((size_t)depth * (size_t)width);
 	u32 *lag[2] = { malloc(sizeof(u32) * (size_t)width), malloc(sizeof(u32) * (size_t)width) };
@@ -1988,7 +1896,7 @@ static bool cmd_beam(void)
 	g.t.pure = false;
 	tas_seek(&g.t, (u32)frame, tas_engine_emu);
 	pnes_snapshot_save(g.start);
-	g.have_search = false; // g.start is shared with the brute force search
+	g.have_search = false;
 
 	memcpy(pool[0][0], g.start, sizeof(u32) + g.start->size);
 	lag[0][0] = pnes->lag_frames;
@@ -2003,9 +1911,6 @@ static bool cmd_beam(void)
 	ctx.state = pnes;
 	ctx.prev = g.start->data;
 
-	// The reference path: the branch's own inputs from here. Its key at every level tells
-	// whether the search still holds that path, how far down the ranking it was, and lets
-	// it be kept when the width would drop it (keep_ref).
 	u64 *ref_key = malloc(sizeof(u64) * (size_t)depth);
 	bool ref_alive = true;
 	s64 ref_lost_level = -1, ref_lost_rank = -1, ref_lost_objective = 0, ref_lost_cutoff = 0;
@@ -2075,8 +1980,6 @@ static bool cmd_beam(void)
 			}
 		}
 
-		// One per key (the best), then the best `width`. A hash table and a selection: sorting
-		// every candidate here, on one thread, is what the whole search would wait for.
 		u32 uniq = 0;
 		{
 			u32 mask = 1;
@@ -2103,7 +2006,6 @@ static bool cmd_beam(void)
 			}
 		}
 
-		// The hits, best first.
 		for(u32 i = 0; i < uniq; ++i)
 		{
 			if(!cand[i].hit)
@@ -2126,9 +2028,6 @@ static bool cmd_beam(void)
 			}
 		}
 
-		// With buckets the width is shared out: the best of every bucket first, then every
-		// bucket's second best, and so on. One bucket full of high objectives cannot push
-		// the others out, which is what keeps the slow setup of a trick alive.
 		if(has_bucket && (uniq > (u32)width))
 		{
 			qsort(cand, uniq, sizeof(*cand), cand_by_bucket);
@@ -2140,7 +2039,6 @@ static bool cmd_beam(void)
 			}
 		}
 
-		// Where the reference path is in the ranking.
 		bool ref_here = false, ref_rescue = false;
 		beam_cand_t ref_cand = { 0 };
 		if(ref_alive)
@@ -2156,7 +2054,6 @@ static bool cmd_beam(void)
 			}
 			if(!ref_here)
 			{
-				// Not among the candidates at all: these inputs cannot follow it, or prune took it.
 				ref_alive = false;
 				ref_lost_level = level;
 			}
@@ -2207,7 +2104,6 @@ static bool cmd_beam(void)
 		}
 		max_states = (uniq > max_states) ? uniq : max_states;
 
-		// Run the survivors again to keep their states.
 		job.survivors = true;
 		job.items = uniq;
 		beam_run(&job, (u32)threads);
@@ -2221,7 +2117,6 @@ static bool cmd_beam(void)
 		cur ^= 1;
 	}
 
-	// Without a condition the answer is the best states of the last level.
 	const bool final_states = !g_beam.has_cond && level && count;
 	if(final_states)
 	{
@@ -2234,7 +2129,6 @@ static bool cmd_beam(void)
 		}
 	}
 
-	// Paths: the hit's own input, then up through the parents.
 	g_beam.num_hits = num_hits;
 	g_beam.branch = pos.branch;
 	g_beam.start_frame = (u32)frame;
@@ -2263,7 +2157,6 @@ static bool cmd_beam(void)
 	free(cand);
 	free(pruned);
 
-	// Confirm each on the interpreter.
 	jb("{\"ok\":true,\"start_frame\":%lld,\"levels\":%u,\"emulated\":%llu,\"max_states\":%u,\"truncated\":%s,\"out_of_budget\":%s,\"out_of_time\":%s,\"threads\":%u,\"found\":%s,\"results\":[",
 		(long long)frame, level, (unsigned long long)frames, max_states, truncated ? "true" : "false", out_of_budget ? "true" : "false",
 		out_of_time ? "true" : "false", (search_pool_threads() && ((0 == threads) || ((u32)threads > search_pool_threads()))) ? search_pool_threads() : (threads ? (u32)threads : 1),
@@ -2329,10 +2222,6 @@ static bool cmd_beam_apply(void)
 	return true;
 }
 
-// ---------------------------------------------------------------------------------------
-// Commands: glitch hunting
-// ---------------------------------------------------------------------------------------
-
 #define GLITCH_KEEP 16
 
 typedef struct glitch_trial
@@ -2340,9 +2229,9 @@ typedef struct glitch_trial
 	u64 seed;
 	u64 signature;
 	u32 score;
-	u32 novel;			// RAM addresses holding a value the baseline never had there
-	u32 first_frame;	// frames after the start of the first anomaly
-	bool odd_pc;		// stood somewhere at a frame boundary where the baseline never did
+	u32 novel;
+	u32 first_frame;
+	bool odd_pc;
 	bool deep_stack;
 }
 glitch_trial_t;
@@ -2366,7 +2255,6 @@ static u32 glitch_rnd(void)
 	return (u32)(g_glitch_rng >> 16);
 }
 
-// The inputs of trial `seed`: random inputs, each held for 1 to `hold` frames.
 static void glitch_inputs(u64 seed, u8 *out, u32 frames, const u8 *alphabet, u32 num_inputs, u32 hold)
 {
 	g_glitch_rng = (seed * 0x9E3779B97F4A7C15ULL) | 1;
@@ -2397,7 +2285,6 @@ static void base_observe(void)
 	g_base.min_sp = (pnes->sp < g_base.min_sp) ? pnes->sp : g_base.min_sp;
 }
 
-// Marks the RAM addresses that hold a value outside the baseline's range (not the stack page).
 static pnes_inline u32 novel_ram(u8 *seen)
 {
 	u32 n = 0;
@@ -2422,12 +2309,6 @@ static int trial_better(const glitch_trial_t *a, const glitch_trial_t *b)
 	return a->seed < b->seed;
 }
 
-//
-// Throw random input at the game from a frame and look for behaviour the baseline (a stretch
-// of the branch, run on the interpreter) never shows: RAM values outside the range each
-// address ever had, a frame ending somewhere new, a deeper stack. The oddest trials are then
-// replayed on the interpreter with coverage: code the baseline never ran, execution outside ROM.
-//
 static bool cmd_glitch(void)
 {
 	static expr_t prune;
@@ -2483,7 +2364,6 @@ static bool cmd_glitch(void)
 	const pos_t pos = pos_save();
 	pnes_debug_result_t r;
 
-	// Baseline: what normal looks like.
 	memset(&g_base, 0, sizeof(g_base));
 	memset(g_base.lo, 0xFF, sizeof(g_base.lo));
 	g_base.min_sp = 0xFF;
@@ -2506,7 +2386,6 @@ static bool cmd_glitch(void)
 	g.have_search = false;
 	const u32 start_lag = pnes->lag_frames;
 
-	// Trials on the JIT.
 	glitch_trial_t keep[GLITCH_KEEP];
 	u32 num_keep = 0;
 	u64 emulated = 0, odd = 0;
@@ -2575,7 +2454,6 @@ static bool cmd_glitch(void)
 		}
 		t.signature ^= (t.odd_pc ? 1 : 0) | (t.deep_stack ? 2 : 0);
 
-		// One per kind of anomaly, the highest scores.
 		bool dup = false;
 		u32 worst = 0;
 		for(u32 i = 0; i < num_keep; ++i)
@@ -2607,7 +2485,6 @@ static bool cmd_glitch(void)
 		}
 	}
 
-	// Replay the keepers on the interpreter with coverage.
 	typedef struct confirmed
 	{
 		glitch_trial_t t;
@@ -2685,7 +2562,6 @@ static bool cmd_glitch(void)
 		tas_branch_delete(&g.t, b);
 	}
 
-	// Most interesting first: running outside ROM, then new code, then odd values.
 	for(u32 i = 1; i < num_keep; ++i)
 	{
 		const confirmed_t c = conf[i];
@@ -2699,7 +2575,6 @@ static bool cmd_glitch(void)
 		conf[j] = c;
 	}
 
-	// Results share the beam search's slots, so beam_apply applies them.
 	g_beam.have = true;
 	g_beam.num_hits = num_keep;
 	g_beam.branch = pos.branch;
@@ -2734,8 +2609,6 @@ static bool cmd_glitch(void)
 	jb_where();
 	return true;
 }
-
-// ---------------------------------------------------------------------------------------
 
 static const struct
 {

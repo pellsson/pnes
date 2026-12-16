@@ -1,7 +1,3 @@
-//
-// Windows side of plat.h. Kept apart so windows.h stays out of the engine's headers.
-//
-
 #include "plat.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -16,10 +12,6 @@ static_assert(sizeof(pthread_once_t) == sizeof(INIT_ONCE), "pthread_once_t must 
 
 // Linux gives every thread 8 MB of stack; the search workers are written against that.
 #define THREAD_STACK_SIZE (8u << 20)
-
-// ---------------------------------------------------------------------------------------
-// Threads
-// ---------------------------------------------------------------------------------------
 
 int pthread_mutex_init(pthread_mutex_t *m, const void *attr)
 {
@@ -117,14 +109,10 @@ int pthread_join(pthread_t t, void **ret)
 	CloseHandle((HANDLE)t);
 	if(ret)
 	{
-		*ret = NULL; // thread results are not carried over: nothing uses them
+		*ret = NULL;
 	}
 	return 0;
 }
-
-// ---------------------------------------------------------------------------------------
-// Time
-// ---------------------------------------------------------------------------------------
 
 int clock_gettime(int clock, struct timespec *ts)
 {
@@ -150,10 +138,6 @@ int usleep(unsigned int usec)
 	Sleep((usec + 999) / 1000);
 	return 0;
 }
-
-// ---------------------------------------------------------------------------------------
-// The rest
-// ---------------------------------------------------------------------------------------
 
 long sysconf(int name)
 {

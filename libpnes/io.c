@@ -1,15 +1,10 @@
 #include "pnes.h"
 #include "io.h"
 
-//
-// Per register handlers ($4014 / $4016 / $4017). read_u8 / write_u8 dispatch to them
-// (interpreter and indexed accesses), the JIT calls them directly when the address is
-// known at translation time (io_direct_read / io_direct_write).
-//
 static u8 io_read_4016(pnes_state_t *s)
 {
 	PNES_STAT(pnes_stats->io_read[0x4016]++);
-	s->pad_polled = 1; // controller read this frame (for lag-frame detection)
+	s->pad_polled = 1;
 	if(s->pad_strobe)
 	{
 		return s->pad_input_0 & 1;
@@ -23,7 +18,7 @@ static u8 io_read_4016(pnes_state_t *s)
 static u8 io_read_4017(pnes_state_t *s)
 {
 	PNES_STAT(pnes_stats->io_read[0x4017]++);
-	s->pad_polled = 1; // controller read this frame (for lag-frame detection)
+	s->pad_polled = 1;
 	if(s->pad_strobe)
 	{
 		return s->pad_input_1 & 1;
@@ -39,7 +34,7 @@ static void io_write_4014(pnes_state_t *s, u8 v)
 	PNES_STAT(pnes_stats->io_write[0x4014]++);
 	memcpy(s->ppu.oam, s->ram + (0x100 * v), 0x100);
 
-	// The DMA halts the CPU for ~513 cycles; that decides whether a heavy frame lags.
+	// The DMA halts the CPU for ~513 cycles.
 	const u64 cost = PNES_CPU_TO_MASTER(PNES_OAM_DMA_STALL);
 	s->cpuclk += cost;
 	s->emuclk += cost;

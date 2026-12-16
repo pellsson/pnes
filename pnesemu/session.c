@@ -20,7 +20,6 @@
 
 const char *session_dir = "save";
 
-// A rewind snapshot, as it lies in a chunk.
 typedef struct snap_entry
 {
 	u32 lag;
@@ -29,7 +28,6 @@ typedef struct snap_entry
 }
 snap_entry_t;
 
-// A save state file: this, the snapshot's data, the input log.
 typedef struct save_header
 {
 	char magic[8];
@@ -55,7 +53,6 @@ static snap_entry_t *snap_at(session_t *s, u32 idx)
 	return (snap_entry_t *)(s->chunks[c] + ((size_t)(idx % s->per_chunk) * s->entry_size));
 }
 
-// Take the rewind snapshot of this frame if it is the next one missing.
 static void take_snap(session_t *s)
 {
 	snap_entry_t *e;
@@ -108,7 +105,6 @@ static void run(session_t *s)
 	take_snap(s);
 }
 
-// Run forward to a frame, a live session from its log.
 static void run_to(session_t *s, u32 frame)
 {
 	while(s->frame < frame)
@@ -121,14 +117,13 @@ static void run_to(session_t *s, u32 frame)
 	}
 }
 
-// Load the last rewind snapshot at or before a frame (not before the origin).
 static bool load_snap(session_t *s, u32 frame)
 {
 	u32 idx = (frame - s->origin) / SESSION_SNAP_INTERVAL;
 
 	if(idx >= s->num_snaps)
 	{
-		idx = s->num_snaps - 1; // snapshot 0, the origin, is always there
+		idx = s->num_snaps - 1;
 	}
 
 	snap_entry_t *e = snap_at(s, idx);
@@ -142,7 +137,6 @@ static bool load_snap(session_t *s, u32 frame)
 	return true;
 }
 
-// The inputs changed from this frame on: the snapshots after it are of another timeline.
 static void drop_snaps_after(session_t *s, u32 frame)
 {
 	const u32 keep = (frame < s->origin) ? 0 : (((frame - s->origin) / SESSION_SNAP_INTERVAL) + 1);
@@ -203,7 +197,6 @@ static void slot_read(session_t *s, int slot)
 
 	if(ok)
 	{
-		// A snapshot of another size is of another build: the log still says how to get there.
 		const bool stale = (h.snap_size != snap->size);
 		if(stale)
 		{
@@ -304,7 +297,7 @@ bool session_rewind(session_t *s, u32 frame)
 		return false;
 	}
 
-	// From the snapshot before the frame, not the one on it: a frame has to run for a picture.
+	// The snapshot before the frame: a frame has to run for a picture.
 	if(!load_snap(s, (frame > s->origin) ? (frame - 1) : frame))
 	{
 		return false;
@@ -369,7 +362,6 @@ bool session_load_slot(session_t *s, int slot)
 			return false;
 		}
 
-		// Rewind snapshots stay good for as long as the two input histories agree.
 		u32 same = 0;
 		const u32 n = (sl->frame < s->frame) ? sl->frame : s->frame;
 		while((same < n) && (s->log[same] == sl->log[same]))
@@ -382,7 +374,6 @@ bool session_load_slot(session_t *s, int slot)
 
 	if(sl->stale)
 	{
-		// From power-on, by its inputs.
 		if(!pnes_snapshot_load(s->power_on))
 		{
 			return false;
@@ -403,8 +394,6 @@ bool session_load_slot(session_t *s, int slot)
 	pnes->replay_frame = sl->replay_frame;
 	s->frame = sl->frame;
 
-	// Rewinding goes on from the snapshots there are if they reach this frame. Otherwise they
-	// start over here: this state is as far back as it goes.
 	if((sl->frame < s->origin) || (((sl->frame - s->origin) / SESSION_SNAP_INTERVAL) >= s->num_snaps))
 	{
 		s->origin = sl->frame;
@@ -427,7 +416,6 @@ int session_bookmark(session_t *s, const char *text)
 	make_dir(session_dir);
 	snprintf(list, sizeof(list), "%s/%s-bookmarks.jsonl", session_dir, s->rom_id);
 
-	// One past the highest id in use.
 	FILE *fp = fopen(list, "rb");
 	if(fp)
 	{
@@ -490,10 +478,8 @@ bool session_resume(session_t *s, const char *movie, s64 frames)
 	const u32 n = ((frames < 0) || (frames > (s64)rec->num_frames)) ? rec->num_frames : (u32)frames;
 	bool ok = log_reserve(s, n + 1);
 
-	// The keyboard console has one controller and no reset button.
 	for(u32 f = 0; ok && (f < n); ++f)
 	{
-		// (A power-on command on frame 0 says what is already so.)
 		const u8 cmd = rec->commands ? rec->commands->input_frame[f] : 0;
 		ok = ((0 == cmd) || ((0 == f) && (0x02 == cmd))) && !(rec->controllers[1] && rec->controllers[1]->input_frame[f]);
 	}

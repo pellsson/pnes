@@ -1,10 +1,6 @@
 #include "graph.h"
 #include "decode.h"
 
-//
-// Region graph discovery. See graph.h.
-//
-
 static const graph_limits_t default_limits = { 256, 4, 1024 };
 
 static void *grow(void *p, u32 *alloc, u32 needed, size_t elem)
@@ -27,9 +23,6 @@ static void *grow(void *p, u32 *alloc, u32 needed, size_t elem)
 	return q;
 }
 
-//
-// Node lookup: open addressing on (bank, address, context).
-//
 static u32 key_hash(u8 bank, u16 addr, u16 ctx)
 {
 	u32 h = ((u32)addr * 2654435761u) ^ ((u32)ctx * 40503u) ^ ((u32)bank * 97u);
@@ -128,8 +121,8 @@ typedef struct discover
 	u32 *work;
 	u32 num_work;
 	u32 alloc_work;
-	u32 decoding;			// node being decoded
-	bool redecode;			// it was split by one of its own branches
+	u32 decoding;
+	bool redecode;
 }
 discover_t;
 
@@ -144,7 +137,6 @@ static u8 bank_of(u16 addr)
 	return pnes->addr_to_bank_id[addr >> PAGE_SHIFT];
 }
 
-// gend_none when code at addr can be followed, else why not.
 static u8 classify_target(graph_t *g, u16 addr)
 {
 	if(!pnes_addr_is_jit_rom(addr))
@@ -177,10 +169,6 @@ static void reset_node(graph_t *g, u32 n)
 	node->succ_end[0] = node->succ_end[1] = gend_none;
 }
 
-//
-// Node for code at addr in context ctx: existing, a split of a decoded node that contains
-// addr as an instruction boundary, or new. GRAPH_NO_NODE with *end set when there is none.
-//
 static u32 resolve_target(discover_t *ds, u16 addr, u16 ctx, u8 *end)
 {
 	graph_t *g = ds->g;
@@ -204,7 +192,6 @@ static u32 resolve_target(discover_t *ds, u16 addr, u16 ctx, u8 *end)
 		return GRAPH_NO_NODE;
 	}
 
-	// Inside a decoded node at an instruction boundary: split it there.
 	for(u32 m = 0; m < g->num_nodes; ++m)
 	{
 		const gnode_t *node = g->nodes + m;
@@ -226,7 +213,7 @@ static u32 resolve_target(discover_t *ds, u16 addr, u16 ctx, u8 *end)
 		}
 		if(a != addr)
 		{
-			continue; // jumps into the middle of an instruction (BIT skip trick): own node
+			continue; // jump into the middle of an instruction (BIT skip trick)
 		}
 
 		u32 b = add_node(g, bank, addr, ctx);
@@ -252,7 +239,7 @@ static void graph_link(discover_t *ds, u32 n, u32 slot, u8 kind, u16 target, u16
 {
 	u8 end;
 	u32 t = resolve_target(ds, target, ctx, &end);
-	gnode_t *node = ds->g->nodes + n; // after resolve_target, nodes may have moved
+	gnode_t *node = ds->g->nodes + n;
 	node->succ[slot] = t;
 	node->succ_kind[slot] = kind;
 	node->succ_end[slot] = end;
@@ -297,7 +284,7 @@ static void note_call(graph_t *g, u16 jsr, u16 ret, u16 caller_ctx, u16 callee_c
 	{
 		if(g->calls[i].callee_ctx == callee_ctx)
 		{
-			g->calls[i].callee = callee; // re-decode after a split
+			g->calls[i].callee = callee;
 			return;
 		}
 	}
@@ -320,8 +307,6 @@ static void decode_node(discover_t *ds, u32 n)
 	s16 run_min = 0;
 	u16 addr = start;
 
-	// Flags with a value known from instructions in this node (LDA #imm, CLC, ...): a branch
-	// with a known outcome is only followed one way.
 	u8 known = 0;
 	u8 known_val = 0;
 
@@ -330,7 +315,6 @@ static void decode_node(discover_t *ds, u32 n)
 
 	for(;;)
 	{
-		// Falling into a known node: end here, that node is the fall-through.
 		if((addr != start) && (GRAPH_NO_NODE != find_node(g, bank_of(addr), addr, ctx)))
 		{
 			g->nodes[n].term = gterm_split;
@@ -367,7 +351,6 @@ static void decode_node(discover_t *ds, u32 n)
 
 		if(mnem_invalid == m)
 		{
-			// Data, not code: whatever it "did" does not count.
 			node->flags = 0;
 			node->flags_use = GRAPH_FLAGS_NVZC;
 			node->flags_def = 0;
@@ -378,7 +361,6 @@ static void decode_node(discover_t *ds, u32 n)
 		node->flags_use |= (u8)(d.op->rflags & GRAPH_FLAGS_NVZC & ~node->flags_def);
 		node->flags_def |= (u8)(d.op->wflags & GRAPH_FLAGS_NVZC);
 
-		// Known flag values.
 		const u8 br_flags = d.op->rflags & (PNES_FLAG_N | PNES_FLAG_V | PNES_FLAG_Z | PNES_FLAG_C);
 		known = (u8)(known & ~d.op->wflags);
 		if((oper_imm == o) && ((mnem_lda == m) || (mnem_ldx == m) || (mnem_ldy == m)))
@@ -399,7 +381,6 @@ static void decode_node(discover_t *ds, u32 n)
 			known_val &= ~PNES_FLAG_V;
 		}
 
-		// Stack and return address effects.
 		switch(m)
 		{
 			case mnem_pha:
@@ -451,7 +432,6 @@ static void decode_node(discover_t *ds, u32 n)
 				node->term = gterm_branch;
 				if(known & br_flags)
 				{
-					// Outcome known: taken when the flag has the value the branch wants.
 					const bool want_set = (mnem_bcs == m) || (mnem_beq == m) || (mnem_bmi == m) || (mnem_bvs == m);
 					const bool is_set = (0 != (known_val & br_flags));
 					if(want_set == is_set)
@@ -532,19 +512,13 @@ static void decode_node(discover_t *ds, u32 n)
 
 	if(ds->redecode)
 	{
-		// One of its own branches targets an earlier instruction of this node: it was
-		// split there, decode it again so it ends at the split.
 		reset_node(g, n);
 		push_work(ds, n);
 	}
 }
 
-//
-// Stack proof per call.
-//
 static void prove_calls(graph_t *g)
 {
-	// Deepest calls first: a call's verdict depends on the calls inside its callee.
 	u32 *order = malloc((g->num_calls ? g->num_calls : 1) * sizeof(*order));
 	u32 *call_of_ctx = malloc(g->num_ctx * sizeof(*call_of_ctx));
 	u32 *work = malloc((g->num_nodes ? g->num_nodes : 1) * 4 * sizeof(*work));
@@ -562,7 +536,6 @@ static void prove_calls(graph_t *g)
 		order[i] = i;
 		call_of_ctx[g->calls[i].callee_ctx] = i;
 	}
-	// Insertion sort by callee depth, descending.
 	for(u32 i = 1; i < g->num_calls; ++i)
 	{
 		u32 v = order[i];
@@ -632,7 +605,6 @@ static void prove_calls(graph_t *g)
 				if(GRAPH_NO_NODE == t)
 				{
 					call->has_exits = true;
-					// Cut by a limit: the code past it is not proven and can still be reached.
 					if((gend_limit_nodes == node->succ_end[s]) || (gend_limit_instrs == node->succ_end[s]))
 					{
 						NOT_COLLAPSIBLE(gwhy_limit);
@@ -652,7 +624,6 @@ static void prove_calls(graph_t *g)
 
 					case gedge_call:
 					{
-						// Nested call: balanced if collapsible, then continue at its return site.
 						u32 nested = call_of_ctx[g->nodes[t].ctx];
 						u8 nv = (GRAPH_NO_NODE == nested) ? gverdict_unknown : g->calls[nested].verdict;
 						if(gverdict_no_return == nv)
@@ -717,11 +688,6 @@ static void prove_calls(graph_t *g)
 	free(work);
 }
 
-//
-// Flag liveness: backward fixpoint over the nodes. Call edges go into the callee and its RTS
-// has a return edge to the return site, so calls are followed exactly. Every path the graph
-// cannot follow (unknown caller, RTI, JMP (ind), not ROM, limits, ...) reads all flags.
-//
 static void graph_liveness(graph_t *g)
 {
 	for(u32 n = 0; n < g->num_nodes; ++n)
@@ -743,7 +709,7 @@ static void graph_liveness(graph_t *g)
 			}
 			if(gterm_none == node->term)
 			{
-				out = GRAPH_FLAGS_NVZC; // never decoded
+				out = GRAPH_FLAGS_NVZC;
 			}
 			const u8 in = (u8)(node->flags_use | (out & ~node->flags_def));
 			if(in != node->live_in)
@@ -788,7 +754,7 @@ graph_t *graph_build_ex(u16 entry, const graph_limits_t *limits, bool follow_ban
 	if(GRAPH_NO_NODE == resolve_target(&ds, entry, GRAPH_ROOT_CTX, &end))
 	{
 		free(ds.work);
-		return g; // entry not in ROM: empty graph
+		return g;
 	}
 
 	while(ds.num_work)

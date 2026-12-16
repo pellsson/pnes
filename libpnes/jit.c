@@ -107,9 +107,6 @@ void dump_block(const block_t *b)
 	// static const char *state_to_name[] =
 }
 
-//
-// Outcome of a branch whose flag is known at translation time: 1 taken, 0 not taken, -1 unknown.
-//
 #define flag_outcome(flag, taken_value) \
 	{ \
 		const il_regcontent_t *f = (cs->reg + il_oper_flag_##flag); \
@@ -193,12 +190,7 @@ static block_t *create_block(u16 addr)
 	return b;
 }
 
-//
-// Bank dependence while decoding. Touching a switchable page (code bytes, a baked read
-// operand, a vector) makes the block a variant for the bank mapped there now. A pure block
-// that has written a mapper register may not touch one after it (the bank may have changed):
-// the touch is refused and the block is cut in front of the instruction.
-//
+// A block that touches a switchable page is a variant for the bank mapped now.
 static bool block_touch(block_t *b, u16 addr)
 {
 	if(!pnes_addr_is_banked(addr))
@@ -213,13 +205,11 @@ static bool block_touch(block_t *b, u16 addr)
 	return true;
 }
 
-// Decoding may go on at addr (inlined JMP/JSR, folded or forward Bcc): the touch happens there.
 static bool block_can_follow(const block_t *b, u16 addr)
 {
 	return pnes_addr_is_jit_rom(addr) && !(b->switched && pnes_addr_is_banked(addr));
 }
 
-// Pages a read operand bakes: the base and, indexed, the one at base + $FF.
 static bool block_touch_operand(block_t *b, const decode_t *d)
 {
 	const u32 last = (u32)d->operand.as_u16 + 0xFF;
@@ -245,7 +235,6 @@ static bool is_rmw(mnem_t m)
 	return (mnem_inc == m) || (mnem_dec == m) || (mnem_asl == m) || (mnem_lsr == m) || (mnem_rol == m) || (mnem_ror == m);
 }
 
-// Ends the block with a dispatch to target that is never chained (the bank decides what runs there).
 static void add_unchained_end(block_t **b, u16 target, u16 org_addr, const il_cpustate_t *cs)
 {
 	insert_instruction(b, (*b)->num_instr, op_jmpend, il_oper_jmp, target, il_oper_none, 0, org_addr, cs);
@@ -316,7 +305,6 @@ static void insert_instruction(block_t **block, u32 index, il_op_t op,
 		pnes_fatal("Insert got strange index...");
 	}
 
-	// Same copy as the instruction it goes in front of.
 	const u16 ctx = (index < b->num_instr) ? b->instr[index].ctx : b->cur_ctx;
 
 	for(int i = b->num_instr; i > (int)index; --i)
@@ -617,11 +605,6 @@ static void add_shift_instruction(block_t **b, il_cpustate_t *cs, const decode_t
 			pnes_fatal("shift instruction broken to shit\n");
 	}
 
-	//
-	// Shifting a known accumulator. ASL/LSR do not read the carry, so the result is known
-	// either way; ROL/ROR need a known carry too. In every other case the accumulator is
-	// no longer the constant it was.
-	//
 	const bool acc = (oper_acc == d->op->oper);
 	const bool a_known = acc && (il_regstate_const == a->state);
 	const bool reads_c = (op_rol == opcode) || (op_ror == opcode);
@@ -698,7 +681,7 @@ static bool add_jmp_instruction(block_t **b, u16 *inline_addr, il_cpustate_t *cs
 	add_instruction(b, op_jmpend, il_oper_jmp, target, il_oper_none, 0, d, cs);
 	if(pnes_addr_is_banked(target))
 	{
-		(*b)->instr[(*b)->num_instr - 1].flags |= JIT_IFLAG_NO_CHAIN; // what is there depends on the bank
+		(*b)->instr[(*b)->num_instr - 1].flags |= JIT_IFLAG_NO_CHAIN;
 	}
 	return true;
 }
@@ -751,10 +734,6 @@ static bool try_trivial_merge(instruction_t *a, instruction_t *b)
 
 #define FLAGS_NVZC (PNES_FLAG_N | PNES_FLAG_V | PNES_FLAG_Z | PNES_FLAG_C)
 
-//
-// Can writer w hand flag to the in-block branch right after it in host EFLAGS?
-// Only N/Z, and only for writers whose emitters are known to leave N/Z valid when asked.
-//
 static bool can_feed_branch_in_host(const instruction_t *w, u8 flag)
 {
 	if(!w->org_op || !(w->org_op->wflags & flag) || !(flag & (PNES_FLAG_N | PNES_FLAG_Z)))
@@ -772,7 +751,7 @@ static bool can_feed_branch_in_host(const instruction_t *w, u8 flag)
 		case op_xor:
 		case op_or:
 		case op_load:
-		case op_store: // TAX etc. Plain stores do not write flags.
+		case op_store:
 		case op_asl:
 		case op_lsr:
 		case op_rol:
@@ -783,13 +762,11 @@ static bool can_feed_branch_in_host(const instruction_t *w, u8 flag)
 			return false;
 	}
 
-	// Read-modify-write on IO: the write-back call after the op clobbers host flags.
 	if((il_oper_mem == w->operand[0].type) && (w->operand[0].addr >= 0x2000))
 	{
 		return false;
 	}
 
-	// Through a pointer: the access has a memory and an IO path that leave different host flags.
 	if((oper_ind_x == w->org_op->oper) || (oper_ind_y == w->org_op->oper))
 	{
 		return false;
@@ -800,10 +777,6 @@ static bool can_feed_branch_in_host(const instruction_t *w, u8 flag)
 
 #define JIT_NO_GRAPH_CTX 0xFFFF
 
-//
-// Flags live after the block's last instruction: what its successors read, from the region
-// graph of the block's entry. gctx is the graph context the block exits in.
-//
 static u8 block_live_out(const block_t *b, const graph_t *g, u16 gctx)
 {
 	const instruction_t *last = b->instr + (b->num_instr - 1);
@@ -821,7 +794,7 @@ static u8 block_live_out(const block_t *b, const graph_t *g, u16 gctx)
 			u16 fallthrough = last->operand[1].addr;
 			if(taken == last->org_addr)
 			{
-				return FLAGS_NVZC; // branch to itself: infinite loop exit to C
+				return FLAGS_NVZC;
 			}
 			return graph_live_in_at(g, taken, gctx) | graph_live_in_at(g, fallthrough, gctx);
 		}
@@ -832,7 +805,7 @@ static u8 block_live_out(const block_t *b, const graph_t *g, u16 gctx)
 			}
 			return FLAGS_NVZC;
 		default:
-			return FLAGS_NVZC; // RTS / RTI / JMP (ind) / JMP * / exits to C
+			return FLAGS_NVZC;
 	}
 }
 
@@ -844,10 +817,6 @@ static void optimize_block(block_t *b, const graph_t *g, u16 gctx)
 
 	pnes_trap_assert(0 != b->num_instr, "Empty block...?");
 
-	//
-	// Carry known at translation time (CLC; ADC / SEC; SBC #imm), only on the single path
-	// from the block entry.
-	//
 	{
 		bool seen_target = false;
 		for(u32 i = 0; i < n; ++i)
@@ -878,14 +847,7 @@ static void optimize_block(block_t *b, const graph_t *g, u16 gctx)
 		}
 	}
 
-	//
-	// Flag liveness, including loops formed by in-block (backward) branches. Two sets:
-	//   live - flag value is read later (from host or memory)
-	//   need - flag value must be in memory: read from memory, at a loop head (a
-	//          cycle-budget exit point) or at the block exit. An in-block Z/N branch fed
-	//          directly by its writer reads host EFLAGS and needs no store.
-	// Writers store (commit) only what is needed in memory.
-	//
+	// live: read later. need: must be in memory (loop head, block exit, read from memory).
 	u8 *live_in = calloc(n, 1);
 	u8 *need_in = calloc(n, 1);
 	s32 *target = malloc(n * sizeof(*target));
@@ -925,8 +887,7 @@ static void optimize_block(block_t *b, const graph_t *g, u16 gctx)
 		}
 	}
 
-	// Exact timing: every flag is stored where the code can be left, so that the state is the
-	// interpreter's bit for bit (dead flags too: an NMI pushes them).
+	// Exact timing stores every flag: an NMI pushes them.
 	const u8 live_out = pnes->jit_exact_timing ? FLAGS_NVZC : block_live_out(b, g, gctx);
 
 	bool changed;
@@ -1014,7 +975,6 @@ static void optimize_block(block_t *b, const graph_t *g, u16 gctx)
 	}
 }
 
-// First instruction of the code at addr in inlined copy ctx (a callee can be in a block twice).
 static instruction_t *get_instruction_from_addr(block_t *b, u16 addr, u16 ctx)
 {
 	for(u32 i = 0; i < b->num_instr; ++i)
@@ -1053,11 +1013,7 @@ static bool has_internal_branches(const block_t *b)
 	return false;
 }
 
-//
-// Exact timing: does the instruction touch an IO register (absolute or indexed absolute)?
-// Its handler may read the clock or move it ($2002 sprite 0 fast-forward, $4014 DMA), so the
-// segment ends after it and the next one checks the budget again.
-//
+// An IO handler may read or move the clock: the segment ends after it.
 static bool touches_io(const instruction_t *p)
 {
 	if(!p->org_op)
@@ -1089,12 +1045,8 @@ static u32 add_next_cycles_op(block_t **block, u32 index)
 	block_t *b = *block;
 	const instruction_t *org = (b->instr + index);
 	u32 cycles = (org->flags & JIT_IFLAG_COMPOSITE) ? 0 : (org->org_op->cycles + jit_branch_penalty(org));
-	// Exact timing: the most the segment can cost on top of what it is charged (page crossings).
 	u32 slack = jit_page_cross_site(org) ? 1 : 0;
 
-	// Block entries and loop heads check the budget, forward branch targets only start a new
-	// segment. With exact timing every segment checks: the frame must end on the instruction
-	// the interpreter ends it on.
 	il_op_t op = ((0 == index) || (org->flags & JIT_IFLAG_LOOP_HEAD) || pnes->jit_exact_timing)
 		? op_ccycles
 		: op_cycles;
@@ -1110,8 +1062,6 @@ static u32 add_next_cycles_op(block_t **block, u32 index)
 		set_dirty_cv(&cs);
 	}
 
-	// A segment that starts with a branch is that branch alone: what follows it is not run
-	// when it is taken.
 	if(op_jcc == org->operation)
 	{
 		insert_instruction(block, index, op, il_oper_clocks,
@@ -1193,11 +1143,6 @@ static void insert_cycle_counts(block_t **block)
 		}
 	}
 
-	//
-	// Exact timing: the segments were charged for every in-block branch being taken. Give the
-	// penalty back on the fall-through path, right after the branch (under the branch's own
-	// address, so that jumps to the next instruction still land on that instruction).
-	//
 	for(u32 i = 0; i < (*block)->num_instr; ++i)
 	{
 		const instruction_t *p = (*block)->instr + i;
@@ -1215,10 +1160,6 @@ static void insert_cycle_counts(block_t **block)
 		}
 	}
 
-	//
-	// Exact timing: what each instruction's segment was charged for it and what follows it.
-	// An IO handler called from the instruction gets the clock without that (begin_call).
-	//
 	s32 rem = 0;
 	for(u32 i = 0; i < (*block)->num_instr; ++i)
 	{
@@ -1248,17 +1189,15 @@ static void insert_cycle_counts(block_t **block)
 	pnes_trap_assert(0 == rem, "Last segment charged more than it holds\n");
 }
 
-// A JSR the decoder inlined (decoding went on in the callee).
 typedef struct inline_call
 {
 	u16 ret;			// return site
-	u16 ctx;			// copy of the caller
-	u16 gctx;			// the caller's context in the region graph (JIT_NO_GRAPH_CTX: not in it)
-	bool collapse;		// the graph proved the RTS can be collapsed
+	u16 ctx;
+	u16 gctx;
+	bool collapse;
 }
 inline_call_t;
 
-// Verdict of the JSR at jsr in graph context gctx, and the callee's context.
 static u8 call_verdict(const graph_t *g, u16 gctx, u16 jsr, u16 *callee_gctx)
 {
 	*callee_gctx = JIT_NO_GRAPH_CTX;
@@ -1293,24 +1232,18 @@ restart:
 	b = create_block(addr);
 	memset(&cs, 0, sizeof(cs));
 
-	// Region graph of the entry: which inlined calls collapse, and the flags live at the exits.
 	g = graph_build_ex(start, NULL, follow_banked);
 
-	// Inlined JSRs the decoder is inside of, innermost last.
 	inline_call_t calls[JIT_MAX_INLINE_DEPTH];
 	u32 num_calls = 0;
 	u16 num_ctx = 0;
 	u16 gctx = GRAPH_ROOT_CTX;
 
-	// Targets of forward in-block branches, not decoded yet (see the Bcc case).
 	struct { u16 addr; u16 ctx; } fwd_pending[JIT_MAX_FWD_BRANCHES];
 	u32 num_fwd = 0;
 
 	for(;;)
 	{
-		//
-		// Merge point: forget all constants.
-		//
 		for(u32 f = 0; f < num_fwd;)
 		{
 			if((fwd_pending[f].addr != addr) || (fwd_pending[f].ctx != b->cur_ctx))
@@ -1335,10 +1268,6 @@ restart:
 			goto cleanup;
 		}
 
-		//
-		// Switchable pages the instruction bakes: its own bytes and a read operand. Refused
-		// (fixed code after a mapper write): the block is cut in front of it.
-		//
 		const bool reads_operand = !is_store(d.op->mnem) && (mnem_jmp != d.op->mnem) && (mnem_jsr != d.op->mnem);
 		if(!block_touch(b, addr) || !block_touch(b, (u16)(addr + d.size - 1))
 		|| (reads_operand && !block_touch_operand(b, &d)))
@@ -1410,7 +1339,6 @@ restart:
 			{
 				if(oper_jmp == d.op->oper)
 				{
-					// Already decoded in this block.
 					if(get_instruction_from_addr(b, d.operand.as_u16, b->cur_ctx))
 					{
 						add_instruction(&b, op_jmpend, il_oper_jmp, d.operand.as_u16, il_oper_none, 0, &d, &cs);
@@ -1451,9 +1379,6 @@ restart:
 			case mnem_jsr:
 				add_instruction(&b, op_push, il_oper_none, 0, il_oper_imm, (addr + 2) >> 8, &d, &cs);
 				add_instruction_with_flags(&b, op_push, il_oper_none, 0, il_oper_imm, (addr + 2) & 0xFF, &d, &cs, JIT_IFLAG_COMPOSITE);
-				//
-				// Inline the callee in a new copy. The return address is pushed for real.
-				//
 				if((num_calls >= JIT_MAX_INLINE_DEPTH) || (b->num_instr >= JIT_MAX_INLINE_INSTRS))
 				{
 					add_instruction(&b, op_jmpend, il_oper_jmp, d.operand.as_u16, il_oper_none, 0, &d, &cs);
@@ -1479,10 +1404,6 @@ restart:
 				goto end_of_block;
 
 			case mnem_rts:
-				//
-				// Collapsed return from an inlined callee: drop the return address and go on
-				// at the return site.
-				//
 				if(num_calls && calls[num_calls - 1].collapse)
 				{
 					const inline_call_t *c = calls + --num_calls;
@@ -1503,7 +1424,6 @@ restart:
 				{
 					pnes_fatal("Solve. Emulate only????");
 				}
-				// The vector is baked: in a switchable page it makes the block that bank's.
 				if(!block_touch(b, 0xFFFE) || !block_touch(b, 0xFFFF))
 				{
 					goto cut_before;
@@ -1539,9 +1459,7 @@ restart:
 				//
 				if(to)
 				{
-					//
-					// No loops over a folded branch, the fold only holds for the first pass.
-					//
+					// No loops over a folded branch: the fold only holds for the first pass.
 					if(!has_folded_from(b, to))
 					{
 						pnes_logf("BRANCHING IN BLOCK MAKE SURE THIS WORKS\n");
@@ -1551,10 +1469,6 @@ restart:
 						break;
 					}
 				}
-				//
-				// Branch on a flag known at translation time (CLC; BCC / LDA #0; BEQ): fold it.
-				// Only before the first in-block branch target.
-				//
 				else if(!has_internal_branches(b) && (target != d.addr.addr))
 				{
 					int outcome = branch_outcome(&cs, &d);
@@ -1568,16 +1482,11 @@ restart:
 					if((1 == outcome) && block_can_follow(b, target))
 					{
 						pnes_logf("Folding always taken Bcc at $%04X -> $%04X\n", d.addr.addr, target);
-						// The target stays in operand 0: jit_branch_penalty charges the taken branch.
 						add_instruction_with_flags(&b, op_nop, il_oper_jmp, target, il_oper_none, 0, &d, &cs, JIT_IFLAG_FOLDED);
 						addr = target;
 						continue;
 					}
 				}
-				//
-				// Forward branch: keep decoding the fall-through, the target becomes a merge point.
-				// If it is never reached the block is cut back to end here (end_of_block).
-				//
 				if(!to && (target > d.addr.addr) && (num_fwd < JIT_MAX_FWD_BRANCHES) && block_can_follow(b, target))
 				{
 					fwd_pending[num_fwd].addr = target;
@@ -1597,11 +1506,6 @@ restart:
 				exit(123);
 		}
 
-		//
-		// Mapper write (store / RMW into ROM). A bank variant must not go on, the bank may
-		// have changed: it ends after the write, unchained. Pure code goes on, but may not
-		// touch a switchable page after it (block_touch).
-		//
 		if((is_store(d.op->mnem) || is_rmw(d.op->mnem))
 		&& ((oper_abs == d.op->oper) || (oper_abs_x == d.op->oper) || (oper_abs_y == d.op->oper))
 		&& (d.operand.as_u16 >= ROM_BASE))
@@ -1625,11 +1529,6 @@ cut_before:
 	}
 end_of_block:
 
-	//
-	// Pure code whose graph ran through a switchable bank: what it inlined and what it commits
-	// at its exits hold for this bank only. Redo it over a graph that stops at banked code so
-	// the block is valid under any bank.
-	//
 	if(!b->bank_dep && g->bank_dep && follow_banked)
 	{
 		pnes_logf("Retranslating $%04X with a bank agnostic graph\n", start);
@@ -1640,10 +1539,6 @@ end_of_block:
 	}
 	b->bank_id = b->bank_dep ? jit_cur_bank() : JIT_FIXED_BANK;
 
-	//
-	// Forward branches whose target was never reached: the block ends at the first one, as a
-	// conditional exit. Then mark the targets of what is left.
-	//
 	for(;;)
 	{
 		u32 cut = b->num_instr;
@@ -1763,11 +1658,6 @@ void jit_note_bank_block(u8 bank, u16 addr)
 
 extern void jit_not_translated(void);
 
-//
-// The bank switch, from the mapper. jit_entry[a] is the pure block at a, replaced by the
-// current bank's variant where there is one: unmap the variants of the bank that was
-// mapped, map the ones of the bank that is. Nothing is freed or retranslated.
-//
 void jit_sync_entries(void)
 {
 	const u8 cur = jit_cur_bank();
@@ -1811,7 +1701,6 @@ jit_page_t *get_next_jit_page(void)
 	const page_info_t *pg = pnes->page_table + pnes_page_idx(pnes->pc);
 	if(pg->flags & (PAGE_FLAG_IO_READ | PAGE_FLAG_VOLATILE))
 	{
-		// Exact timing: code in RAM is charged like any other, the frame can end inside it.
 		const bool exact = pnes->jit_exact_timing;
 		emu_sync_to_status();
 		while((pg->flags & (PAGE_FLAG_IO_READ | PAGE_FLAG_VOLATILE)) && !(exact && (pnes->intclk <= 0)))
@@ -1823,7 +1712,7 @@ jit_page_t *get_next_jit_page(void)
 		emu_sync_from_status();
 		if(pg->flags & (PAGE_FLAG_IO_READ | PAGE_FLAG_VOLATILE))
 		{
-			return NULL; // the frame is over
+			return NULL;
 		}
 	}
 
@@ -1850,11 +1739,6 @@ static void reset_exec_heap(void)
 	memset(&pnes->emitter, 0, sizeof(pnes->emitter));
 }
 
-//
-// Drop every translation. On ROM load, and from a mapper when a PRG slot changes fixedness.
-// The latter happens inside JIT code (an IO handler): the entries and slots go now, so the
-// running block exits to C at its next dispatch, and the code backing it is freed there.
-//
 void jit_clear_all(void)
 {
 	memset(pnes->jit_pages, 0, sizeof(pnes->jit_pages));
@@ -1908,13 +1792,7 @@ u32 jit_exec(void)
 	for(;;)
 	{
 		// pnes_logf("Entering: 0x%04X\n", pnes->pc);
-		//
-		// JIT code only counts intclk (in a register). cpuclk/emuclk are derived from it: the
-		// clocks consumed since entry are (base_intclk - intclk). IO handlers that need the
-		// current time do the same via pnes_sync_clocks(); handlers that move time (sprite 0
-		// fast-forward, OAM DMA) adjust intclk, which this picks up. Recomputing from the base
-		// (rather than adding to cpuclk) keeps that single-sourced.
-		//
+		// JIT code only counts intclk; cpuclk and emuclk are derived from it.
 		pnes->jit_base_cpuclk = pnes->cpuclk;
 		pnes->jit_base_emuclk = pnes->emuclk;
 		pnes->jit_base_intclk = pnes->intclk;

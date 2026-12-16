@@ -52,7 +52,6 @@
 #define PNES_NES_WIDTH 256
 #define PNES_NES_HEIGHT 240
 
-// CPU cycles the OAM DMA ($4014) halts the CPU for (1 dummy + 256*2 transfer).
 #define PNES_OAM_DMA_STALL 513
 
 #define PNES_CPU_CLK_MULT 12
@@ -92,8 +91,8 @@ typedef enum mirroring
 {
 	mirroring_vertical,
 	mirroring_horizontal,
-	mirroring_one_lower,	// single screen, CIRAM $000
-	mirroring_one_upper		// single screen, CIRAM $400
+	mirroring_one_lower,
+	mirroring_one_upper
 }
 mirroring_t;
 
@@ -101,17 +100,9 @@ mirroring_t;
 
 struct pnes_state;
 
-//
-// IO handlers get the instance they act on (the JIT passes its pnes register).
-//
 typedef u8 (*read_cb)(struct pnes_state *s, u16 addr);
 typedef void (*write_cb)(struct pnes_state *s, u16 addr, u8 v);
 
-//
-// IO handler for a register known up front (the JIT calls it directly). A fixed handler
-// serves one register and takes no address: u8 fn(s) / void fn(s, u8 v). An open one is
-// shared by several and gets it: read_cb / write_cb.
-//
 typedef void (*io_fn_t)(void);
 
 typedef enum io_arg
@@ -155,9 +146,7 @@ ppu_addr_t;
 
 typedef void (*pnes_on_frame)(struct pnes_state *inst, void *context);
 
-// pnes.hybrid is shared verbatim with the assembler, so it can hold no comments.
-// Layout: fields before the save_state_offset marker are pure value state (the snapshot
-// is a memcpy of that prefix); fields after it are pointers/JIT/ROM and are not saved.
+// Fields before save_state_offset are the snapshot (a memcpy of them). pnes.hybrid can hold no comments.
 #include "hybrid.h"
 #include "pnes.hybrid"
 
@@ -186,15 +175,12 @@ typedef void (*pnes_on_frame)(struct pnes_state *inst, void *context);
 #define pnes_page_is_simple_r(addr) \
 	(PAGE_FLAG_FIXED == (pnes_page((addr)).flags & (PAGE_FLAG_FIXED | PAGE_FLAG_IO_READ)))
 
-// Code at addr is JIT compiled: ROM (fixed or switchable), not IO, not volatile (RAM code is interpreted).
 #define pnes_addr_is_jit_rom(addr) \
 	(((addr) >= ROM_BASE) && !(pnes_page((addr)).flags & (PAGE_FLAG_IO_READ | PAGE_FLAG_VOLATILE)))
 
-// Code at addr lives in a switchable PRG slot: what is there depends on the mapper registers.
 #define pnes_addr_is_banked(addr) \
 	(((addr) >= ROM_BASE) && !(pnes_page((addr)).flags & PAGE_FLAG_FIXED))
 
-// CIRAM index of a nametable address ($2000-$3EFF) under a mirroring mode.
 static pnes_inline u16 pnes_ciram_index(mirroring_t mirroring, u16 addr)
 {
 	switch(mirroring)
@@ -211,8 +197,6 @@ bool pnes_initialize(const pheap_alloc_config_t *mem_alloc, const pheap_alloc_co
 void pnes_set_start_of_frame_callback(pnes_on_frame cb, void *context);
 void pnes_set_end_of_frame_callback(pnes_on_frame cb, void *context);
 
-// Set a controller's input (0 or 1). The value persists until set again; the controller
-// keeps returning it. Replay and the keyboard both drive input through this.
 void pnes_set_input(u8 controller_id, u8 value);
 
 u8 pnes_read_u8(u16 addr);
@@ -222,12 +206,11 @@ void pnes_write_u8(u16 addr, u8 v);
 void pnes_dump(void);
 
 bool pnes_load_rom(const char *filename);
-void pnes_power_on(void); // power cycle the loaded ROM (RAM cleared, CPU/PPU restarted)
-void pnes_reset(void); // soft reset: CPU/PPU restarted, memory kept
+void pnes_power_on(void);
+void pnes_reset(void);
 bool pnes_load_rom_mem(const void *data, size_t size);
 
-// A snapshot is a linear blob (size + memcpy of the saveable prefix), safe to write to
-// disk. Use at a frame boundary. Load requires the same ROM; it keeps translations.
+// Use at a frame boundary. Load needs the same ROM.
 typedef struct pnes_snapshot
 {
 	u32 size;
@@ -239,8 +222,7 @@ pnes_snapshot_t *pnes_snapshot_create(void);
 void pnes_snapshot_save(pnes_snapshot_t *out);
 bool pnes_snapshot_load(const pnes_snapshot_t *in);
 
-// Draw the frame that just finished into out (PNES_NES_WIDTH * PNES_NES_HEIGHT pixels,
-// R,G,B,A bytes). Only valid inside the end-of-frame callback.
+// Only valid inside the end-of-frame callback.
 void pnes_render_frame(const pnes_state_t *inst, u32 *out);
 
 bool pnes_emu_step(void);
@@ -248,22 +230,14 @@ bool pnes_emu_run_frame(void);
 bool pnes_jit_run_frame(void);
 
 u32 jit_exec(void);
-// Make the JIT charge what the interpreter charges: +1 cycle for a taken branch (+2 across a
-// page) and +1 for an indexed read that crosses a page. Off by default: it costs a little speed
-// and games rarely depend on it, but a movie only stays in sync over a long run with it on.
-// Drops every translation.
 void pnes_jit_set_exact_timing(bool on);
 
-void jit_clear_all(void);		// drop every translation (deferred to the next jit_exec while JIT code runs)
-void jit_sync_entries(void);	// jit_entry follows the current PRG mapping (mappers call it after a switch)
+void jit_clear_all(void);
+void jit_sync_entries(void);
 
 extern pnes_tls pnes_state_t *pnes;
 
-//
-// cpuclk/emuclk from intclk while JIT code runs (intclk is the only clock it maintains).
-// pnes_sync_clocks(): call from an IO handler before using cpuclk. No-op under the
-// interpreter, which keeps all three current itself.
-//
+// Call from an IO handler before using cpuclk: JIT code only maintains intclk.
 static pnes_inline void pnes_sync_clocks_from(pnes_state_t *s)
 {
 	const s64 consumed = (s64)s->jit_base_intclk - (s64)s->intclk;

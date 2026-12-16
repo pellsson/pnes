@@ -3,10 +3,6 @@
 
 #include "plat.h"
 
-//
-// Tests for the session core. Run from the repo root; needs smb.nes there.
-//
-
 u32 g_checks = 0;
 u32 g_failed = 0;
 
@@ -21,7 +17,6 @@ static const char *tmp_path(const char *name)
 	return buf;
 }
 
-// Deterministic SMB input: press start, then run right with pseudo random jumps.
 static u8 script_input(u32 f)
 {
 	static u32 lcg_frame = 0xFFFFFFFF;
@@ -48,23 +43,22 @@ static u8 script_input(u32 f)
 		lcg_frame = f;
 	}
 
-	v = 0x80 | 0x02; // right + B
+	v = 0x80 | 0x02;
 	if((f / 23) & 1)
 	{
-		v |= 0x01; // hold A for a while
+		v |= 0x01;
 	}
 	if(0 == (lcg & 0x3F))
 	{
-		v ^= 0xC0; // occasionally left instead of right
+		v ^= 0xC0;
 	}
 	if(0 == ((lcg >> 8) & 0x7F))
 	{
-		v |= 0x20; // down
+		v |= 0x20;
 	}
 	return v;
 }
 
-// Write the scripted movie as an FM2 by building it in a branch of an empty session.
 static bool write_script_movie(tas_t *t, const char *path, u32 frames)
 {
 	if(!tas_load(t, ROM, NULL))
@@ -85,7 +79,6 @@ static bool write_script_movie(tas_t *t, const char *path, u32 frames)
 			return false;
 		}
 	}
-	// Make sure the movie is exactly `frames` long even if the last inputs are zero.
 	tas_branch_set(t, b, frames - 1, 1, 1);
 	tas_branch_set(t, b, frames - 1, 1, 0);
 
@@ -101,17 +94,6 @@ static void restore(tas_t *t, const pnes_snapshot_t *s, u32 lag, u32 frame)
 	t->frame = frame;
 }
 
-//
-// The interpreter's timeline is the reference. From each of its frames the JIT runs one
-// frame. With exact timing (what the session and the searches use) it must reach the same
-// state bit for bit: registers, flags, RAM, PPU and every clock.
-//
-// Without it the JIT only has to reach the same game-visible state (see tas_canon_soften):
-// the engines then take the frame interrupt a few cycles apart, so a frame that ends in the
-// middle of game code (level loads, lag frames) can catch a write on one side only. That
-// is a transient: both sides agree again a few frames later, each continuing on its own
-// engine. A difference that does not heal is a real divergence.
-//
 #define LOCKSTEP_HEAL_FRAMES 8
 
 static void test_lockstep(tas_t *t, const u32 frames, bool smb_moves, u32 allowed, bool exact_timing)
@@ -145,7 +127,7 @@ static void test_lockstep(tas_t *t, const u32 frames, bool smb_moves, u32 allowe
 		const u32 lag_e = pnes->lag_frames;
 
 		exact += (NULL == tas_canon_diff(a, b));
-		moved += (b->ram[0x86] > 0x40); // SMB: player x
+		moved += (b->ram[0x86] > 0x40);
 		tas_canon_soften(a);
 		tas_canon_soften(b);
 
@@ -200,9 +182,6 @@ static void test_lockstep(tas_t *t, const u32 frames, bool smb_moves, u32 allowe
 	free(b);
 }
 
-//
-// What a search does: start from an interpreter state and run many frames on the JIT.
-//
 static void test_jit_windows(tas_t *t, const u64 *soft)
 {
 	printf("=== JIT windows: 40 JIT frames from every 100th interpreter frame ===\n");
@@ -226,7 +205,6 @@ static void test_jit_windows(tas_t *t, const u64 *soft)
 	CHECK(0 == bad, "%u JIT windows diverged from the interpreter", bad);
 }
 
-// Hash of every frame of a branch from one uninterrupted interpreter run.
 static u64 *straight_hashes(tas_t *t, int branch, u32 frames, bool soft)
 {
 	u64 *h = malloc((frames + 1) * sizeof(*h));
@@ -251,7 +229,6 @@ static void test_seek(tas_t *t)
 	u32 bad = 0;
 	u32 rng = 12345;
 
-	// Interleave JIT seeks: they must never leak into what an interpreter seek returns.
 	for(u32 i = 0; i < 400; ++i)
 	{
 		rng = (rng * 1664525u) + 1013904223u;
@@ -273,7 +250,6 @@ static void test_seek(tas_t *t)
 	}
 	CHECK(0 == bad, "%u of 400 random seeks gave the wrong state", bad);
 
-	// Edges: keyframe exactly, one before, one after, start, end, past the end.
 	static const u32 edges[] = { 0, 1, 127, 128, 129, 255, 256, MOVIE_FRAMES - 1, MOVIE_FRAMES, MOVIE_FRAMES + 299 };
 	for(u32 i = 0; i < pnes_countof(edges); ++i)
 	{
@@ -281,7 +257,6 @@ static void test_seek(tas_t *t)
 		CHECK(tas_hash(t) == h[edges[i]], "seek to edge frame %u", edges[i]);
 	}
 
-	// Seeking backwards by one, repeatedly.
 	bad = 0;
 	for(u32 f = 700; f > 600; --f)
 	{
@@ -290,7 +265,6 @@ static void test_seek(tas_t *t)
 	}
 	CHECK(0 == bad, "%u wrong states stepping backwards", bad);
 
-	// Hashes must actually change from frame to frame once the game runs.
 	u32 same = 0;
 	for(u32 f = 200; f < MOVIE_FRAMES; ++f)
 	{
@@ -306,7 +280,7 @@ static void test_branches(tas_t *t)
 	printf("=== Branches ===\n");
 
 	const u32 edit = 300;
-	const u32 far = 500; // before the scripted run first dies: after that the game reconverges
+	const u32 far = 500;
 	u64 *base = straight_hashes(t, 0, MOVIE_FRAMES, false);
 
 	int b = tas_branch_new(t, 0);
@@ -314,25 +288,21 @@ static void test_branches(tas_t *t)
 	CHECK(!tas_branch_set(t, 0, 10, 0, 0xFF), "the movie itself must not be editable");
 	CHECK(!tas_branch_delete(t, 0), "the movie itself must not be deletable");
 
-	// An untouched branch is the movie.
 	tas_branch_select(t, b);
 	tas_seek(t, far, tas_engine_emu);
 	CHECK(tas_hash(t) == base[far], "fresh branch differs from the movie");
 
-	// Edit while standing past the edit: the live state must be recomputed.
 	const u8 old = tas_branch_get(t, b, edit, 0);
 	CHECK(tas_branch_set(t, b, edit, 0, (u8)(old ^ 0x81)), "branch_set");
 	CHECK(far == t->frame, "edit moved the cursor to %u", t->frame);
 	CHECK(tas_hash(t) != base[far], "edit at %u did not change frame %u", edit, far);
 	const u64 edited_far = tas_hash(t);
 
-	// Frame `edit` is the state before the changed input: identical. The next one is not.
 	tas_seek(t, edit, tas_engine_emu);
 	CHECK(tas_hash(t) == base[edit], "state at the edited frame changed");
 	tas_seek(t, edit + 1, tas_engine_emu);
 	CHECK(tas_hash(t) != base[edit + 1], "state after the edited frame did not change");
 
-	// The branch must agree with a straight run of itself, on both engines, after seeks.
 	u64 *eh = straight_hashes(t, b, MOVIE_FRAMES, false);
 	CHECK(eh[far] == edited_far, "straight run of the branch differs from the reseek after the edit");
 	u32 bad = 0, rng = 99;
@@ -345,19 +315,16 @@ static void test_branches(tas_t *t)
 	}
 	CHECK(0 == bad, "%u of 200 seeks in the edited branch gave the wrong state", bad);
 
-	// The movie is untouched.
 	tas_branch_select(t, 0);
 	tas_seek(t, far, tas_engine_emu);
 	CHECK(tas_hash(t) == base[far], "editing a branch changed the movie");
 	CHECK(tas_branch_get(t, 0, edit, 0) == old, "editing a branch changed the movie's input");
 
-	// Undo the edit: the branch is the movie again.
 	tas_branch_select(t, b);
 	tas_branch_set(t, b, edit, 0, old);
 	tas_seek(t, far, tas_engine_emu);
 	CHECK(tas_hash(t) == base[far], "undoing the edit did not restore the movie");
 
-	// A branch of a branch, extended past the end of the movie.
 	tas_branch_set(t, b, edit, 0, (u8)(old ^ 0x81));
 	int c = tas_branch_new(t, b);
 	CHECK(c > 0, "branch of a branch");
@@ -370,7 +337,6 @@ static void test_branches(tas_t *t)
 	CHECK(tas_branch_delete(t, c), "branch_delete");
 	CHECK(!tas_branch_select(t, c), "selecting a deleted branch must fail");
 
-	// Export the edited branch, reload it as a movie: same states.
 	const char *path = tmp_path("edited.fm2");
 	char path_copy[512];
 	snprintf(path_copy, sizeof(path_copy), "%s", path);
@@ -390,11 +356,6 @@ static void test_branches(tas_t *t)
 	free(base);
 	free(eh);
 }
-
-//
-// The real thing: HappyLee's warpless SMB movie. It only stays in sync if lag frames land
-// on the same frames as in FCEUX, which takes exact CPU cycle counts and sprite 0 timing.
-//
 
 static void test_real_movie(tas_t *t)
 {
@@ -416,7 +377,6 @@ static void test_real_movie(tas_t *t)
 	const u32 n = t->br[0].num_frames;
 	CHECK(67413 == n, "movie has %u frames", n);
 
-	// World 8-4 beaten: world 8, level 4, victory mode.
 	tas_seek(t, n, tas_engine_emu);
 	CHECK((7 == pnes->ram[0x75F]) && (3 == pnes->ram[0x75C]) && (2 == pnes->ram[0x770]),
 		"movie ends in world %u-%u mode %u instead of beating 8-4 (desync)",
@@ -424,20 +384,14 @@ static void test_real_movie(tas_t *t)
 	// Same number of lag frames as FCEUX 2.6.6 playing this movie.
 	CHECK(54 == pnes->lag_frames, "%u lag frames, FCEUX has 54", pnes->lag_frames);
 
-	// World 1-1 starts on the frame FCEUX starts it.
 	tas_seek(t, 1943, tas_engine_emu);
 	CHECK(0 == pnes->ram[0x760], "1-2 already entered at frame 1943");
 	tas_seek(t, 1944, tas_engine_emu);
 	CHECK(1 == pnes->ram[0x760], "1-2 not entered at frame 1944");
 
-	//
-	// Frame 47132 (Bowser in 6-4) overruns the frame, as it does in FCEUX, and the game
-	// skips a tick. That takes the extra cycle of taken branches and page-crossing reads:
-	// without exact timing the JIT finishes in time and does not lag.
-	//
+	// Frame 47132 (Bowser in 6-4) overruns the frame in FCEUX too; it takes exact timing to lag there.
 	test_lockstep(t, n, false, 0, true);
 
-	// The whole movie on the JIT alone, against the whole movie on the interpreter alone.
 	{
 		tas_canon_t *a = malloc(sizeof(*a));
 		tas_canon_t *b = malloc(sizeof(*b));
@@ -466,7 +420,6 @@ static void test_real_movie(tas_t *t)
 		free(b);
 	}
 
-	// Without exact timing that one frame is the only one that does not heal.
 	test_lockstep(t, n, false, 1, false);
 
 }
@@ -476,7 +429,6 @@ void test_real_roms(const char *list);
 
 int main(int argc, char **argv)
 {
-	// tas-test --write-rom <mapper> <path>: write the bank switching test ROM and leave.
 	if((4 == argc) && (0 == strcmp(argv[1], "--write-rom")))
 	{
 		if(!test_mapper_write_rom(argv[3], (u32)atoi(argv[2])))
@@ -515,7 +467,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	const char *only = getenv("TAS_TEST"); // e.g. TAS_TEST=search for a quick run
+	const char *only = getenv("TAS_TEST");
 	test_expr();
 
 	snprintf(movie, sizeof(movie), "%s", tmp_path("script.fm2"));
