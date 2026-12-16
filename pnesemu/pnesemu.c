@@ -400,11 +400,27 @@ static void run_pnes(void)
 
         // How many frames to emulate this iteration: none while paused (one on '.'),
         // otherwise free-run (jit / emu+ffwd) or wall-clock paced (emu).
+        // Holding F fast-forwards whatever mode was started: frames are run for most of a
+        // display frame's time before each draw, so it is fast even when the swap waits for vsync.
+        const bool hold_ffwd = IsKeyDown(KEY_F);
         u32 frames_to_run;
         if(paused)
         {
             frames_to_run = do_step ? 1 : 0;
             last_time_at = (double)now; // don't accumulate a catch-up burst while paused
+        }
+        else if(hold_ffwd)
+        {
+            frames_to_run = 0;
+            do
+            {
+                run_frame();
+                ++nes_fps;
+                ++ui_frame;
+            }
+            while(get_ms() - now < 12);
+            last_time_at = (double)get_ms(); // no catch-up burst on release
+            time_acc = 0.0;
         }
         else if(emulate && !ffwd)
         {

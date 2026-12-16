@@ -613,7 +613,7 @@ static bool check_header(const char *text)
 	{
 		pnes_warnf("BK2 has no (valid) SHA1 of its ROM.\n");
 	}
-	if(!rom_ok)
+	else if(!rom_ok)
 	{
 		pnes_errorf("BK2 ROM checksum does not match the loaded ROM.\n");
 		return false;

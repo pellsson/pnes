@@ -9,3 +9,4 @@ obj/
 .claude/settings.local.json
 *.nes
 /pnes-v*.exe
+__pycache__/

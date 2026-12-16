@@ -167,8 +167,6 @@ typedef void (*pnes_on_frame)(struct pnes_state *inst, void *context);
 	#define PNES_WITH_LOGGING
 #endif
 
-#define PNES_WITH_LOGGING
-
 #ifdef PNES_WITH_LOGGING
 	#define pnes_logf(...)		printf("[LOG] " __VA_ARGS__)
 	#define pnes_warnf(...)		printf("[WRN] " __VA_ARGS__)
