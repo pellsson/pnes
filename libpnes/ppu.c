@@ -224,8 +224,8 @@ static u32 mmc2_sprite_latch(const pnes_state_t *s, u32 table, u32 line)
 	return latch;
 }
 
-// Sprite 0 as it is drawn: its top 8 rows, flipped as its attributes say.
-static u64 get_spr_coll(const pnes_state_t *s, u8 pattern)
+// Sprite 0 as it is drawn, flipped as its attributes say: its top 8 rows, or with half = 1 the lower tile of an 8x16 sprite.
+static u64 get_spr_coll(const pnes_state_t *s, u8 pattern, u32 half)
 {
 	const u8 attr = PPU.oam[0].attr;
 	u32 table = (s->ppu.ctrl & 0x08) ? 1 : 0;
@@ -235,7 +235,7 @@ static u64 get_spr_coll(const pnes_state_t *s, u8 pattern)
 	{
 		// 8x16: the tile number picks the table, and a vertical flip puts the lower tile on top.
 		table = pattern & 1;
-		pattern = (u8)((pattern & 0xFE) | ((attr & 0x80) ? 1 : 0));
+		pattern = (u8)((pattern & 0xFE) | (((attr & 0x80) ? 1 : 0) ^ half));
 	}
 
 	if(9 == s->mapper_id)
@@ -314,16 +314,17 @@ static pnes_inline u64 bg_collision_map(const pnes_state_t *s, ppu_addr_t t, u32
 	return (top << (8 * sy)) | (bottom >> (8 * (8 - sy)));
 }
 
-static pnes_inline u64 spr0_collision(const pnes_state_t *s, u64 *out_clk)
+static pnes_inline u64 spr0_collision(const pnes_state_t *s, u32 half, u64 *out_clk)
 {
 	ppu_addr_t t;
 	u32 fx;
 
-	const u64 clk = s->frame_start_clk + (s64)PNES_PPU_TO_MASTER(((u64)PPU.oam[0].x) + (((u64)PPU.oam[0].y) * PPU_W));
+	const u32 top = ((u32)PPU.oam[0].y) + (8 * half);
+	const u64 clk = s->frame_start_clk + (s64)PNES_PPU_TO_MASTER(((u64)PPU.oam[0].x) + (((u64)top) * PPU_W));
 	*out_clk = clk;
 
 	// No hit without both layers, nor from a sprite below the picture.
-	if(((MASK_BACKGROUND | MASK_SPRITES) != (PPU.mask & (MASK_BACKGROUND | MASK_SPRITES))) || (PPU.oam[0].y >= 239))
+	if(((MASK_BACKGROUND | MASK_SPRITES) != (PPU.mask & (MASK_BACKGROUND | MASK_SPRITES))) || (top >= 239))
 	{
 		return 0;
 	}
@@ -334,10 +335,10 @@ static pnes_inline u64 spr0_collision(const pnes_state_t *s, u64 *out_clk)
 	get_t_at(s, clk, &t, &fx);
 
 	const u32 x = fx + PPU.oam[0].x;
-	const u32 y = t.y + PPU.oam[0].y;
+	const u32 y = t.y + top;
 
 	u64 bg_coll = bg_collision_map(s, t, x >> 3, y >> 3, x & 0x07, y & 0x07); // TODO XXX y+1?
-	u64 spr_coll = get_spr_coll(s, PPU.oam[0].tile);
+	u64 spr_coll = get_spr_coll(s, PPU.oam[0].tile, half);
 
 	// Nothing hits past the right edge, nor at x 255.
 	if(PPU.oam[0].x > 247)
@@ -358,7 +359,16 @@ static pnes_inline u64 spr0_collision(const pnes_state_t *s, u64 *out_clk)
 static pnes_inline u64 spr0_hit_clk(const pnes_state_t *s, bool *out_hit)
 {
 	u64 clk;
-	const u64 coll = spr0_collision(s, &clk);
+	u64 coll = spr0_collision(s, 0, &clk);
+
+	if((0 == coll) && (PPU.ctrl & 0x20))
+	{
+		u64 low_clk;
+		if(0 != (coll = spr0_collision(s, 1, &low_clk)))
+		{
+			clk = low_clk;
+		}
+	}
 
 	*out_hit = (0 != coll);
 
