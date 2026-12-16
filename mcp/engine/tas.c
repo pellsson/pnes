@@ -363,6 +363,61 @@ bool tas_branch_set_many(tas_t *t, int bi, u32 frame, int what, const u8 *values
 	return true;
 }
 
+bool tas_branch_splice(tas_t *t, int bi, u32 frame, u32 del, u32 ins)
+{
+	if((bi <= 0) || !branch_valid(t, bi) || (0 == (del | ins)))
+	{
+		return false;
+	}
+
+	tas_branch_t *b = &t->br[bi];
+
+	if(frame >= b->num_frames)
+	{
+		del = 0;
+	}
+	else if(del > (b->num_frames - frame))
+	{
+		del = b->num_frames - frame;
+	}
+	if(0 == (del | ins))
+	{
+		return true;
+	}
+
+	const u32 old_frames = (frame > b->num_frames) ? frame : b->num_frames;
+	const u32 new_frames = old_frames - del + ins;
+	const u32 tail = old_frames - (frame + del);
+
+	if(!branch_reserve(b, (new_frames > old_frames) ? new_frames : old_frames))
+	{
+		return false;
+	}
+
+	u8 *arrays[3] = { b->pad[0], b->pad[1], b->cmd };
+	for(u32 i = 0; i < 3; ++i)
+	{
+		u8 *p = arrays[i];
+		memmove(p + frame + ins, p + frame + del, tail);
+		memset(p + frame, 0, ins);
+		if(new_frames < old_frames)
+		{
+			memset(p + new_frames, 0, old_frames - new_frames); // past the end stays zero
+		}
+	}
+	b->num_frames = new_frames;
+
+	branch_drop_kf_after(b, (frame / TAS_KEYFRAME_INTERVAL) + 1);
+
+	if((bi == t->cur) && ((t->frame > frame) || (t->mid && (t->frame == frame))))
+	{
+		const u32 at = t->frame;
+		t->frame = 0xFFFFFFFF;
+		return tas_seek(t, at, tas_engine_emu);
+	}
+	return true;
+}
+
 bool tas_branch_set(tas_t *t, int bi, u32 frame, int what, u8 value)
 {
 	return tas_branch_set_many(t, bi, frame, what, &value, 1);

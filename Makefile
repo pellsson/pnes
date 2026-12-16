@@ -27,7 +27,7 @@ pnesemu: $(BINDIR) libpnes
 test: $(BINDIR) libpnes
 	$(MAKE) -C test
 
-# TAS tooling: bin/pnes-tas, the engine behind mcp/server.py. See MCPPLAN.md.
+# TAS tooling: bin/pnes-tas, the engine behind mcp/server.py.
 mcp: $(BINDIR) libpnes
 	$(MAKE) -C mcp
 

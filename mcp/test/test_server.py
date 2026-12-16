@@ -145,8 +145,8 @@ def test_protocol(data):
 
     tools = c.rpc("tools/list")["result"]["tools"]
     names = [t["name"] for t in tools]
-    check(len(names) == len(set(names)) == 44, "44 tools, got %d" % len(names))
-    for want in ("load", "seek", "step", "run_until", "read_ram", "watch_add", "branch_set_input", "export_fm2", "series",
+    check(len(names) == len(set(names)) == 45, "45 tools, got %d" % len(names))
+    for want in ("load", "seek", "step", "run_until", "read_ram", "watch_add", "branch_set_input", "branch_splice", "export_fm2", "series",
                  "search_estimate", "search_start", "search_status", "search_cancel", "search_results", "screenshot", "label_set", "note_add"):
         check(want in names, "tool %s is missing" % want)
     for t in tools:
@@ -257,6 +257,17 @@ def test_session(c, data, tmp):
     check("* branch 1" in listing and "differs from frame 330" in listing and "the movie as loaded" in listing, "branch_list: %s" % listing)
     check(hash_of(c.call("branch_select", branch=0, frame=331)) == h331, "branch 0 is unchanged")
     check("bad button" in c.err("branch_set_input", branch=1, frame=1, inputs=["Q"]), "bad button")
+    check("cannot be edited" in c.err("branch_splice", branch=0, frame=10, delete=1), "branch 0 cannot be spliced")
+    check("delete and/or insert" in c.err("branch_splice", branch=1, frame=10), "splice needs something to do")
+    c.call("branch_new", **{"from": 0})
+    text = c.call("branch_splice", frame=100, insert=3)
+    check("3 frames later" in text and hash_of(text) != h331, "branch_splice insert: %s" % text)
+    moved = c.call("inputs", **{"from": 333, "n": 12}).split("\n")[1:]
+    check([l.split(":")[1] for l in moved] == [l.split(":")[1] for l in c.call("inputs", **{"from": 330, "n": 12, "branch": 0}).split("\n")[1:]], "later inputs moved with the splice: %s" % moved)
+    text = c.call("branch_splice", frame=100, delete=3)
+    check("3 frames earlier" in text and hash_of(text) == h331, "branch_splice delete undoes the insert: %s" % text)
+    c.call("branch_select", branch=0)
+    c.call("branch_delete", branch=2)
     c.call("branch_delete", branch=1)
     check("cannot delete" in c.err("branch_delete", branch=0) and "no such branch" in c.err("branch_delete", branch=1), "branch_delete rules")
 

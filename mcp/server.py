@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """MCP server for pnes TAS tooling. No dependencies: speaks MCP (JSON-RPC over stdio, one
-message per line) and drives bin/pnes-tas over a pipe. See MCPPLAN.md."""
+message per line) and drives bin/pnes-tas over a pipe."""
 
 import base64
 import hashlib
@@ -451,6 +451,16 @@ def t_branch_set_input(a):
         raise ToolError("inputs is empty")
     r = S.engine.call("branch_set", b=a.get("branch"), frame=a["frame"], pad=a.get("controller", 1) - 1, data=data.hex())
     return "Set %d frames from frame %d.\n%s" % (r["set"], a["frame"], S.where(r))
+
+
+def t_branch_splice(a):
+    delete, insert = a.get("delete", 0), a.get("insert", 0)
+    if delete < 0 or insert < 0 or not (delete or insert):
+        raise ToolError("give delete and/or insert, as a number of frames")
+    r = S.engine.call("branch_splice", b=a.get("branch"), frame=a["frame"], delete=delete, insert=insert)
+    return "Branch was %d frames, now %d: everything from frame %d on moved %s.\n%s" % (
+        r["before"], r["length"], a["frame"] + delete,
+        "%d frames %s" % (abs(r["length"] - r["before"]), "earlier" if r["length"] < r["before"] else "later") if r["length"] != r["before"] else "nowhere", S.where(r))
 
 
 def t_branch_list(a):
@@ -1140,6 +1150,11 @@ TOOLS = [
     ("branch_set_input", "Overwrite inputs of a branch from a frame on: one input per frame. " + INPUT_HELP,
      {"frame": INT("First frame"), "inputs": {"type": "array", "items": {"type": ["string", "integer"]}, "description": "Inputs, one per frame"},
       "repeat": INT("Repeat the list this many times"), "controller": INT("1 (default) or 2"), "branch": INT("Branch (default: selected)")}, ["frame", "inputs"], t_branch_set_input),
+    ("branch_splice", "Delete and/or insert frames in a branch: `delete` frames are removed from `frame` on, then `insert` empty frames are put there, and every later input "
+                      "(both controllers, resets) moves with them. To carry frames saved by a search through the rest of a movie: delete as many frames as were saved, right "
+                      "after the improved stretch, then check with milestones that the movie still syncs. Fill inserted frames with branch_set_input.",
+     {"frame": INT("First frame deleted / where frames are inserted"), "delete": INT("Frames to delete (default 0)"), "insert": INT("Empty frames to insert (default 0)"),
+      "branch": INT("Branch (default: selected)")}, ["frame"], t_branch_splice),
     ("branch_list", "List branches and where each first differs from the movie.", {}, [], t_branch_list),
     ("branch_delete", "Delete a branch.", {"branch": INT("Branch")}, ["branch"], t_branch_delete),
     ("export_fm2", "Write a branch as an FM2 movie.", {"path": STR("Output path"), "branch": INT("Branch (default: selected)")}, ["path"], t_export_fm2),

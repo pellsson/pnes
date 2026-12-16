@@ -325,6 +325,29 @@ static void test_branches(tas_t *t)
 	tas_seek(t, far, tas_engine_emu);
 	CHECK(tas_hash(t) == base[far], "undoing the edit did not restore the movie");
 
+	const u32 len = t->br[b].num_frames;
+	CHECK(!tas_branch_splice(t, 0, edit, 1, 0), "the movie itself must not be spliceable");
+	CHECK(tas_branch_splice(t, b, edit, 0, 5), "splice: insert");
+	CHECK((len + 5) == t->br[b].num_frames, "insert made the branch %u frames", t->br[b].num_frames);
+	CHECK((0 == tas_branch_get(t, b, edit, 0)) && (old == tas_branch_get(t, b, edit + 5, 0)), "insert did not shift the inputs");
+	CHECK(far == t->frame, "splice moved the cursor to %u", t->frame);
+	CHECK(tas_hash(t) != base[far], "insert at %u did not change frame %u", edit, far);
+	tas_seek(t, edit, tas_engine_emu);
+	CHECK(tas_hash(t) == base[edit], "state at the spliced frame changed");
+	tas_seek(t, far, tas_engine_emu);
+	CHECK(tas_branch_splice(t, b, edit, 5, 0), "splice: delete");
+	CHECK(len == t->br[b].num_frames, "delete made the branch %u frames", t->br[b].num_frames);
+	CHECK(tas_hash(t) == base[far], "delete did not undo the insert");
+	CHECK(tas_branch_splice(t, b, len - 2, 10, 0) && ((len - 2) == t->br[b].num_frames), "delete past the end");
+	CHECK(tas_branch_splice(t, b, len - 2, 0, 2) && (len == t->br[b].num_frames), "insert at the end");
+	tas_branch_set(t, b, len - 2, 0, tas_branch_get(t, 0, len - 2, 0));
+	tas_branch_set(t, b, len - 1, 0, tas_branch_get(t, 0, len - 1, 0));
+	tas_branch_set(t, b, len - 2, 1, tas_branch_get(t, 0, len - 2, 1));
+	tas_branch_set(t, b, len - 1, 1, tas_branch_get(t, 0, len - 1, 1));
+	tas_branch_set(t, b, len - 1, 2, tas_branch_get(t, 0, len - 1, 2));
+	tas_branch_set(t, b, len - 2, 2, tas_branch_get(t, 0, len - 2, 2));
+	tas_seek(t, far, tas_engine_emu);
+
 	tas_branch_set(t, b, edit, 0, (u8)(old ^ 0x81));
 	int c = tas_branch_new(t, b);
 	CHECK(c > 0, "branch of a branch");

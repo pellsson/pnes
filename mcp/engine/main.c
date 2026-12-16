@@ -785,6 +785,39 @@ static bool cmd_branch_set(void)
 	return true;
 }
 
+static bool cmd_branch_splice(void)
+{
+	s64 b, frame, del, ins;
+
+	if(!need_loaded() || !branch_arg("b", g.t.cur, &b) || !num("frame", -1, 0, max_frame(), &frame)
+		|| !num("delete", 0, 0, max_frame(), &del) || !num("insert", 0, 0, max_frame(), &ins))
+	{
+		return false;
+	}
+	if(0 == b)
+	{
+		return fail("branch 0 is the movie as loaded and cannot be edited: make a branch first");
+	}
+	if((frame < 0) || (0 == (del | ins)))
+	{
+		return fail("frame and delete and/or insert are required");
+	}
+
+	const u32 before = g.t.br[b].num_frames;
+	if(((s64)before + ins) > max_frame())
+	{
+		return fail("the branch would get too long");
+	}
+	if(!tas_branch_splice(&g.t, (int)b, (u32)frame, (u32)del, (u32)ins))
+	{
+		return fail("unable to splice at frame %u", (u32)frame);
+	}
+	beam_forget((int)b);
+	jb("{\"ok\":true,\"before\":%u,\"length\":%u", before, g.t.br[b].num_frames);
+	jb_where();
+	return true;
+}
+
 static bool cmd_branch_list(void)
 {
 	bool first_out = true;
@@ -2700,7 +2733,7 @@ g_commands[] =
 	{ "step", cmd_step }, { "until", cmd_until }, { "ram", cmd_ram }, { "state", cmd_state },
 	{ "disasm", cmd_disasm }, { "inputs", cmd_inputs },
 	{ "watch_add", cmd_watch_add }, { "watch_remove", cmd_watch_remove }, { "watch_list", cmd_watch_list },
-	{ "branch_new", cmd_branch_new }, { "branch_select", cmd_branch_select }, { "branch_set", cmd_branch_set },
+	{ "branch_new", cmd_branch_new }, { "branch_select", cmd_branch_select }, { "branch_set", cmd_branch_set }, { "branch_splice", cmd_branch_splice },
 	{ "branch_list", cmd_branch_list }, { "branch_delete", cmd_branch_delete }, { "export", cmd_export }, { "branch_import", cmd_branch_import },
 	{ "series", cmd_series }, { "screenshot", cmd_screenshot },
 	{ "search_estimate", cmd_search_estimate }, { "search_start", cmd_search_start }, { "search_status", cmd_search_status },

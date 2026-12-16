@@ -84,6 +84,7 @@ bool tas_branch_delete(tas_t *t, int b);
 bool tas_branch_select(tas_t *t, int b);
 bool tas_branch_set(tas_t *t, int b, u32 frame, int what, u8 value); // what: 0/1 pad, 2 command
 bool tas_branch_set_many(tas_t *t, int b, u32 frame, int what, const u8 *values, u32 n);
+bool tas_branch_splice(tas_t *t, int b, u32 frame, u32 del, u32 ins); // later inputs shift, inserted frames are empty
 u8 tas_branch_get(const tas_t *t, int b, u32 frame, int what);
 
 bool tas_export_fm2(const tas_t *t, int b, const char *path);
