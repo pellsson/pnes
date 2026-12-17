@@ -48,6 +48,8 @@ session_t;
 extern const char *session_dir;
 
 bool session_init(session_t *s, bool live, bool emulate);
+void session_free(session_t *s);
+bool session_rom_id(const char *rom_path, char out_hex[41]);
 
 void session_run_frame(session_t *s, u8 pad);
 
@@ -75,6 +77,7 @@ bool session_save_slot(session_t *s, int slot);
 bool session_load_slot(session_t *s, int slot);
 
 int session_bookmark(session_t *s, const char *text);
+int session_bookmark_note(session_t *s, const char *title, const char *note);
 
 bool session_resume(session_t *s, const char *movie, s64 frames);
 

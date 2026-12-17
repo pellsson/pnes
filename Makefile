@@ -7,12 +7,13 @@ BIN_PNESEMU=$(BINDIR)/$(PNESEMU)
 
 .PHONY: all
 .PHONY: libpnes
-.PHONE: test
+.PHONY: test
 .PHONY: pnesemu
+.PHONY: studio studio-test
 .PHONY: clean
 .PHONY: mcp mcp-test
 
-all: libpnes pnesemu test
+all: libpnes pnesemu studio test
 
 $(BINDIR):
 	@echo Creating output directory...
@@ -23,6 +24,12 @@ libpnes: $(BINDIR)
 
 pnesemu: $(BINDIR) libpnes
 	$(MAKE) -C pnesemu
+
+studio: $(BINDIR) libpnes
+	$(MAKE) -C studio
+
+studio-test: $(BINDIR) libpnes
+	$(MAKE) -C studio test
 
 test: $(BINDIR) libpnes
 	$(MAKE) -C test
@@ -37,3 +44,4 @@ mcp-test: mcp
 clean:
 	$(MAKE) -C libpnes clean
 	$(MAKE) -C pnesemu clean
+	$(MAKE) -C studio clean

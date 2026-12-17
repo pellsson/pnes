@@ -6,8 +6,15 @@ bin
 *.i64
 *.d
 obj/
-.claude/settings.local.json
+.claude/
+.agents/
+.codex/
+.mcp.json
+CLAUDE.md
+AGENTS.md
+GEMINI.md
 *.nes
 /pnes-v*.exe
 __pycache__/
 save/
+results/

@@ -2,6 +2,7 @@
 
 #include <recording.h>
 #include <emulator.h>
+#include <sha1.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -278,6 +279,72 @@ bool session_init(session_t *s, bool live, bool emulate)
 	return true;
 }
 
+void session_free(session_t *s)
+{
+	if(!s)
+	{
+		return;
+	}
+	free(s->log);
+	free(s->power_on);
+	for(u32 i = 0; i < SESSION_MAX_CHUNKS; ++i)
+	{
+		free(s->chunks[i]);
+	}
+	for(int i = 0; i < SESSION_SLOTS; ++i)
+	{
+		free(s->slots[i].snap);
+		free(s->slots[i].log);
+	}
+	memset(s, 0, sizeof(*s));
+}
+
+bool session_rom_id(const char *rom_path, char out_hex[41])
+{
+	static const char hex[] = "0123456789abcdef";
+	FILE *fp = fopen(rom_path, "rb");
+	if(!fp)
+	{
+		return false;
+	}
+	if((0 != fseek(fp, 0, SEEK_END)))
+	{
+		fclose(fp);
+		return false;
+	}
+	const long sz = ftell(fp);
+	if((sz <= 0) || (0 != fseek(fp, 0, SEEK_SET)))
+	{
+		fclose(fp);
+		return false;
+	}
+	u8 *buf = malloc((size_t)sz);
+	if(!buf)
+	{
+		fclose(fp);
+		return false;
+	}
+	const bool ok = (1 == fread(buf, (size_t)sz, 1, fp));
+	fclose(fp);
+	if(!ok)
+	{
+		free(buf);
+		return false;
+	}
+
+	u8 digest[20];
+	sha1(NULL, 0, buf, (size_t)sz, digest);
+	free(buf);
+
+	for(u32 i = 0; i < 20; ++i)
+	{
+		out_hex[i * 2] = hex[digest[i] >> 4];
+		out_hex[(i * 2) + 1] = hex[digest[i] & 15];
+	}
+	out_hex[40] = 0;
+	return true;
+}
+
 void session_run_frame(session_t *s, u8 pad)
 {
 	if(s->live)
@@ -455,7 +522,23 @@ bool session_load_slot(session_t *s, int slot)
 	return true;
 }
 
-int session_bookmark(session_t *s, const char *text)
+static void write_json_escaped(FILE *fp, const char *s)
+{
+	for(const char *p = s ? s : ""; *p; ++p)
+	{
+		const unsigned char c = (unsigned char)*p;
+		if(('"' == c) || ('\\' == c))
+		{
+			fprintf(fp, "\\%c", c);
+		}
+		else if((c >= 0x20) && (c < 0x7F))
+		{
+			fputc(c, fp);
+		}
+	}
+}
+
+int session_bookmark_note(session_t *s, const char *title, const char *note)
 {
 	char list[512], movie[512], line[1024], when[32];
 	int id = 1;
@@ -498,21 +581,20 @@ int session_bookmark(session_t *s, const char *text)
 	strftime(when, sizeof(when), "%Y-%m-%d %H:%M", localtime(&now));
 
 	fprintf(fp, "{\"id\":%d,\"frame\":%u,\"lag\":%u,\"time\":\"%s\",\"fm2\":\"%s-bm-%d.fm2\",\"text\":\"", id, s->frame, pnes->lag_frames, when, s->rom_id, id);
-	for(const char *p = text ? text : ""; *p; ++p)
+	write_json_escaped(fp, title);
+	if(note && *note)
 	{
-		const unsigned char c = (unsigned char)*p;
-		if(('"' == c) || ('\\' == c))
-		{
-			fprintf(fp, "\\%c", c);
-		}
-		else if((c >= 0x20) && (c < 0x7F))
-		{
-			fputc(c, fp);
-		}
+		fprintf(fp, "\",\"note\":\"");
+		write_json_escaped(fp, note);
 	}
 	fprintf(fp, "\"}\n");
 
 	return (0 == fclose(fp)) ? id : -1;
+}
+
+int session_bookmark(session_t *s, const char *text)
+{
+	return session_bookmark_note(s, text, NULL);
 }
 
 bool session_resume(session_t *s, const char *movie, s64 frames)

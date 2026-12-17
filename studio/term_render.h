@@ -1,0 +1,40 @@
+#ifndef __STUDIO_TERM_RENDER_H_DEF__
+#define __STUDIO_TERM_RENDER_H_DEF__
+
+#include <raylib.h>
+
+#include "term.h"
+#include "plat.h"
+
+typedef void (*term_write_fn)(const u8 *data, int len, void *ctx);
+
+typedef struct term_renderer
+{
+	Font font_reg;
+	Font font_bold;
+	bool custom_fonts;
+	float font_size;
+	float cell_w;
+	float cell_h;
+
+	bool dragging;
+	bool sb_dragging;
+	u64 copied_until;
+	int repeat_key;
+	u64 repeat_next;
+}
+term_renderer_t;
+
+void term_renderer_init(term_renderer_t *tr, const char *assets_dir, float font_size);
+void term_renderer_free(term_renderer_t *tr);
+
+// Compute terminal columns and rows that fit inside `rect`.
+void term_renderer_grid_size(const term_renderer_t *tr, Rectangle rect, int *out_cols, int *out_rows);
+
+// Handle keyboard, paste, mouse selection (auto-copy on release) and scroll events, forwarding input via `write_fn`.
+void term_renderer_input(term_renderer_t *tr, term_state_t *t, term_write_fn write_fn, void *write_ctx, Rectangle rect, bool focused);
+
+// Draw the terminal inside `rect`.
+void term_renderer_draw(const term_renderer_t *tr, const term_state_t *t, Rectangle rect, bool focused, bool alive, int exit_code);
+
+#endif

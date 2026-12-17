@@ -1,0 +1,1628 @@
+#include <raylib.h>
+
+#include <emu_view.h>
+#include <session.h>
+
+#include "activity_view.h"
+#include "agent.h"
+#include "bookmarks.h"
+#include "config.h"
+#include "crt_intro.h"
+#include "plat.h"
+#include "stats_view.h"
+#include "term.h"
+#include "term_render.h"
+#include "ui.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+typedef enum app_screen
+{
+	SCREEN_AGENT = 0,
+	SCREEN_MODE,
+	SCREEN_PICK_ROM,
+	SCREEN_PICK_REPLAY,
+	SCREEN_BOOKMARKS,
+	SCREEN_PLAY,
+	SCREEN_GOAL,
+	SCREEN_WORKSPACE
+}
+app_screen_t;
+
+typedef enum ws_tab
+{
+	TAB_ACTIVITY = 0,
+	TAB_RESEARCH,
+	TAB_STATS
+}
+ws_tab_t;
+
+typedef struct app_state
+{
+	char repo_root[1024];
+	char save_dir[1088];
+	char assets_dir[1088];
+	studio_config_t cfg;
+
+	app_screen_t screen;
+	char banner_err[256];
+
+	agent_info_t agents[AGENT_COUNT];
+	agent_kind_t selected_agent;
+	bool agent_installed;
+	int agent_cursor;
+	bool editing_model;
+	char model_buf[128];
+	int model_len;
+	u64 model_bs_ms;
+
+	studio_workflow_t workflow;
+	int mode_cursor;
+	ui_picker_t picker;
+
+	char rom_path[1024];
+	char rom_rel[1024];
+	char rom_id[41];
+	char replay_path[1024];
+	char replay_rel[1024];
+
+	studio_bookmark_list_t bookmarks;
+	int bm_cursor;
+	int bm_scroll;
+	u64 nav_repeat_ms;
+
+	char goal[1024];
+	int goal_len;
+	u64 goal_bs_ms;
+
+	emu_view_t emu;
+	bool emu_active;
+
+	ws_tab_t tab;
+	bool confirm_new_session;
+	term_state_t term;
+	bool term_ready;
+	term_renderer_t tr;
+	plat_pty_t *pty;
+	bool pty_alive;
+	int pty_exit_code;
+
+	// Chat I/O debug logging
+	char chat_log_path[1200];
+	char chat_raw_path[1200];
+	FILE *chat_log_fp;
+	FILE *chat_raw_fp;
+	int strip_state; // 0=ground, 1=ESC, 2=CSI, 3=OSC
+
+	activity_view_t activity;
+	stats_view_t stats;
+}
+app_state_t;
+
+static const char *path_basename(const char *path)
+{
+	const char *b = path;
+	for(const char *p = path; *p; ++p)
+	{
+		if(('/' == *p) || ('\\' == *p))
+		{
+			b = p + 1;
+		}
+	}
+	return b;
+}
+
+static void save_parent_as_last_dir(app_state_t *app, const char *file_path)
+{
+	char dir[1024];
+	snprintf(dir, sizeof(dir), "%s", file_path);
+	char *slash = strrchr(dir, '/');
+	char *bslash = strrchr(dir, '\\');
+	char *sep = (bslash && (!slash || (bslash > slash))) ? bslash : slash;
+	if(sep && (sep > dir))
+	{
+		*sep = 0;
+		if(plat_dir_exists(dir))
+		{
+			snprintf(app->cfg.last_dir, sizeof(app->cfg.last_dir), "%s", dir);
+			config_save(&app->cfg);
+		}
+	}
+}
+
+static const char *picker_start_dir(const app_state_t *app)
+{
+	if(app->cfg.last_dir[0] && plat_dir_exists(app->cfg.last_dir))
+	{
+		return app->cfg.last_dir;
+	}
+	return app->repo_root;
+}
+
+static void make_rel_path(const char *repo_root, const char *abs_path, char *out, size_t cap)
+{
+	const size_t rlen = strlen(repo_root);
+	if((0 == strncmp(abs_path, repo_root, rlen)) && (('/' == abs_path[rlen]) || ('\\' == abs_path[rlen])))
+	{
+		snprintf(out, cap, "%s", abs_path + rlen + 1);
+	}
+	else
+	{
+		snprintf(out, cap, "%s", abs_path);
+	}
+}
+
+static void resolve_repo_root(char out[1024])
+{
+	char cwd[1024];
+	if(!plat_getcwd(cwd, sizeof(cwd)))
+	{
+		snprintf(out, 1024, ".");
+		return;
+	}
+	char probe[1088];
+	snprintf(probe, sizeof(probe), "%s/.no-agent-access", cwd);
+	if(plat_dir_exists(probe))
+	{
+		snprintf(out, 1024, "%s", cwd);
+		return;
+	}
+	snprintf(probe, sizeof(probe), "%s/../.no-agent-access", cwd);
+	if(plat_dir_exists(probe))
+	{
+		char *sep = strrchr(cwd, '/');
+		char *bsep = strrchr(cwd, '\\');
+		if(bsep && (!sep || (bsep > sep))) sep = bsep;
+		if(sep && (sep > cwd))
+		{
+			*sep = 0;
+			snprintf(out, 1024, "%s", cwd);
+			return;
+		}
+	}
+	snprintf(out, 1024, "%s", cwd);
+}
+
+static void chat_log_close(app_state_t *app)
+{
+	if(app->chat_log_fp)
+	{
+		fclose(app->chat_log_fp);
+		app->chat_log_fp = NULL;
+	}
+	if(app->chat_raw_fp)
+	{
+		fclose(app->chat_raw_fp);
+		app->chat_raw_fp = NULL;
+	}
+}
+
+static void chat_log_open(app_state_t *app, const char *const *argv)
+{
+	chat_log_close(app);
+	plat_mkdir_p(app->save_dir);
+
+	char stamp[32];
+	const time_t now = time(NULL);
+	strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", localtime(&now));
+
+	snprintf(app->chat_log_path, sizeof(app->chat_log_path), "%.1080s/studio-chat-%s.log", app->save_dir, stamp);
+	snprintf(app->chat_raw_path, sizeof(app->chat_raw_path), "%.1080s/studio-chat-%s.raw.log", app->save_dir, stamp);
+	app->chat_log_fp = fopen(app->chat_log_path, "wb");
+	app->chat_raw_fp = fopen(app->chat_raw_path, "wb");
+	app->strip_state = 0;
+
+	if(app->chat_log_fp)
+	{
+		fprintf(app->chat_log_fp, "=== pnes-studio session %s ===\nAgent: %s\nROM: %s\nCmd:",
+			stamp, app->agents[app->selected_agent].display_name, app->rom_rel);
+		for(int i = 0; argv[i]; ++i)
+		{
+			fprintf(app->chat_log_fp, " %s", argv[i]);
+		}
+		fprintf(app->chat_log_fp, "\n========================================\n");
+		fflush(app->chat_log_fp);
+	}
+}
+
+static void chat_log_output(app_state_t *app, const u8 *buf, int len)
+{
+	if(app->chat_raw_fp)
+	{
+		fwrite(buf, 1, (size_t)len, app->chat_raw_fp);
+		fflush(app->chat_raw_fp);
+	}
+	if(!app->chat_log_fp)
+	{
+		return;
+	}
+	// Strip ANSI escape sequences for a clean human-readable transcript
+	for(int i = 0; i < len; ++i)
+	{
+		const u8 c = buf[i];
+		if(0 == app->strip_state)
+		{
+			if(0x1B == c) app->strip_state = 1;
+			else if(('\n' == c) || ('\t' == c) || (c >= 0x20)) fputc(c, app->chat_log_fp);
+		}
+		else if(1 == app->strip_state)
+		{
+			if('[' == c) app->strip_state = 2;
+			else if(']' == c) app->strip_state = 3;
+			else app->strip_state = 0;
+		}
+		else if(2 == app->strip_state)
+		{
+			if((c >= 0x40) && (c <= 0x7E)) app->strip_state = 0;
+		}
+		else if(3 == app->strip_state)
+		{
+			if((0x07 == c) || ('\\' == c)) app->strip_state = 0;
+		}
+	}
+	fflush(app->chat_log_fp);
+}
+
+static void pty_write_logged(const u8 *data, int len, void *ctx)
+{
+	app_state_t *app = (app_state_t *)ctx;
+	if(app->pty)
+	{
+		plat_pty_write(app->pty, data, len);
+	}
+	if(app->chat_raw_fp)
+	{
+		fprintf(app->chat_raw_fp, "\n[IN:%d]", len);
+		fwrite(data, 1, (size_t)len, app->chat_raw_fp);
+		fflush(app->chat_raw_fp);
+	}
+}
+
+static void on_term_reply(const u8 *data, int len, void *ctx)
+{
+	app_state_t *app = (app_state_t *)ctx;
+	if(app->pty)
+	{
+		plat_pty_write(app->pty, data, len);
+	}
+}
+
+static void stop_workspace(app_state_t *app)
+{
+	if(app->pty)
+	{
+		plat_pty_close(app->pty);
+		app->pty = NULL;
+	}
+	app->pty_alive = false;
+	if(app->term_ready)
+	{
+		term_free(&app->term);
+		app->term_ready = false;
+	}
+	activity_view_shutdown(&app->activity);
+	chat_log_close(app);
+}
+
+static void stop_emu(app_state_t *app)
+{
+	if(app->emu_active)
+	{
+		emu_view_shutdown(&app->emu);
+		app->emu_active = false;
+	}
+}
+
+static bool start_workspace(app_state_t *app)
+{
+	stop_workspace(app);
+	app->banner_err[0] = 0;
+
+	const float bar_h = 30.0f;
+	const Rectangle ws_rect = { 0.0f, bar_h, (float)GetScreenWidth(), (float)GetScreenHeight() - bar_h };
+	int cols = 100, rows = 30;
+	term_renderer_grid_size(&app->tr, ws_rect, &cols, &rows);
+
+	if(!term_init(&app->term, cols, rows, on_term_reply, app))
+	{
+		snprintf(app->banner_err, sizeof(app->banner_err), "Out of memory initializing terminal.");
+		return false;
+	}
+	app->term_ready = true;
+
+	stats_view_reset_files(&app->stats);
+	activity_view_reset(&app->activity);
+	plat_mkdir_p(app->save_dir);
+
+	char prompt[4096];
+	agent_build_prompt(app->workflow, app->rom_rel, app->replay_rel, app->goal, &app->bookmarks, prompt, sizeof(prompt));
+
+	const char *argv[32];
+	char storage[32][512];
+	agent_build_argv(&app->agents[app->selected_agent], app->repo_root, app->cfg.default_model, prompt, argv, storage);
+	chat_log_open(app, argv);
+
+	char env_stats[1152], env_live[1152], env_save[1152], env_act[1152], env_find[1152], env_media[1152];
+	snprintf(env_stats, sizeof(env_stats), "PNES_TAS_STATS_FILE=%s", app->stats.stats_path);
+	snprintf(env_live, sizeof(env_live), "PNES_TAS_LIVE_STATS=%s", app->stats.live_path);
+	snprintf(env_save, sizeof(env_save), "PNES_TAS_SAVE=%s", app->save_dir);
+	snprintf(env_act, sizeof(env_act), "PNES_TAS_ACTIVITY_FILE=%s", app->activity.data.activity_path);
+	snprintf(env_find, sizeof(env_find), "PNES_TAS_FINDINGS_FILE=%s", app->activity.data.findings_path);
+	snprintf(env_media, sizeof(env_media), "PNES_TAS_MEDIA_DIR=%s", app->activity.data.media_dir);
+	const char *env_kv[] = {
+		env_stats, env_live, env_save, env_act, env_find, env_media,
+		"CLAUDE_CODE_DISABLE_AUTO_MEMORY=1",
+		NULL
+	};
+
+	app->pty = plat_pty_spawn(argv, app->repo_root, env_kv, cols, rows);
+	if(!app->pty)
+	{
+		snprintf(app->banner_err, sizeof(app->banner_err), "Failed to launch %s (%s).",
+			app->agents[app->selected_agent].display_name, app->agents[app->selected_agent].exe_name);
+		stop_workspace(app);
+		return false;
+	}
+
+	app->pty_alive = true;
+	app->pty_exit_code = 0;
+	app->tab = TAB_RESEARCH;
+	app->confirm_new_session = false;
+	app->screen = SCREEN_WORKSPACE;
+	return true;
+}
+
+static void draw_tui_topbar(const app_state_t *app, const char *crumb)
+{
+	const float w = (float)GetScreenWidth();
+	DrawRectangle(0, 0, (int)w, 30, TUI_BAR_BG);
+	tui_hline(0.0f, 30.0f, w, TUI_BORDER);
+
+	tui_badge(8.0f, 5.0f, "PNES-STUDIO", TUI_CYAN, TUI_BAR_BG, app->tr.font_bold);
+	DrawTextEx(app->tr.font_bold, crumb, (Vector2){ 126.0f, 8.0f }, 14.0f, 0.0f, TUI_TEXT);
+
+	if(app->agent_installed)
+	{
+		char tag[192];
+		if(app->cfg.default_model[0])
+		{
+			snprintf(tag, sizeof(tag), "AGENT: %.32s (%.64s)", app->agents[app->selected_agent].display_name, app->cfg.default_model);
+		}
+		else
+		{
+			snprintf(tag, sizeof(tag), "AGENT: %.32s", app->agents[app->selected_agent].display_name);
+		}
+		const Vector2 sz = MeasureTextEx(app->tr.font_bold, tag, 13.0f, 0.0f);
+		tui_badge(w - sz.x - 24.0f, 5.0f, tag, TUI_SEL_BG, TUI_GREEN, app->tr.font_bold);
+	}
+}
+
+static float draw_ascii_banner(const app_state_t *app, float y)
+{
+	static const char *const art[] = {
+		"\xe2\x96\x88\xe2\x96\x80\xe2\x96\x88 \xe2\x96\x88\xe2\x96\x84\xe2\x96\x91\xe2\x96\x88 \xe2\x96\x88\xe2\x96\x80\xe2\x96\x80 \xe2\x96\x88\xe2\x96\x80   \xe2\x96\x88\xe2\x96\x80 \xe2\x96\x80\xe2\x96\x88\xe2\x96\x80 \xe2\x96\x88\xe2\x96\x91\xe2\x96\x88 \xe2\x96\x88\xe2\x96\x80\xe2\x96\x84 \xe2\x96\x88 \xe2\x96\x88\xe2\x96\x80\xe2\x96\x88",
+		"\xe2\x96\x88\xe2\x96\x80\xe2\x96\x80 \xe2\x96\x88\xe2\x96\x91\xe2\x96\x80\xe2\x96\x88 \xe2\x96\x88\xe2\x96\x88\xe2\x96\x84 \xe2\x96\x84\xe2\x96\x88   \xe2\x96\x84\xe2\x96\x88 \xe2\x96\x91\xe2\x96\x88\xe2\x96\x91 \xe2\x96\x88\xe2\x96\x84\xe2\x96\x88 \xe2\x96\x88\xe2\x96\x84\xe2\x96\x80 \xe2\x96\x88 \xe2\x96\x88\xe2\x96\x84\xe2\x96\x88"
+	};
+	DrawTextEx(app->tr.font_bold, art[0], (Vector2){ 24.0f, y }, 18.0f, 0.0f, TUI_CYAN);
+	DrawTextEx(app->tr.font_bold, art[1], (Vector2){ 24.0f, y + 20.0f }, 18.0f, 0.0f, TUI_MAUVE);
+	DrawTextEx(app->tr.font_reg, "AI-assisted NES glitch hunting & TAS workbench", (Vector2){ 24.0f, y + 46.0f }, 13.5f, 0.0f, TUI_MUTED);
+	return y + 72.0f;
+}
+
+static float draw_error_box(const app_state_t *app, float y)
+{
+	if(0 == app->banner_err[0])
+	{
+		return y;
+	}
+	const Rectangle r = { 24.0f, y, (float)GetScreenWidth() - 48.0f, 38.0f };
+	tui_box(r, "ERROR", NULL, TUI_RED, TUI_RED, (Color){ 46, 18, 28, 255 }, app->tr.font_bold);
+	DrawTextEx(app->tr.font_bold, app->banner_err, (Vector2){ r.x + 14.0f, r.y + 12.0f }, 13.5f, 0.0f, TUI_RED);
+	return y + 50.0f;
+}
+
+static void select_agent_now(app_state_t *app, int idx)
+{
+	if((idx < 0) || (idx >= AGENT_COUNT))
+	{
+		return;
+	}
+	if(!app->agents[idx].found)
+	{
+		snprintf(app->banner_err, sizeof(app->banner_err), "%s (%s) is not installed or not on PATH.",
+			app->agents[idx].display_name, app->agents[idx].exe_name);
+		return;
+	}
+	char err[256] = { 0 };
+	if(agent_install(app->repo_root, app->agents[idx].kind, err, sizeof(err)))
+	{
+		app->selected_agent = app->agents[idx].kind;
+		app->agent_installed = true;
+		snprintf(app->cfg.default_agent, sizeof(app->cfg.default_agent), "%s", app->agents[idx].id);
+		config_save(&app->cfg);
+		app->banner_err[0] = 0;
+		app->mode_cursor = 0;
+		app->screen = SCREEN_MODE;
+	}
+	else
+	{
+		snprintf(app->banner_err, sizeof(app->banner_err), "Install failed: %s", err);
+	}
+}
+
+static void screen_agent(app_state_t *app)
+{
+	draw_tui_topbar(app, "/ select-agent");
+	float y = draw_ascii_banner(app, 44.0f);
+	y = draw_error_box(app, y);
+
+	if(app->editing_model)
+	{
+		for(int ch = GetCharPressed(); ch; ch = GetCharPressed())
+		{
+			if((ch >= 0x20) && (ch < 0x7F) && (app->model_len < ((int)sizeof(app->model_buf) - 1)))
+			{
+				app->model_buf[app->model_len++] = (char)ch;
+				app->model_buf[app->model_len] = 0;
+			}
+		}
+		if(tui_key_repeat(KEY_BACKSPACE, &app->model_bs_ms) && (app->model_len > 0))
+		{
+			app->model_buf[--app->model_len] = 0;
+		}
+		if(IsKeyPressed(KEY_ENTER))
+		{
+			snprintf(app->cfg.default_model, sizeof(app->cfg.default_model), "%s", app->model_buf);
+			config_save(&app->cfg);
+			app->editing_model = false;
+		}
+		else if(IsKeyPressed(KEY_ESCAPE))
+		{
+			app->editing_model = false;
+		}
+	}
+	else
+	{
+		if(IsKeyPressed(KEY_DOWN) || IsKeyPressed(KEY_J))
+		{
+			app->agent_cursor = (app->agent_cursor + 1) % AGENT_COUNT;
+		}
+		else if(IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_K))
+		{
+			app->agent_cursor = (app->agent_cursor + AGENT_COUNT - 1) % AGENT_COUNT;
+		}
+		else if(IsKeyPressed(KEY_ONE)) { app->agent_cursor = 0; select_agent_now(app, 0); return; }
+		else if(IsKeyPressed(KEY_TWO)) { app->agent_cursor = 1; select_agent_now(app, 1); return; }
+		else if(IsKeyPressed(KEY_THREE)) { app->agent_cursor = 2; select_agent_now(app, 2); return; }
+		else if(IsKeyPressed(KEY_R)) { agent_detect_all(app->agents); }
+		else if(IsKeyPressed(KEY_M))
+		{
+			app->editing_model = true;
+			snprintf(app->model_buf, sizeof(app->model_buf), "%s", app->cfg.default_model);
+			app->model_len = (int)strlen(app->model_buf);
+			while(GetCharPressed())
+			{
+			}
+		}
+		else if(IsKeyPressed(KEY_ENTER)) { select_agent_now(app, app->agent_cursor); return; }
+	}
+
+	const float w = (float)GetScreenWidth() - 48.0f;
+	const Rectangle list_box = { 24.0f, y, w, 178.0f };
+	tui_box(list_box, "SELECT CODING AGENT", "clean isolated launch (no global memory/config)", TUI_BORDER_HI, TUI_CYAN, TUI_PANEL, app->tr.font_bold);
+
+	const Vector2 mp = GetMousePosition();
+	const bool mmoved = tui_mouse_moved();
+	int clicked = -1;
+	for(int i = 0; i < AGENT_COUNT; ++i)
+	{
+		const agent_info_t *a = app->agents + i;
+		const Rectangle row = { list_box.x + 10.0f, list_box.y + 22.0f + ((float)i * 48.0f), list_box.width - 20.0f, 42.0f };
+		const bool hov = !app->editing_model && CheckCollisionPointRec(mp, row);
+		if(hov && (mmoved || IsMouseButtonPressed(MOUSE_BUTTON_LEFT)))
+		{
+			app->agent_cursor = i;
+		}
+		const bool sel = (i == app->agent_cursor);
+
+		DrawRectangleRec(row, sel ? TUI_SEL_BG : (hov ? TUI_HOV_BG : TUI_BG));
+		DrawRectangleLines((int)row.x, (int)row.y, (int)row.width, (int)row.height, sel ? (a->found ? TUI_CYAN : TUI_AMBER) : TUI_BORDER);
+
+		char name_col[64];
+		snprintf(name_col, sizeof(name_col), "%s [%d] %-16s", sel ? ">" : " ", i + 1, a->display_name);
+		DrawTextEx(sel ? app->tr.font_bold : app->tr.font_reg, name_col, (Vector2){ row.x + 10.0f, row.y + 13.0f }, 15.0f, 0.0f, a->found ? (sel ? TUI_BRIGHT : TUI_TEXT) : TUI_MUTED);
+
+		if(a->found)
+		{
+			tui_badge(row.x + 250.0f, row.y + 11.0f, "READY", (Color){ 18, 62, 46, 255 }, TUI_GREEN, app->tr.font_bold);
+			DrawTextEx(app->tr.font_reg, a->exe_path, (Vector2){ row.x + 324.0f, row.y + 14.0f }, 13.0f, 0.0f, TUI_MUTED);
+		}
+		else
+		{
+			tui_badge(row.x + 250.0f, row.y + 11.0f, "MISSING", (Color){ 54, 28, 36, 255 }, TUI_RED, app->tr.font_bold);
+			DrawTextEx(app->tr.font_reg, a->install_hint, (Vector2){ row.x + 338.0f, row.y + 14.0f }, 13.0f, 0.0f, TUI_MUTED);
+		}
+
+		if(hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
+		{
+			clicked = i;
+		}
+	}
+	if(clicked >= 0)
+	{
+		select_agent_now(app, clicked);
+		return;
+	}
+
+	// Config & Install Preview panel
+	y += list_box.height + 18.0f;
+	const Rectangle det_box = { 24.0f, y, w, 162.0f };
+	const agent_info_t *cur = app->agents + app->agent_cursor;
+	tui_box(det_box, "INSTALL & USER CONFIG", app->cfg.config_path, app->editing_model ? TUI_AMBER : TUI_BORDER, TUI_TEAL, TUI_PANEL, app->tr.font_bold);
+
+	const char *base_dst = (AGENT_CLAUDE == cur->kind) ? "CLAUDE.md" : "AGENTS.md";
+	const char *skills_dst = (AGENT_CLAUDE == cur->kind) ? ".claude/skills/<skill>/SKILL.md" : ".agents/skills/<skill>/SKILL.md";
+	const char *mcp_dst = (AGENT_CLAUDE == cur->kind) ? ".mcp.json"
+		: ((AGENT_AGY == cur->kind) ? ".agents/plugins/pnes/{plugin.json, mcp_config.json}" : ".codex/config.toml (+ -c overrides)");
+
+	char l1[160], l2[160], l3[160], l4[200];
+	snprintf(l1, sizeof(l1), "Base Instructions : .no-agent-access/BASE.md   ->  %s", base_dst);
+	snprintf(l2, sizeof(l2), "Skills & Shared   : .no-agent-access/skills/*  ->  %s", skills_dst);
+	snprintf(l3, sizeof(l3), "MCP Descriptor    : .no-agent-access/mcp/*     ->  %s", mcp_dst);
+	DrawTextEx(app->tr.font_reg, l1, (Vector2){ det_box.x + 16.0f, det_box.y + 20.0f }, 13.5f, 0.0f, TUI_TEXT);
+	DrawTextEx(app->tr.font_reg, l2, (Vector2){ det_box.x + 16.0f, det_box.y + 42.0f }, 13.5f, 0.0f, TUI_TEXT);
+	DrawTextEx(app->tr.font_reg, l3, (Vector2){ det_box.x + 16.0f, det_box.y + 64.0f }, 13.5f, 0.0f, TUI_TEXT);
+
+	// Default model row (editable with [M])
+	const float my = det_box.y + 96.0f;
+	DrawTextEx(app->tr.font_bold, "Default Model     :", (Vector2){ det_box.x + 16.0f, my + 4.0f }, 13.5f, 0.0f, app->editing_model ? TUI_AMBER : TUI_CYAN);
+	const Rectangle mbox = { det_box.x + 188.0f, my, det_box.width - 208.0f, 26.0f };
+	DrawRectangleRec(mbox, TUI_BG);
+	DrawRectangleLines((int)mbox.x, (int)mbox.y, (int)mbox.width, (int)mbox.height, app->editing_model ? TUI_AMBER : TUI_BORDER);
+	if(app->editing_model)
+	{
+		const bool blink = ((plat_get_ms() / 450) & 1) == 0;
+		snprintf(l4, sizeof(l4), "%s%s  (Enter save, Esc cancel, empty = agent default)", app->model_buf, blink ? "_" : "");
+		DrawTextEx(app->tr.font_bold, l4, (Vector2){ mbox.x + 8.0f, mbox.y + 5.0f }, 13.5f, 0.0f, TUI_AMBER);
+	}
+	else
+	{
+		snprintf(l4, sizeof(l4), "%s", app->cfg.default_model[0] ? app->cfg.default_model : "(agent default - press [M] to set)");
+		DrawTextEx(app->tr.font_reg, l4, (Vector2){ mbox.x + 8.0f, mbox.y + 5.0f }, 13.5f, 0.0f, app->cfg.default_model[0] ? TUI_BRIGHT : TUI_MUTED);
+	}
+	if(app->cfg.last_dir[0])
+	{
+		char ld[300];
+		snprintf(ld, sizeof(ld), "Last Directory    : %.240s", app->cfg.last_dir);
+		DrawTextEx(app->tr.font_reg, ld, (Vector2){ det_box.x + 16.0f, det_box.y + 132.0f }, 13.0f, 0.0f, TUI_MUTED);
+	}
+
+	const float ay = y + det_box.height + 16.0f;
+	if(tui_action((Rectangle){ 24.0f, ay, 175.0f, 34.0f }, "R", "Rescan PATH", app->tr.font_reg, app->tr.font_bold, TUI_CYAN, false, !app->editing_model))
+	{
+		agent_detect_all(app->agents);
+	}
+	if(tui_action((Rectangle){ 212.0f, ay, 185.0f, 34.0f }, "M", "Default Model", app->tr.font_reg, app->tr.font_bold, TUI_AMBER, app->editing_model, !app->editing_model))
+	{
+		app->editing_model = true;
+		snprintf(app->model_buf, sizeof(app->model_buf), "%s", app->cfg.default_model);
+		app->model_len = (int)strlen(app->model_buf);
+		while(GetCharPressed())
+		{
+		}
+	}
+	if(tui_action((Rectangle){ 410.0f, ay, 240.0f, 34.0f }, "Enter", "Install & Continue", app->tr.font_reg, app->tr.font_bold, TUI_GREEN, true, cur->found && !app->editing_model))
+	{
+		select_agent_now(app, app->agent_cursor);
+		return;
+	}
+
+	static const tui_hint_t hints[] = {
+		{ "Up/Down", "Navigate" },
+		{ "Enter", "Install & Continue" },
+		{ "1-3", "Quick Pick" },
+		{ "M", "Default Model" },
+		{ "R", "Rescan PATH" }
+	};
+	tui_footer(hints, 5, app->tr.font_reg, app->tr.font_bold);
+}
+
+static void launch_mode(app_state_t *app, int idx)
+{
+	app->workflow = (0 == idx) ? WORKFLOW_SEARCH : WORKFLOW_IMPROVE;
+	app->goal[0] = 0;
+	app->goal_len = 0;
+	app->banner_err[0] = 0;
+	ui_picker_open(&app->picker, picker_start_dir(app));
+	app->screen = SCREEN_PICK_ROM;
+}
+
+static void screen_mode(app_state_t *app)
+{
+	draw_tui_topbar(app, "/ select-workflow");
+	float y = draw_ascii_banner(app, 44.0f);
+	y = draw_error_box(app, y);
+
+	if(IsKeyPressed(KEY_DOWN) || IsKeyPressed(KEY_J) || IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_K))
+	{
+		app->mode_cursor ^= 1;
+	}
+	else if(IsKeyPressed(KEY_ONE)) { launch_mode(app, 0); return; }
+	else if(IsKeyPressed(KEY_TWO)) { launch_mode(app, 1); return; }
+	else if(IsKeyPressed(KEY_ENTER)) { launch_mode(app, app->mode_cursor); return; }
+	else if(IsKeyPressed(KEY_ESCAPE)) { app->banner_err[0] = 0; app->screen = SCREEN_AGENT; return; }
+
+	const float w = (float)GetScreenWidth() - 48.0f;
+	const Rectangle menu_box = { 24.0f, y, w, 170.0f };
+	tui_box(menu_box, "CHOOSE WORKFLOW", "select a task", TUI_BORDER_HI, TUI_CYAN, TUI_PANEL, app->tr.font_bold);
+
+	static const struct { const char *title; const char *skill; const char *summary; Color accent; } modes[2] = {
+		{ "Search for Glitches & Strategies", "/pnes-search", "Play in the embedded NES emulator, drop bookmarks (B), then let the AI search every spot.", TUI_CYAN },
+		{ "Improve a TAS Movie", "/pnes-improve-tas", "Pick a ROM + FM2/BK2 replay; the AI maps the game, triages segments, and finds frame saves.", TUI_GREEN }
+	};
+
+	const Vector2 mp = GetMousePosition();
+	const bool mmoved = tui_mouse_moved();
+	int clicked = -1;
+	for(int i = 0; i < 2; ++i)
+	{
+		const Rectangle row = { menu_box.x + 12.0f, menu_box.y + 22.0f + ((float)i * 68.0f), menu_box.width - 24.0f, 58.0f };
+		const bool hov = CheckCollisionPointRec(mp, row);
+		if(hov && (mmoved || IsMouseButtonPressed(MOUSE_BUTTON_LEFT)))
+		{
+			app->mode_cursor = i;
+		}
+		const bool sel = (i == app->mode_cursor);
+
+		DrawRectangleRec(row, sel ? TUI_SEL_BG : (hov ? TUI_HOV_BG : TUI_BG));
+		DrawRectangleLines((int)row.x, (int)row.y, (int)row.width, (int)row.height, sel ? modes[i].accent : TUI_BORDER);
+
+		char head[96];
+		snprintf(head, sizeof(head), "%s [%d] %s", sel ? ">" : " ", i + 1, modes[i].title);
+		DrawTextEx(app->tr.font_bold, head, (Vector2){ row.x + 12.0f, row.y + 10.0f }, 15.0f, 0.0f, sel ? TUI_BRIGHT : TUI_TEXT);
+		tui_badge(row.x + row.width - 172.0f, row.y + 8.0f, modes[i].skill, TUI_BAR_BG, modes[i].accent, app->tr.font_bold);
+		DrawTextEx(app->tr.font_reg, modes[i].summary, (Vector2){ row.x + 30.0f, row.y + 33.0f }, 13.0f, 0.0f, TUI_MUTED);
+
+		if(hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
+		{
+			clicked = i;
+		}
+	}
+	if(clicked >= 0)
+	{
+		launch_mode(app, clicked);
+		return;
+	}
+
+	y += menu_box.height + 16.0f;
+	if(tui_action((Rectangle){ 24.0f, y, 185.0f, 34.0f }, "Esc", "Change Agent", app->tr.font_reg, app->tr.font_bold, TUI_AMBER, false, true))
+	{
+		app->banner_err[0] = 0;
+		app->screen = SCREEN_AGENT;
+		return;
+	}
+	if(tui_action((Rectangle){ 222.0f, y, 195.0f, 34.0f }, "Enter", "Continue ->", app->tr.font_reg, app->tr.font_bold, TUI_CYAN, true, true))
+	{
+		launch_mode(app, app->mode_cursor);
+		return;
+	}
+
+	static const tui_hint_t hints[] = {
+		{ "Up/Down", "Navigate" },
+		{ "Enter", "Select Workflow" },
+		{ "1-2", "Quick Pick" },
+		{ "Esc", "Change Agent" }
+	};
+	tui_footer(hints, 4, app->tr.font_reg, app->tr.font_bold);
+}
+
+static void screen_pick_rom(app_state_t *app)
+{
+	draw_tui_topbar(app, (WORKFLOW_SEARCH == app->workflow) ? "/ search / select-rom" : "/ improve-tas / select-rom");
+	float y = draw_error_box(app, 44.0f);
+
+	const float w = (float)GetScreenWidth();
+	const float h = (float)GetScreenHeight();
+	const Rectangle picker_r = { 20.0f, y, w - 40.0f, h - y - TUI_FOOTER_H - 14.0f };
+
+	const ui_picker_result_t res = ui_picker_draw(&app->picker, picker_r, "SELECT NES ROM (.nes)", ".nes", app->tr.font_reg, app->tr.font_bold);
+	if(PICKER_BACK == res)
+	{
+		app->banner_err[0] = 0;
+		app->screen = SCREEN_MODE;
+		return;
+	}
+	if(PICKER_SELECTED == res)
+	{
+		snprintf(app->rom_path, sizeof(app->rom_path), "%s", app->picker.selected);
+		make_rel_path(app->repo_root, app->rom_path, app->rom_rel, sizeof(app->rom_rel));
+		save_parent_as_last_dir(app, app->rom_path);
+		app->banner_err[0] = 0;
+		if(WORKFLOW_SEARCH == app->workflow)
+		{
+			if(!session_rom_id(app->rom_path, app->rom_id))
+			{
+				snprintf(app->banner_err, sizeof(app->banner_err), "Unable to read ROM file: %.200s", app->rom_path);
+				return;
+			}
+			bookmarks_load(&app->bookmarks, app->save_dir, app->rom_id);
+			app->bm_cursor = 0;
+			app->bm_scroll = 0;
+			app->screen = SCREEN_BOOKMARKS;
+		}
+		else
+		{
+			ui_picker_open(&app->picker, picker_start_dir(app));
+			app->screen = SCREEN_PICK_REPLAY;
+		}
+		return;
+	}
+
+	static const tui_hint_t hints[] = {
+		{ "Type", "Search/Filter" },
+		{ "Up/Down", "Move" },
+		{ "PgUp/PgDn", "Scroll" },
+		{ "Enter", "Open/Select" },
+		{ "Bksp", "Parent Dir" },
+		{ "Esc", "Clear/Back" }
+	};
+	tui_footer(hints, 6, app->tr.font_reg, app->tr.font_bold);
+}
+
+static void screen_pick_replay(app_state_t *app)
+{
+	char crumb[256];
+	snprintf(crumb, sizeof(crumb), "/ improve-tas / %.120s / select-replay", path_basename(app->rom_path));
+	draw_tui_topbar(app, crumb);
+	float y = draw_error_box(app, 44.0f);
+
+	const float w = (float)GetScreenWidth();
+	const float h = (float)GetScreenHeight();
+	const Rectangle picker_r = { 20.0f, y, w - 40.0f, h - y - TUI_FOOTER_H - 14.0f };
+
+	const ui_picker_result_t res = ui_picker_draw(&app->picker, picker_r, "SELECT REPLAY MOVIE (.fm2 / .bk2)", ".fm2,.bk2", app->tr.font_reg, app->tr.font_bold);
+	if(PICKER_BACK == res)
+	{
+		app->banner_err[0] = 0;
+		ui_picker_open(&app->picker, picker_start_dir(app));
+		app->screen = SCREEN_PICK_ROM;
+		return;
+	}
+	if(PICKER_SELECTED == res)
+	{
+		snprintf(app->replay_path, sizeof(app->replay_path), "%s", app->picker.selected);
+		make_rel_path(app->repo_root, app->replay_path, app->replay_rel, sizeof(app->replay_rel));
+		save_parent_as_last_dir(app, app->replay_path);
+		start_workspace(app);
+		return;
+	}
+
+	static const tui_hint_t hints[] = {
+		{ "Type", "Search/Filter" },
+		{ "Up/Down", "Move" },
+		{ "PgUp/PgDn", "Scroll" },
+		{ "Enter", "Open/Select" },
+		{ "Bksp", "Parent Dir" },
+		{ "Esc", "Clear/Back" }
+	};
+	tui_footer(hints, 6, app->tr.font_reg, app->tr.font_bold);
+}
+
+static bool enter_play_mode(app_state_t *app)
+{
+	stop_emu(app);
+	session_dir = app->save_dir;
+	char err[256] = { 0 };
+	if(!emu_view_init_live(&app->emu, app->rom_path, true, NULL, -1, err, sizeof(err)))
+	{
+		snprintf(app->banner_err, sizeof(app->banner_err), "Emulator failed to load ROM: %s", err);
+		return false;
+	}
+	emu_view_set_fonts(&app->emu, app->tr.font_reg, app->tr.font_bold);
+	emu_view_init_textures(&app->emu);
+	app->emu_active = true;
+	app->banner_err[0] = 0;
+	app->screen = SCREEN_PLAY;
+	return true;
+}
+
+static void enter_goal_screen(app_state_t *app)
+{
+	app->banner_err[0] = 0;
+	while(GetCharPressed())
+	{
+	}
+	app->screen = SCREEN_GOAL;
+}
+
+static void screen_bookmarks(app_state_t *app)
+{
+	char crumb[256];
+	snprintf(crumb, sizeof(crumb), "/ search / %.140s / bookmarks", path_basename(app->rom_path));
+	draw_tui_topbar(app, crumb);
+	float y = draw_error_box(app, 44.0f);
+
+	const float w = (float)GetScreenWidth();
+	const float h = (float)GetScreenHeight();
+	const Rectangle panel = { 20.0f, y, w - 40.0f, h - y - TUI_FOOTER_H - 60.0f };
+
+	char right_t[64];
+	snprintf(right_t, sizeof(right_t), "%d bookmark%s", app->bookmarks.count, (1 == app->bookmarks.count) ? "" : "s");
+	tui_box(panel, "SAVED BOOKMARKS", right_t, TUI_BORDER_HI, TUI_CYAN, TUI_PANEL, app->tr.font_bold);
+
+	if(IsKeyPressed(KEY_ESCAPE))
+	{
+		app->banner_err[0] = 0;
+		ui_picker_open(&app->picker, picker_start_dir(app));
+		app->screen = SCREEN_PICK_ROM;
+		return;
+	}
+	if(IsKeyPressed(KEY_P))
+	{
+		enter_play_mode(app);
+		return;
+	}
+	if((IsKeyPressed(KEY_S) || IsKeyPressed(KEY_ENTER)) && (app->bookmarks.count > 0))
+	{
+		enter_goal_screen(app);
+		return;
+	}
+	if(IsKeyPressed(KEY_ENTER) && (0 == app->bookmarks.count))
+	{
+		enter_play_mode(app);
+		return;
+	}
+	if(IsKeyPressed(KEY_C) && (app->bookmarks.count > 0))
+	{
+		bookmarks_delete_all(app->save_dir, app->rom_id);
+		bookmarks_load(&app->bookmarks, app->save_dir, app->rom_id);
+		app->bm_cursor = 0;
+		app->bm_scroll = 0;
+	}
+	if(IsKeyPressed(KEY_D) && (app->bookmarks.count > 0) && (app->bm_cursor < app->bookmarks.count))
+	{
+		bookmarks_delete_id(app->save_dir, app->rom_id, app->bookmarks.items[app->bm_cursor].id);
+		bookmarks_load(&app->bookmarks, app->save_dir, app->rom_id);
+		if(app->bm_cursor >= app->bookmarks.count) app->bm_cursor = (app->bookmarks.count > 0) ? (app->bookmarks.count - 1) : 0;
+	}
+
+	const Rectangle list_r = { panel.x + 12.0f, panel.y + 42.0f, panel.width - 24.0f, panel.height - 54.0f };
+	DrawTextEx(app->tr.font_bold, "   ID    FRAME      TITLE & MESSAGE FOR AI", (Vector2){ list_r.x + 6.0f, panel.y + 20.0f }, 13.0f, 0.0f, TUI_MUTED);
+	DrawRectangleRec(list_r, TUI_BG);
+	DrawRectangleLines((int)list_r.x, (int)list_r.y, (int)list_r.width, (int)list_r.height, TUI_BORDER);
+
+	if(0 == app->bookmarks.count)
+	{
+		DrawTextEx(app->tr.font_reg,
+			"  No bookmarks yet for this ROM.\n\n  Press [P] or [Enter] to launch the embedded emulator, play to the spots\n  you want to investigate, and press [B] to drop a bookmark (Title + Message for AI).",
+			(Vector2){ list_r.x + 14.0f, list_r.y + 20.0f }, 14.0f, 0.0f, TUI_MUTED);
+	}
+	else
+	{
+		const float row_h = 44.0f;
+		int vis = (int)(list_r.height / row_h);
+		if(vis < 1) vis = 1;
+
+		if(tui_key_repeat(KEY_DOWN, &app->nav_repeat_ms) && ((app->bm_cursor + 1) < app->bookmarks.count))
+		{
+			++app->bm_cursor;
+		}
+		else if(tui_key_repeat(KEY_UP, &app->nav_repeat_ms) && (app->bm_cursor > 0))
+		{
+			--app->bm_cursor;
+		}
+		if(CheckCollisionPointRec(GetMousePosition(), list_r))
+		{
+			const float wh = GetMouseWheelMove();
+			if(0.0f != wh) app->bm_scroll -= (wh > 0.0f) ? 2 : -2;
+		}
+		if(app->bm_cursor < app->bm_scroll) app->bm_scroll = app->bm_cursor;
+		if(app->bm_cursor >= (app->bm_scroll + vis)) app->bm_scroll = app->bm_cursor - vis + 1;
+		const int max_sc = (app->bookmarks.count > vis) ? (app->bookmarks.count - vis) : 0;
+		if(app->bm_scroll > max_sc) app->bm_scroll = max_sc;
+		if(app->bm_scroll < 0) app->bm_scroll = 0;
+
+		BeginScissorMode((int)list_r.x + 1, (int)list_r.y + 1, (int)list_r.width - 2, (int)list_r.height - 2);
+		const Vector2 mp = GetMousePosition();
+		const bool mmoved = tui_mouse_moved();
+		int del_id = -1;
+		for(int i = app->bm_scroll; (i < app->bookmarks.count) && ((i - app->bm_scroll) < vis); ++i)
+		{
+			const studio_bookmark_t *bm = app->bookmarks.items + i;
+			const Rectangle row = { list_r.x + 2.0f, list_r.y + 2.0f + ((float)(i - app->bm_scroll) * row_h), list_r.width - 4.0f, row_h - 2.0f };
+			const bool hov = CheckCollisionPointRec(mp, row);
+			if(hov && (mmoved || IsMouseButtonPressed(MOUSE_BUTTON_LEFT)))
+			{
+				app->bm_cursor = i;
+			}
+			const bool sel = (i == app->bm_cursor);
+			DrawRectangleRec(row, sel ? TUI_SEL_BG : ((0 == (i & 1)) ? TUI_PANEL : TUI_BG));
+
+			char desc[256];
+			snprintf(desc, sizeof(desc), "%s #%-4d %-9u  %s  [%s]",
+				sel ? ">" : " ", bm->id, bm->frame, bm->text[0] ? bm->text : "(untitled)", bm->time);
+			DrawTextEx(sel ? app->tr.font_bold : app->tr.font_reg, desc, (Vector2){ row.x + 6.0f, row.y + 4.0f }, 13.5f, 0.0f, sel ? TUI_BRIGHT : TUI_TEXT);
+
+			char sub[300];
+			snprintf(sub, sizeof(sub), "                   AI: %s", bm->note[0] ? bm->note : "(no per-bookmark message)");
+			DrawTextEx(app->tr.font_reg, sub, (Vector2){ row.x + 6.0f, row.y + 22.0f }, 12.5f, 0.0f, bm->note[0] ? TUI_TEAL : TUI_MUTED);
+
+			const Rectangle xbtn = { row.x + row.width - 80.0f, row.y + 8.0f, 72.0f, 26.0f };
+			if(tui_action(xbtn, "D", "Del", app->tr.font_reg, app->tr.font_bold, TUI_RED, false, true))
+			{
+				del_id = bm->id;
+			}
+		}
+		EndScissorMode();
+		if(del_id >= 0)
+		{
+			bookmarks_delete_id(app->save_dir, app->rom_id, del_id);
+			bookmarks_load(&app->bookmarks, app->save_dir, app->rom_id);
+			if(app->bm_cursor >= app->bookmarks.count) app->bm_cursor = (app->bookmarks.count > 0) ? (app->bookmarks.count - 1) : 0;
+		}
+	}
+
+	const float by = h - TUI_FOOTER_H - 48.0f;
+	if(tui_action((Rectangle){ 20.0f, by, 162.0f, 36.0f }, "Esc", "Change ROM", app->tr.font_reg, app->tr.font_bold, TUI_AMBER, false, true))
+	{
+		app->banner_err[0] = 0;
+		ui_picker_open(&app->picker, picker_start_dir(app));
+		app->screen = SCREEN_PICK_ROM;
+		return;
+	}
+	if(app->bookmarks.count > 0)
+	{
+		if(tui_action((Rectangle){ 194.0f, by, 140.0f, 36.0f }, "C", "Clear All", app->tr.font_reg, app->tr.font_bold, TUI_RED, false, true))
+		{
+			bookmarks_delete_all(app->save_dir, app->rom_id);
+			bookmarks_load(&app->bookmarks, app->save_dir, app->rom_id);
+			app->bm_cursor = 0;
+		}
+	}
+	if(tui_action((Rectangle){ w - 472.0f, by, 224.0f, 36.0f }, "P", "Play & Add Bookmarks", app->tr.font_reg, app->tr.font_bold, TUI_CYAN, 0 == app->bookmarks.count, true))
+	{
+		enter_play_mode(app);
+		return;
+	}
+	if(tui_action((Rectangle){ w - 236.0f, by, 216.0f, 36.0f }, "S", "Set Goal & Search ->", app->tr.font_reg, app->tr.font_bold, TUI_GREEN, app->bookmarks.count > 0, app->bookmarks.count > 0))
+	{
+		enter_goal_screen(app);
+		return;
+	}
+
+	static const tui_hint_t hints[] = {
+		{ "P", "Play & Add Bookmarks" },
+		{ "S/Enter", "Set Goal & Search" },
+		{ "D", "Delete" },
+		{ "C", "Clear All" },
+		{ "Esc", "Change ROM" }
+	};
+	tui_footer(hints, 5, app->tr.font_reg, app->tr.font_bold);
+}
+
+static void screen_play(app_state_t *app)
+{
+	const float w = (float)GetScreenWidth();
+	const float h = (float)GetScreenHeight();
+	const float side_w = (w * 0.31f > 356.0f) ? 356.0f : (w * 0.31f);
+	const Rectangle emu_r = { 0.0f, 0.0f, w - side_w, h };
+	const Rectangle side_r = { w - side_w, 0.0f, side_w, h };
+
+	emu_view_update(&app->emu, true, false);
+	if(app->emu.last_bookmark_id > 0)
+	{
+		bookmarks_load(&app->bookmarks, app->save_dir, app->rom_id);
+	}
+
+	DrawRectangleRec(emu_r, BLACK);
+	emu_view_draw(&app->emu, emu_r, true);
+
+	DrawRectangleRec(side_r, TUI_BG);
+	DrawLine((int)side_r.x, 0, (int)side_r.x, (int)h, TUI_BORDER_HI);
+
+	float y = 16.0f;
+	const float px = side_r.x + 14.0f;
+	const float pw = side_r.width - 28.0f;
+
+	tui_badge(px, y, "PLAY SETUP", TUI_CYAN, TUI_BAR_BG, app->tr.font_bold);
+	DrawTextEx(app->tr.font_bold, path_basename(app->rom_path), (Vector2){ px + 102.0f, y + 3.0f }, 13.5f, 0.0f, TUI_TEXT);
+	y += 34.0f;
+
+	const Rectangle ctrl_r = { px, y, pw, 244.0f };
+	tui_box(ctrl_r, "CONTROLS", "interpreter", TUI_BORDER, TUI_TEAL, TUI_PANEL, app->tr.font_bold);
+	static const char *const help[] = {
+		"Arrows     D-pad",
+		"X / Z      A / B",
+		"S / A      Start / Select",
+		"Space      Pause / Resume",
+		".  (dot)   Step 1 frame (paused)",
+		",  (comma) Rewind (Shift = 1 sec)",
+		"F (hold)   Fast forward",
+		"F1 - F10   Load (Shift+F1..10 Save)",
+		"B          Bookmark (Tab switches)",
+		"F11        Done -> Set Search Goal",
+		"F12        Return to Bookmarks"
+	};
+	float hy = y + 18.0f;
+	for(size_t i = 0; i < (sizeof(help) / sizeof(help[0])); ++i)
+	{
+		const bool is_hi = (i >= 8);
+		const Color col = (8 == i) ? TUI_AMBER : ((9 == i) ? TUI_GREEN : ((10 == i) ? TUI_CYAN : TUI_TEXT));
+		DrawTextEx(is_hi ? app->tr.font_bold : app->tr.font_reg, help[i], (Vector2){ px + 12.0f, hy }, 12.5f, 0.0f, col);
+		hy += 19.5f;
+	}
+	y += ctrl_r.height + 16.0f;
+
+	char bm_cnt[32];
+	snprintf(bm_cnt, sizeof(bm_cnt), "%d saved", app->bookmarks.count);
+	const float list_h = (h - 108.0f) - y;
+	const Rectangle bm_r = { px, y, pw, (list_h > 64.0f) ? list_h : 64.0f };
+	tui_box(bm_r, "BOOKMARKS", bm_cnt, TUI_BORDER, TUI_AMBER, TUI_PANEL, app->tr.font_bold);
+
+	BeginScissorMode((int)bm_r.x + 2, (int)bm_r.y + 14, (int)bm_r.width - 4, (int)bm_r.height - 18);
+	if(0 == app->bookmarks.count)
+	{
+		DrawTextEx(app->tr.font_reg, "Press [B] while playing to mark\nspots (Title + Message for AI).", (Vector2){ bm_r.x + 12.0f, bm_r.y + 20.0f }, 13.0f, 0.0f, TUI_MUTED);
+	}
+	else
+	{
+		float by = bm_r.y + 18.0f;
+		for(int i = app->bookmarks.count - 1; (i >= 0) && (by < (bm_r.y + bm_r.height - 16.0f)); --i)
+		{
+			const studio_bookmark_t *bm = app->bookmarks.items + i;
+			char line[200];
+			snprintf(line, sizeof(line), "#%-2d f%-6u %s", bm->id, bm->frame, bm->text[0] ? bm->text : "(untitled)");
+			DrawTextEx(app->tr.font_bold, line, (Vector2){ bm_r.x + 10.0f, by }, 12.5f, 0.0f, TUI_GREEN);
+			by += 17.0f;
+			if(bm->note[0] && (by < (bm_r.y + bm_r.height - 16.0f)))
+			{
+				char sub[220];
+				snprintf(sub, sizeof(sub), "    %s", bm->note);
+				DrawTextEx(app->tr.font_reg, sub, (Vector2){ bm_r.x + 10.0f, by }, 12.0f, 0.0f, TUI_TEAL);
+				by += 17.0f;
+			}
+			by += 4.0f;
+		}
+	}
+	EndScissorMode();
+
+	const bool can_act = !app->emu.naming;
+	const bool do_done = can_act && (IsKeyPressed(KEY_F11)
+		|| tui_action((Rectangle){ px, h - 94.0f, pw, 38.0f }, "F11", "Done -> Set Goal", app->tr.font_reg, app->tr.font_bold, TUI_GREEN, true, true));
+	const bool do_back = !do_done && can_act && (IsKeyPressed(KEY_F12)
+		|| tui_action((Rectangle){ px, h - 48.0f, pw, 32.0f }, "F12", "Return to Bookmarks", app->tr.font_reg, app->tr.font_bold, TUI_AMBER, false, true));
+
+	if(!can_act)
+	{
+		tui_action((Rectangle){ px, h - 94.0f, pw, 38.0f }, "F11", "Done -> Set Goal", app->tr.font_reg, app->tr.font_bold, TUI_GREEN, false, false);
+		tui_action((Rectangle){ px, h - 48.0f, pw, 32.0f }, "F12", "Return to Bookmarks", app->tr.font_reg, app->tr.font_bold, TUI_AMBER, false, false);
+	}
+
+	if(do_done)
+	{
+		stop_emu(app);
+		bookmarks_load(&app->bookmarks, app->save_dir, app->rom_id);
+		if(0 == app->bookmarks.count)
+		{
+			snprintf(app->banner_err, sizeof(app->banner_err),
+				"No bookmarks found for %.120s. Press B while playing to add at least one bookmark before searching.",
+				path_basename(app->rom_path));
+			app->screen = SCREEN_MODE;
+		}
+		else
+		{
+			enter_goal_screen(app);
+		}
+		return;
+	}
+
+	if(do_back)
+	{
+		stop_emu(app);
+		bookmarks_load(&app->bookmarks, app->save_dir, app->rom_id);
+		app->screen = SCREEN_BOOKMARKS;
+		return;
+	}
+}
+
+static void draw_wrapped_text(Font font, const char *text, Rectangle box, float font_size, Color col, bool show_caret)
+{
+	const float line_h = font_size * 1.35f;
+	const float max_w = box.width - 20.0f;
+	float x = box.x + 10.0f;
+	float y = box.y + 10.0f;
+	const float max_y = box.y + box.height - line_h;
+
+	BeginScissorMode((int)box.x + 2, (int)box.y + 2, (int)box.width - 4, (int)box.height - 4);
+	char ch_s[2] = { 0, 0 };
+	for(const char *p = text; *p && (y <= max_y); ++p)
+	{
+		if('\n' == *p)
+		{
+			x = box.x + 10.0f;
+			y += line_h;
+			continue;
+		}
+		ch_s[0] = *p;
+		const Vector2 sz = MeasureTextEx(font, ch_s, font_size, 0.0f);
+		if((x + sz.x) > (box.x + 10.0f + max_w))
+		{
+			x = box.x + 10.0f;
+			y += line_h;
+			if(y > max_y) break;
+		}
+		DrawTextEx(font, ch_s, (Vector2){ x, y }, font_size, 0.0f, col);
+		x += sz.x;
+	}
+	if(show_caret && (y <= max_y))
+	{
+		DrawRectangle((int)x, (int)y, 2, (int)font_size, TUI_CYAN);
+	}
+	EndScissorMode();
+}
+
+static void screen_goal(app_state_t *app)
+{
+	char crumb[256];
+	snprintf(crumb, sizeof(crumb), "/ search / %.120s / goal", path_basename(app->rom_path));
+	draw_tui_topbar(app, crumb);
+	float y = draw_error_box(app, 44.0f);
+
+	const float w = (float)GetScreenWidth();
+	const float h = (float)GetScreenHeight();
+
+	const bool ctrl = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
+	const bool shift = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+	if(ctrl && IsKeyPressed(KEY_V))
+	{
+		const char *clip = GetClipboardText();
+		if(clip)
+		{
+			for(const char *p = clip; *p && (app->goal_len < ((int)sizeof(app->goal) - 1)); ++p)
+			{
+				const unsigned char c = (unsigned char)*p;
+				if(('\n' == c) || ((c >= 0x20) && (c < 0x7F)))
+				{
+					app->goal[app->goal_len++] = (char)c;
+					app->goal[app->goal_len] = 0;
+				}
+			}
+		}
+	}
+	for(int ch = GetCharPressed(); ch; ch = GetCharPressed())
+	{
+		if(!ctrl && (ch >= 0x20) && (ch < 0x7F) && (app->goal_len < ((int)sizeof(app->goal) - 1)))
+		{
+			app->goal[app->goal_len++] = (char)ch;
+			app->goal[app->goal_len] = 0;
+		}
+	}
+	if(tui_key_repeat(KEY_BACKSPACE, &app->goal_bs_ms) && (app->goal_len > 0))
+	{
+		app->goal[--app->goal_len] = 0;
+	}
+	if(shift && IsKeyPressed(KEY_ENTER) && (app->goal_len < ((int)sizeof(app->goal) - 1)))
+	{
+		app->goal[app->goal_len++] = '\n';
+		app->goal[app->goal_len] = 0;
+	}
+	if(IsKeyPressed(KEY_ESCAPE))
+	{
+		app->screen = SCREEN_BOOKMARKS;
+		return;
+	}
+	if(!shift && IsKeyPressed(KEY_ENTER))
+	{
+		start_workspace(app);
+		return;
+	}
+
+	const float sum_h = 160.0f;
+	const Rectangle sum_r = { 20.0f, y, w - 40.0f, sum_h };
+	char bm_tag[64];
+	snprintf(bm_tag, sizeof(bm_tag), "%d bookmark%s ready", app->bookmarks.count, (1 == app->bookmarks.count) ? "" : "s");
+	tui_box(sum_r, "BOOKMARKS TO SEARCH", bm_tag, TUI_BORDER, TUI_AMBER, TUI_PANEL, app->tr.font_bold);
+
+	BeginScissorMode((int)sum_r.x + 4, (int)sum_r.y + 16, (int)sum_r.width - 8, (int)sum_r.height - 22);
+	float sy = sum_r.y + 18.0f;
+	for(int i = 0; (i < app->bookmarks.count) && (sy < (sum_r.y + sum_r.height - 16.0f)); ++i)
+	{
+		const studio_bookmark_t *bm = app->bookmarks.items + i;
+		char line[400];
+		if(bm->note[0])
+		{
+			snprintf(line, sizeof(line), "  #%-2d  frame %-7u  %-24s  |  AI: %s", bm->id, bm->frame, bm->text[0] ? bm->text : "(untitled)", bm->note);
+		}
+		else
+		{
+			snprintf(line, sizeof(line), "  #%-2d  frame %-7u  %s", bm->id, bm->frame, bm->text[0] ? bm->text : "(untitled)");
+		}
+		DrawTextEx(app->tr.font_reg, line, (Vector2){ sum_r.x + 8.0f, sy }, 13.0f, 0.0f, TUI_TEXT);
+		sy += 21.0f;
+	}
+	EndScissorMode();
+
+	y += sum_h + 20.0f;
+
+	const float goal_h = (h - TUI_FOOTER_H - 64.0f) - y;
+	const Rectangle goal_r = { 20.0f, y, w - 40.0f, (goal_h > 120.0f) ? goal_h : 120.0f };
+	char len_tag[32];
+	snprintf(len_tag, sizeof(len_tag), "%d/%d chars", app->goal_len, (int)sizeof(app->goal) - 1);
+	tui_box(goal_r, "GOAL / INSTRUCTIONS FOR AI", len_tag, TUI_BORDER_HI, TUI_CYAN, TUI_PANEL, app->tr.font_bold);
+
+	DrawTextEx(app->tr.font_reg, "Describe what you want the AI to look for across these bookmarks (clips, skips, faster inputs, constraints):",
+		(Vector2){ goal_r.x + 14.0f, goal_r.y + 18.0f }, 13.5f, 0.0f, TUI_MUTED);
+
+	const Rectangle edit_r = { goal_r.x + 14.0f, goal_r.y + 44.0f, goal_r.width - 28.0f, goal_r.height - 58.0f };
+	DrawRectangleRec(edit_r, TUI_BG);
+	DrawRectangleLines((int)edit_r.x, (int)edit_r.y, (int)edit_r.width, (int)edit_r.height, TUI_CYAN);
+
+	const bool blink = ((plat_get_ms() / 500) & 1) == 0;
+	if(app->goal_len > 0)
+	{
+		draw_wrapped_text(app->tr.font_reg, app->goal, edit_r, 15.0f, TUI_BRIGHT, blink);
+	}
+	else
+	{
+		draw_wrapped_text(app->tr.font_reg,
+			"e.g. Look for a wall clip into the pipe at bookmark #1 without dying, or check if we can save frames entering the door at bookmark #2...",
+			edit_r, 14.5f, TUI_MUTED, false);
+		if(blink)
+		{
+			DrawRectangle((int)(edit_r.x + 10.0f), (int)(edit_r.y + 10.0f), 2, 15, TUI_CYAN);
+		}
+	}
+
+	const float by = h - TUI_FOOTER_H - 48.0f;
+	if(tui_action((Rectangle){ 20.0f, by, 210.0f, 36.0f }, "Esc", "Back to Bookmarks", app->tr.font_reg, app->tr.font_bold, TUI_AMBER, false, true))
+	{
+		app->screen = SCREEN_BOOKMARKS;
+		return;
+	}
+	if(tui_action((Rectangle){ w - 260.0f, by, 240.0f, 36.0f }, "Enter", "Launch AI Search ->", app->tr.font_reg, app->tr.font_bold, TUI_GREEN, true, true))
+	{
+		start_workspace(app);
+		return;
+	}
+
+	static const tui_hint_t hints[] = {
+		{ "Enter", "Launch AI Search" },
+		{ "Shift+Enter", "New Line" },
+		{ "Ctrl+V", "Paste" },
+		{ "Esc", "Back to Bookmarks" }
+	};
+	tui_footer(hints, 4, app->tr.font_reg, app->tr.font_bold);
+}
+
+static void screen_workspace(app_state_t *app)
+{
+	const float w = (float)GetScreenWidth();
+	const float h = (float)GetScreenHeight();
+	const float bar_h = 30.0f;
+	const Rectangle body_r = { 0.0f, bar_h, w, h - bar_h };
+
+	// Poll PTY output continuously regardless of active tab & stream to chat logs
+	if(app->pty)
+	{
+		u8 buf[8192];
+		for(int iter = 0; iter < 8; ++iter)
+		{
+			const int n = plat_pty_read(app->pty, buf, (int)sizeof(buf));
+			if(n > 0)
+			{
+				term_feed(&app->term, buf, (size_t)n);
+				chat_log_output(app, buf, n);
+			}
+			else
+			{
+				break;
+			}
+		}
+		app->pty_alive = plat_pty_alive(app->pty, &app->pty_exit_code);
+	}
+
+	if(app->term_ready)
+	{
+		int cols = 0, rows = 0;
+		term_renderer_grid_size(&app->tr, body_r, &cols, &rows);
+		if((cols != app->term.cols) || (rows != app->term.rows))
+		{
+			term_resize(&app->term, cols, rows);
+			if(app->pty)
+			{
+				plat_pty_resize(app->pty, cols, rows);
+			}
+		}
+	}
+
+	// Poll Activity/Findings and Stats continuously
+	activity_view_poll(&app->activity);
+	stats_view_poll(&app->stats);
+
+	// Non-conflicting tab shortcuts: Alt+1 / Alt+2 / Alt+3
+	const bool alt = IsKeyDown(KEY_LEFT_ALT) || IsKeyDown(KEY_RIGHT_ALT);
+	bool switched_tab = false;
+	if(!app->confirm_new_session)
+	{
+		if(alt && IsKeyPressed(KEY_ONE)) { app->tab = TAB_ACTIVITY; switched_tab = true; }
+		else if(alt && IsKeyPressed(KEY_TWO)) { app->tab = TAB_RESEARCH; switched_tab = true; }
+		else if(alt && IsKeyPressed(KEY_THREE)) { app->tab = TAB_STATS; switched_tab = true; }
+	}
+
+	// Top TUI tab bar: [Activity (Alt+1)] [TAS Research (Alt+2)] [Stats (Alt+3)]
+	DrawRectangle(0, 0, (int)w, (int)bar_h, TUI_BAR_BG);
+	tui_hline(0.0f, bar_h, w, TUI_BORDER);
+	tui_badge(6.0f, 5.0f, "PNES", TUI_CYAN, TUI_BAR_BG, app->tr.font_bold);
+
+	float tx = 62.0f;
+
+	// Tab 1: Activity (Alt+1)
+	{
+		char badge[48];
+		bool done = false;
+		activity_data_badge(&app->activity.data, badge, sizeof(badge), &done);
+		const float tw = badge[0] ? 236.0f : 160.0f;
+		const Rectangle tr = { tx, 3.0f, tw, bar_h - 4.0f };
+		const bool active = (TAB_ACTIVITY == app->tab);
+		const bool hov = !app->confirm_new_session && CheckCollisionPointRec(GetMousePosition(), tr);
+		DrawRectangleRec(tr, active ? TUI_SEL_BG : (hov ? TUI_HOV_BG : TUI_BAR_BG));
+		if(active) DrawRectangle((int)tr.x, (int)(bar_h - 2.0f), (int)tr.width, 2, done ? TUI_GREEN : TUI_AMBER);
+		DrawTextEx(app->tr.font_bold, "Activity", (Vector2){ tr.x + 10.0f, tr.y + 6.0f }, 13.5f, 0.0f, active ? (done ? TUI_GREEN : TUI_AMBER) : TUI_MUTED);
+		DrawTextEx(app->tr.font_reg, "(Alt+1)", (Vector2){ tr.x + 82.0f, tr.y + 6.0f }, 12.5f, 0.0f, TUI_MUTED);
+		if(badge[0])
+		{
+			tui_badge(tr.x + 148.0f, tr.y + 3.0f, badge,
+				done ? (Color){ 18, 62, 46, 255 } : TUI_PANEL,
+				done ? TUI_GREEN : TUI_AMBER, app->tr.font_bold);
+		}
+		if(hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
+		{
+			app->tab = TAB_ACTIVITY;
+			switched_tab = true;
+		}
+		tx += tw + 6.0f;
+	}
+
+	// Tab 2: TAS Research (Alt+2)
+	{
+		const float tw = 192.0f;
+		const Rectangle tr = { tx, 3.0f, tw, bar_h - 4.0f };
+		const bool active = (TAB_RESEARCH == app->tab);
+		const bool hov = !app->confirm_new_session && CheckCollisionPointRec(GetMousePosition(), tr);
+		DrawRectangleRec(tr, active ? TUI_SEL_BG : (hov ? TUI_HOV_BG : TUI_BAR_BG));
+		if(active) DrawRectangle((int)tr.x, (int)(bar_h - 2.0f), (int)tr.width, 2, TUI_CYAN);
+		DrawTextEx(app->tr.font_bold, "TAS Research", (Vector2){ tr.x + 10.0f, tr.y + 6.0f }, 13.5f, 0.0f, active ? TUI_CYAN : TUI_MUTED);
+		DrawTextEx(app->tr.font_reg, "(Alt+2)", (Vector2){ tr.x + 118.0f, tr.y + 6.0f }, 12.5f, 0.0f, TUI_MUTED);
+		if(hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
+		{
+			app->tab = TAB_RESEARCH;
+			switched_tab = true;
+		}
+		tx += tw + 6.0f;
+	}
+
+	// Tab 3: Stats (Alt+3) + live frame badge
+	{
+		char badge[48];
+		bool running = false;
+		stats_view_badge(&app->stats, badge, sizeof(badge), &running);
+		const float tw = badge[0] ? 222.0f : 148.0f;
+		const Rectangle tr = { tx, 3.0f, tw, bar_h - 4.0f };
+		const bool active = (TAB_STATS == app->tab);
+		const bool hov = !app->confirm_new_session && CheckCollisionPointRec(GetMousePosition(), tr);
+		DrawRectangleRec(tr, active ? TUI_SEL_BG : (hov ? TUI_HOV_BG : TUI_BAR_BG));
+		if(active) DrawRectangle((int)tr.x, (int)(bar_h - 2.0f), (int)tr.width, 2, TUI_GREEN);
+		DrawTextEx(app->tr.font_bold, "Stats", (Vector2){ tr.x + 12.0f, tr.y + 6.0f }, 13.5f, 0.0f, active ? TUI_GREEN : TUI_MUTED);
+		DrawTextEx(app->tr.font_reg, "(Alt+3)", (Vector2){ tr.x + 62.0f, tr.y + 6.0f }, 12.5f, 0.0f, TUI_MUTED);
+		if(badge[0])
+		{
+			tui_badge(tr.x + 132.0f, tr.y + 3.0f, badge,
+				running ? (Color){ 18, 62, 46, 255 } : TUI_PANEL,
+				running ? TUI_GREEN : TUI_AMBER, app->tr.font_bold);
+		}
+		if(hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
+		{
+			app->tab = TAB_STATS;
+			switched_tab = true;
+		}
+	}
+
+	// Right side: Agent | ROM | [New Session]
+	if(tui_action((Rectangle){ w - 134.0f, 3.0f, 128.0f, bar_h - 6.0f }, NULL, "New Session", app->tr.font_reg, app->tr.font_bold, TUI_AMBER, false, !app->confirm_new_session))
+	{
+		app->confirm_new_session = true;
+		while(GetCharPressed())
+		{
+		}
+	}
+	{
+		char meta[256];
+		snprintf(meta, sizeof(meta), "%.48s  |  %.140s", app->agents[app->selected_agent].display_name, path_basename(app->rom_path));
+		const Vector2 sz = MeasureTextEx(app->tr.font_reg, meta, 13.0f, 0.0f);
+		if((w - 148.0f - sz.x) > (tx + 230.0f))
+		{
+			DrawTextEx(app->tr.font_reg, meta, (Vector2){ w - 148.0f - sz.x, 8.0f }, 13.0f, 0.0f, TUI_MUTED);
+		}
+	}
+
+	// Active tab body
+	if(TAB_ACTIVITY == app->tab)
+	{
+		while(GetCharPressed())
+		{
+		}
+		activity_view_draw(&app->activity, body_r, app->rom_path, app->chat_log_path, app->stats.stats_path, app->tr.font_reg, app->tr.font_bold);
+	}
+	else if(TAB_RESEARCH == app->tab)
+	{
+		if(!switched_tab && !app->confirm_new_session)
+		{
+			term_renderer_input(&app->tr, &app->term, app->pty_alive ? pty_write_logged : NULL, app, body_r, true);
+		}
+		else
+		{
+			while(GetCharPressed())
+			{
+			}
+		}
+		term_renderer_draw(&app->tr, &app->term, body_r, !app->confirm_new_session, app->pty_alive, app->pty_exit_code);
+	}
+	else
+	{
+		while(GetCharPressed())
+		{
+		}
+		stats_view_draw(&app->stats, body_r, app->tr.font_reg, app->tr.font_bold);
+	}
+
+	// Confirmation modal before killing the running session
+	if(app->confirm_new_session)
+	{
+		DrawRectangle(0, 0, (int)w, (int)h, (Color){ 6, 8, 12, 190 });
+		const float mw = 540.0f, mh = 166.0f;
+		const Rectangle mr = { (w - mw) * 0.5f, (h - mh) * 0.5f, mw, mh };
+		tui_box(mr, "QUIT CURRENT SESSION?", "confirm", TUI_RED, TUI_RED, TUI_PANEL, app->tr.font_bold);
+
+		DrawTextEx(app->tr.font_bold, "Terminate the active AI session and start a new one?", (Vector2){ mr.x + 20.0f, mr.y + 30.0f }, 14.5f, 0.0f, TUI_BRIGHT);
+		DrawTextEx(app->tr.font_reg, "The running agent process in this terminal will be closed.", (Vector2){ mr.x + 20.0f, mr.y + 56.0f }, 13.5f, 0.0f, TUI_MUTED);
+
+		const bool do_quit = IsKeyPressed(KEY_Y) || IsKeyPressed(KEY_ENTER)
+			|| tui_action((Rectangle){ mr.x + 20.0f, mr.y + mh - 52.0f, 236.0f, 36.0f }, "Y/Enter", "Quit Session", app->tr.font_reg, app->tr.font_bold, TUI_RED, true, true);
+		const bool do_cancel = !do_quit && (IsKeyPressed(KEY_N) || IsKeyPressed(KEY_ESCAPE)
+			|| tui_action((Rectangle){ mr.x + mw - 236.0f, mr.y + mh - 52.0f, 216.0f, 36.0f }, "N/Esc", "Keep Running", app->tr.font_reg, app->tr.font_bold, TUI_CYAN, false, true));
+
+		if(do_quit)
+		{
+			app->confirm_new_session = false;
+			stop_workspace(app);
+			app->banner_err[0] = 0;
+			app->screen = SCREEN_MODE;
+			return;
+		}
+		if(do_cancel)
+		{
+			app->confirm_new_session = false;
+			while(GetCharPressed())
+			{
+			}
+		}
+	}
+}
+
+int main(int argc, const char *argv[])
+{
+	static app_state_t app;
+	memset(&app, 0, sizeof(app));
+	resolve_repo_root(app.repo_root);
+	snprintf(app.save_dir, sizeof(app.save_dir), "%s/save", app.repo_root);
+	snprintf(app.assets_dir, sizeof(app.assets_dir), "%s/studio/assets", app.repo_root);
+
+	for(int i = 1; i < argc; ++i)
+	{
+		if((0 == strcmp(argv[i], "--help")) || (0 == strcmp(argv[i], "-h")))
+		{
+			printf("Usage: %s [--install claude|agy|codex] [--clean-agent]\n", argv[0]);
+			return 0;
+		}
+		if(0 == strcmp(argv[i], "--clean-agent"))
+		{
+			if(!agent_clean_all(app.repo_root))
+			{
+				fprintf(stderr, "Failed to clean agent files in %s\n", app.repo_root);
+				return 1;
+			}
+			printf("Cleaned all generated agent configuration files in %s\n", app.repo_root);
+			return 0;
+		}
+		if(0 == strcmp(argv[i], "--install"))
+		{
+			if((i + 1) >= argc)
+			{
+				fprintf(stderr, "--install requires a target: claude, agy, or codex\n");
+				return 1;
+			}
+			agent_kind_t kind;
+			if(!agent_parse_id(argv[++i], &kind))
+			{
+				fprintf(stderr, "Unknown agent '%s' (expected claude, agy, or codex)\n", argv[i]);
+				return 1;
+			}
+			char err[256] = { 0 };
+			if(!agent_install(app.repo_root, kind, err, sizeof(err)))
+			{
+				fprintf(stderr, "Install failed: %s\n", err);
+				return 1;
+			}
+			printf("Installed %s configuration into %s\n", argv[i], app.repo_root);
+			return 0;
+		}
+		fprintf(stderr, "Unknown option: %s\n", argv[i]);
+		return 1;
+	}
+
+	config_load(&app.cfg);
+	agent_detect_all(app.agents);
+	{
+		agent_kind_t saved_kind;
+		if(app.cfg.default_agent[0] && agent_parse_id(app.cfg.default_agent, &saved_kind))
+		{
+			app.agent_cursor = (int)saved_kind;
+		}
+	}
+	stats_view_init(&app.stats, app.save_dir);
+	activity_view_init(&app.activity, app.repo_root, app.save_dir);
+	app.screen = SCREEN_AGENT;
+
+	SetConfigFlags(FLAG_WINDOW_RESIZABLE);
+	InitWindow(1280, 800, "pnes-studio");
+	SetWindowMinSize(900, 600);
+	SetTargetFPS(60);
+	SetExitKey(KEY_NULL);
+
+	term_renderer_init(&app.tr, app.assets_dir, 16.0f);
+
+	crt_intro_t crt;
+	crt_intro_init(&crt, GetScreenWidth(), GetScreenHeight());
+
+	while(!WindowShouldClose())
+	{
+		const bool use_crt = crt_intro_begin(&crt);
+		if(!use_crt)
+		{
+			BeginDrawing();
+		}
+		ClearBackground(TUI_BG);
+
+		switch(app.screen)
+		{
+			case SCREEN_AGENT:			screen_agent(&app); break;
+			case SCREEN_MODE:			screen_mode(&app); break;
+			case SCREEN_PICK_ROM:		screen_pick_rom(&app); break;
+			case SCREEN_PICK_REPLAY:	screen_pick_replay(&app); break;
+			case SCREEN_BOOKMARKS:		screen_bookmarks(&app); break;
+			case SCREEN_PLAY:			screen_play(&app); break;
+			case SCREEN_GOAL:			screen_goal(&app); break;
+			case SCREEN_WORKSPACE:		screen_workspace(&app); break;
+		}
+
+		if(use_crt)
+		{
+			crt_intro_end(&crt);
+		}
+		else
+		{
+			EndDrawing();
+		}
+	}
+
+	crt_intro_shutdown(&crt);
+	ui_picker_free(&app.picker);
+	stop_emu(&app);
+	stop_workspace(&app);
+	term_renderer_free(&app.tr);
+	CloseWindow();
+	return 0;
+}

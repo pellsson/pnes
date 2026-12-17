@@ -101,17 +101,39 @@ So the next session starts at step 1 and stops there:
   its preconditions, the URLs worth reading again, and claims that turned out false.
 - The measured speed is not written down: it belongs to the machine, not to the game.
 
-## 7. Close with the numbers
+## 7. Communicating progress and final findings
 
-When the work is done, call `stats` and put the table it returns at the very bottom of the
-final reply, below everything else, as it is: the frames played on all threads, the master
-clocks, how long that is on a real NES, and what it took here. Rows may be left out to keep
-it small; the first three stay.
+The user is watching in `pnes-studio` (which already displays live emulation statistics in
+its Stats tab — do **not** print a closing `stats` table in your reply).
 
-Under the table goes one line of your own that puts the NES time in human terms, and it may
-be funny: how many times the fastest run of this game fits in it, how far someone would have
-walked, how old a child born on the first frame would be. Work it out from the seconds in the
-table, do not guess, and make a new one each time.
+- **Plain user-facing language only.** Never mention internal engine branch numbers
+  (`branch 0`, `branch 2`, `branch 3`) or raw MCP tool names (`open_gui`, `play`,
+  `export_fm2`, `beam_search`, etc.) to the user. Refer to spots by the user's bookmark
+  titles and describe results in plain English.
+- **Live progress updates (`report_progress`).** Keep the run transparent by posting
+  short one-line updates at meaningful transitions using `report_progress(kind, message)`:
+  - `research`: mapping RAM, verifying mechanics, reading disassemblies
+  - `searching`: starting a search for a specific trick, clip, or segment
+  - `progress`: a promising lead, intermediate milestone, or confirmed save
+  - `dead_end`: an idea that did not work and why
+  - `verifying`: confirming a candidate on the exact interpreter or carrying a save forward
+  Use it reasonably (at phase transitions and notable developments — not on every single
+  tool call). Keep `screenshot=true` (the default) whenever the current NES frame
+  illustrates what you are working on, and pass `branch`/`frame` when pointing at a
+  specific spot.
+- **Final findings (`report_findings`) — VERY IMPORTANT.** At the **very end** of the run,
+  once all searches and verification are complete, you MUST call `report_findings(summary, findings)`
+  **EXACTLY ONCE**. Never call `report_findings` mid-run and never call it more than once.
+  Include typed entries for everything discovered:
+  - `input_sequence`: any verified sequence of inputs that satisfies a search goal or clip
+    (MUST include `branch`, `start_frame`, `hit_frame`, `title`, and a plain-English `description`
+    so the user can play it back directly from `start_frame` in the Activity tab)
+  - `improvement`: a full-movie TAS time save (MUST include `branch`, `start_frame`,
+    `hit_frame`, and `frames_saved`)
+  - `glitch`: a discovered anomaly, crash, clip, or wrong warp (include `branch`,
+    `start_frame`, `hit_frame` when reproducible)
+  - `mechanic`: an important game mechanic, frame rule, or RAM discovery worth keeping
+  - `dead_end`: an idea thoroughly tested and ruled out
 
-The table is about the machine, not about the game: no finding goes in it, and nothing in it
-is a reason to search more or less.
+After `report_findings` succeeds, give the user a short, clear plain-English closing reply
+pointing them to the Activity tab where they can replay finds and save the full result bundle.

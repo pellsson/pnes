@@ -27,24 +27,27 @@ which is the fast one. Anything found on the JIT is confirmed on the interpreter
 | `libpnes/gen/` | Python generators that turn the opcode table into C headers at build time. |
 | `libpnes/mappers/` | One cartridge mapper each. |
 | `libpnes/pheap/` | The heap allocator the library uses, including executable memory. |
-| `pnesemu/` | The `pnes` program: headless benchmark modes and the window you play in (rewind, save states, frame advance, bookmarks), which also shows movies side by side and steps through their differences (`--diff`). |
+| `pnesemu/` | The `pnes` program and shared emulator view (`emu_view`, `session`): headless benchmark modes and the window you play in (rewind, save states, frame advance, bookmarks), which also shows movies side by side and steps through their differences (`--diff`). |
+| `studio/` | The `pnes-studio` desktop application: selects and configures the active AI agent, embeds the NES emulator for bookmark setup, renders the agent CLI inside an embedded terminal, and shows live search statistics. |
 | `mcp/` | The TAS tooling: the MCP server an assistant talks to, the native engine behind it (branches, expressions, searches), and their tests. Per-ROM labels and notes are kept here too. |
 | `test/` | The CPU test harness: interpreter and JIT against 6502 test programs and against each other. |
 | `build/` | Platform configuration for make, and the Windows build tools. |
 | `tools/`, `exp/` | Viewers, profiling helpers and experiments. Not part of the product. |
 | `thirdparty/` | Raylib, for the window. |
-| `.claude/skills/` | Workflows for the assistant: `/pnes-search` and `/pnes-improve-tas`, and what both read first about getting to know a game. |
-| `save/` | Written by the window at run time: save states and bookmarks. Not tracked. |
+| `save/` | Written at run time: save states, bookmarks, and live studio stats. Not tracked. |
 
 The movies in the repository root are references and work in progress for the TAS tooling.
 ROMs are not tracked. What is known not to play, and why, is in `KNOWNISSUES.md`.
+Do not read or modify `.no-agent-access/` unless the user explicitly asks to edit agent
+templates.
 
 ## Build and test
 
 ```bash
-make                    # release: library, pnes, CPU tests
+make                    # release: library, pnes, pnes-studio, CPU tests
 make debug=yes          # debug: logging and assertions
 make mcp                # the TAS engine and its tests
+make studio             # the pnes-studio desktop app only
 make-windows.bat ...    # the same on Windows (MSVC + yasm), same arguments
 ```
 
@@ -59,7 +62,7 @@ says so.
 
 Derived from the library code, which is the reference. Match the file you are in.
 
-- C. Tabs for indentation in the library, the engine and the tests.
+- C. Tabs for indentation in the library, the engine, studio and the tests.
 - Braces on their own line, and always braces, also around a single statement.
 - No space between a keyword and its parenthesis: `if(x)`, `for(u32 i = 0; i < n; ++i)`,
   `while(...)`. Pre-increment.

@@ -40,11 +40,60 @@ static struct
 }
 g_work;
 
-static void work_add(u64 frames, const struct timespec *began, u32 threads)
+static const char *g_live_stats_path;
+static struct timespec g_live_stats_last;
+
+static double elapsed_since(const struct timespec *began)
 {
 	struct timespec now;
 	clock_gettime(CLOCK_MONOTONIC, &now);
-	const double seconds = (double)(now.tv_sec - began->tv_sec) + ((double)(now.tv_nsec - began->tv_nsec) / 1e9);
+	return (double)(now.tv_sec - began->tv_sec) + ((double)(now.tv_nsec - began->tv_nsec) / 1e9);
+}
+
+static void live_stats_write(const char *kind, u64 extra_frames, u64 extra_seqs, double extra_sec, u32 threads, bool force)
+{
+	if(!g_live_stats_path || !*g_live_stats_path)
+	{
+		return;
+	}
+
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	if(!force && (elapsed_since(&g_live_stats_last) < 0.2))
+	{
+		return;
+	}
+	g_live_stats_last = now;
+
+	char tmp[1088];
+	snprintf(tmp, sizeof(tmp), "%s.tmp", g_live_stats_path);
+	FILE *fp = fopen(tmp, "wb");
+	if(!fp)
+	{
+		return;
+	}
+	const bool active = (NULL != kind);
+	fprintf(fp, "{\"active\":%s,\"kind\":\"%s\",\"extra_frames\":%llu,\"extra_seqs\":%llu,"
+		"\"extra_seconds\":%.3f,\"extra_thread_seconds\":%.3f,\"threads\":%u}\n",
+		active ? "true" : "false", active ? kind : "",
+		(unsigned long long)extra_frames, (unsigned long long)extra_seqs,
+		extra_sec, extra_sec * threads, threads);
+	if(0 == fclose(fp))
+	{
+#ifdef PNES_WIN
+		remove(g_live_stats_path);
+#endif
+		rename(tmp, g_live_stats_path);
+	}
+	else
+	{
+		remove(tmp);
+	}
+}
+
+static void work_add(u64 frames, const struct timespec *began, u32 threads)
+{
+	const double seconds = elapsed_since(began);
 
 	g_work.runs += 1;
 	g_work.frames += frames;
@@ -1322,6 +1371,14 @@ static bool cmd_search_status(void)
 	for(s64 waited = 0; ; waited += 10)
 	{
 		search_status(&st);
+		if(st.running)
+		{
+			live_stats_write("search_start", st.frames, st.done, st.seconds, st.threads, false);
+		}
+		else
+		{
+			live_stats_write(NULL, 0, 0, 0.0, 0, true);
+		}
 		if(!st.running || (waited >= wait_ms))
 		{
 			break;
@@ -2245,6 +2302,8 @@ static bool cmd_beam(void)
 		}
 		count = uniq;
 		cur ^= 1;
+		live_stats_write("beam_search", frames, 0, elapsed_since(&began),
+			(search_pool_threads() && ((0 == threads) || ((u32)threads > search_pool_threads()))) ? search_pool_threads() : (threads ? (u32)threads : 1), false);
 	}
 
 	const bool final_states = !g_beam.has_cond && level && count;
@@ -2297,6 +2356,7 @@ static bool cmd_beam(void)
 
 	const u32 used_threads = (search_pool_threads() && ((0 == threads) || ((u32)threads > search_pool_threads()))) ? search_pool_threads() : (threads ? (u32)threads : 1);
 	work_add(frames + (u64)depth, &began, used_threads); // the branch's own path ran too
+	live_stats_write(NULL, 0, 0, 0.0, 0, true);
 
 	jb("{\"ok\":true,\"start_frame\":%lld,\"levels\":%u,\"emulated\":%llu,\"max_states\":%u,\"truncated\":%s,\"out_of_budget\":%s,\"out_of_time\":%s,\"threads\":%u,\"found\":%s,\"results\":[",
 		(long long)frame, level, (unsigned long long)frames, max_states, truncated ? "true" : "false", out_of_budget ? "true" : "false",
@@ -2549,6 +2609,10 @@ static bool cmd_glitch(void)
 
 	for(; (done < trials) && ((emulated + (u64)frames) <= (u64)budget); ++done)
 	{
+		if(0 == (done & 63))
+		{
+			live_stats_write("glitch_hunt", emulated, (u64)done, elapsed_since(&began), 1, false);
+		}
 		glitch_trial_t t;
 		memset(&t, 0, sizeof(t));
 		t.seed = (u64)seed + (u64)done;
@@ -2642,6 +2706,7 @@ static bool cmd_glitch(void)
 		}
 	}
 	work_add(emulated, &began, 1);
+	live_stats_write(NULL, 0, 0, 0.0, 0, true);
 
 	typedef struct confirmed
 	{
@@ -2804,6 +2869,7 @@ int main(void)
 		fprintf(stderr, "pnes_initialize failed.\n");
 		return 1;
 	}
+	g_live_stats_path = getenv("PNES_TAS_LIVE_STATS");
 	plat_binary_stream(stdin);
 	plat_binary_stream(g.out);
 	pnes_set_end_of_frame_callback(on_end_of_frame, NULL);

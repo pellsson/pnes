@@ -34,7 +34,12 @@ def check(cond, what):
 
 class Client:
     def __init__(self, data, extra_env=None):
-        env = dict(os.environ, PNES_TAS_DATA=data, PNES_TAS_GUI="true")
+        env = dict(os.environ, PNES_TAS_DATA=data, PNES_TAS_GUI="true",
+                   PNES_TAS_STATS_FILE=os.path.join(data, "studio-stats.json"),
+                   PNES_TAS_LIVE_STATS=os.path.join(data, "studio-live.json"),
+                   PNES_TAS_ACTIVITY_FILE=os.path.join(data, "studio-activity.json"),
+                   PNES_TAS_FINDINGS_FILE=os.path.join(data, "studio-findings.json"),
+                   PNES_TAS_MEDIA_DIR=os.path.join(data, "studio-media"))
         for k, v in (extra_env or {}).items():
             if v is None:
                 env.pop(k, None)
@@ -145,7 +150,7 @@ def test_protocol(data):
 
     tools = c.rpc("tools/list")["result"]["tools"]
     names = [t["name"] for t in tools]
-    check(len(names) == len(set(names)) == 46, "46 tools, got %d" % len(names))
+    check(len(names) == len(set(names)) == 48, "48 tools, got %d" % len(names))
     for want in ("load", "seek", "step", "run_until", "read_ram", "watch_add", "branch_set_input", "branch_splice", "export_fm2", "series",
                  "search_estimate", "search_start", "search_status", "search_cancel", "search_results", "screenshot", "label_set", "note_add"):
         check(want in names, "tool %s is missing" % want)
@@ -530,6 +535,28 @@ def test_stats(data):
     c.call("glitch_hunt", frame=330, trial_frames=20, trials=10, buttons="RLAB", base_from=300, base_to=400)
     glitch = stat_rows(c.call("stats"))
     check(glitch["search"] == beam["search"] + 200 and glitch["Searches"].startswith("3,"), "a glitch hunt counts: %s" % glitch)
+    with open(os.path.join(data, "studio-stats.json")) as f:
+        sf = json.load(f)
+    check(sf["search_frames"] == glitch["search"] and sf["searches"] == 3 and sf["rom"] == ROM and len(sf["history"]) >= 2, "live stats json updated: %s" % sf)
+
+    # Progress & one-shot final findings reporting
+    p_reply = c.call("report_progress", kind="searching", message="Searching 1-1 jump window", frame=330)
+    check("screenshot saved" in p_reply, "report_progress captures screenshot: %s" % p_reply)
+    with open(os.path.join(data, "studio-activity.json")) as f:
+        af = json.load(f)
+    check(len(af["items"]) == 1 and af["items"][0]["kind"] == "searching" and os.path.exists(af["items"][0]["screenshot"]), "studio-activity.json + PNG created")
+    check("requires a non-negative integer start_frame" in c.err("report_findings", summary="bad", findings=[{"type": "input_sequence", "title": "x", "description": "y", "branch": 0}]),
+          "input_sequence validates start_frame")
+    f_reply = c.call("report_findings", summary="Found a clip and ruled out a skip.", findings=[
+        {"type": "input_sequence", "title": "Test jump", "description": "Clears obstacle early", "branch": 0, "start_frame": 300, "hit_frame": 330, "verified": True},
+        {"type": "dead_end", "title": "Ceiling zip", "description": "Collision check prevents entry"},
+    ])
+    check("2 items" in f_reply, "report_findings recorded: %s" % f_reply)
+    with open(os.path.join(data, "studio-findings.json")) as f:
+        ff = json.load(f)
+    check(len(ff["findings"]) == 2 and ff["findings"][0]["start_frame"] == 300 and os.path.exists(ff["findings"][0]["fm2"]) and os.path.exists(ff["findings"][0]["screenshot"]),
+          "studio-findings.json + fm2 + png exported")
+    check("already been called" in c.err("report_findings", summary="again", findings=[]), "report_findings refuses second call")
     c.close()
 
     s = server.Session()

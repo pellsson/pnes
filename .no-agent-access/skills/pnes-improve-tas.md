@@ -1,6 +1,6 @@
 ---
 name: pnes-improve-tas
-description: Search a whole TAS movie for time improvements. The user gives a ROM and a movie (FM2 or BK2), plus any ideas or instructions; Claude maps the game, splits the movie into segments, works out where there is time to gain and looks for frames to save there, with the pnes-tas tools. Use when the user types /pnes-improve-tas, or asks to improve, optimize or find time saves in a movie.
+description: Search a whole TAS movie for time improvements. The user gives a ROM and a movie (FM2 or BK2), plus any ideas or instructions; {{agent}} maps the game, splits the movie into segments, works out where there is time to gain and looks for frames to save there, with the pnes-tas tools. Use when the user types /pnes-improve-tas, or asks to improve, optimize or find time saves in a movie.
 ---
 
 # /pnes-improve-tas: find frames to save anywhere in a movie
@@ -11,7 +11,7 @@ They come before the defaults below. Without a ROM or a movie, ask.
 
 ## 0. Know the game
 
-Read `.claude/skills/shared/know-the-game.md` and do what it says before anything else. In
+Read `{{shared:know-the-game.md}}` and do what it says before anything else. In
 addition, find the published best TAS of this game and category: what it does that this movie
 does not is the first list of candidates.
 
@@ -103,11 +103,14 @@ Everything found on the JIT is confirmed on the interpreter before it is believe
 
 ## 6. Report
 
-- The split table, old against new, with the bound and the slack left per segment, and the
-  total.
-- Per save: where, how many frames, and how it works.
-- What was tried without a gain, experiments included.
-- `export_fm2` the working branch, and offer `open_gui` to watch it.
-- `note_add` per finding and per dead end, so the next run does not repeat them.
-- Last of all, at the very bottom of the reply: the table of `stats` and the line under it
-  (`know-the-game.md`, section 7).
+- Add `note_add` entries per finding and per dead end so the next run does not repeat them.
+- Call `report_findings(summary, findings)` **once, at the very end** (`know-the-game.md`,
+  section 7). Include the final improved run as an `"improvement"` finding (with its
+  `branch`, `start_frame`, `hit_frame`, and `frames_saved`), individual notable segment saves
+  as `"input_sequence"` entries, and any `"mechanic"` or `"dead_end"` entries.
+- Write a clear plain-English summary in chat:
+  - The split table (old vs new, lower bound, slack left, total frames saved).
+  - Per save: where it happens, how many frames it saves, and how it works.
+  - What experiments were tried without a gain.
+- Never mention internal branch numbers or raw MCP tool names to the user, and do not print
+  a closing stats table — the user can replay finds and export everything from the Activity tab.

@@ -1,9 +1,9 @@
 ---
 name: pnes-search
-description: The user bookmarks one or more places in a game where they suspect something can be improved, glitched or otherwise found; Claude then searches every one of those bookmarks for what the user asked, with the pnes-tas tools. Use when the user types /pnes-search, or asks to look for a clip, glitch, skip or faster input at places they marked or want to mark.
+description: The user bookmarks one or more places in a game where they suspect something can be improved, glitched or otherwise found; {{agent}} then searches every one of those bookmarks for what the user asked, with the pnes-tas tools. Use when the user types /pnes-search, or asks to look for a clip, glitch, skip or faster input at places they marked or want to mark.
 ---
 
-# /pnes-search: the user marks the places, Claude searches each of them
+# /pnes-search: the user marks the places, {{agent}} searches each of them
 
 Arguments: `/pnes-search [rom] [what to look for]`. Without a ROM, use the one loaded in
 pnes-tas (`status`); if none is loaded, list the `*.nes` files in the repo root and ask
@@ -12,7 +12,7 @@ also come later, or be in the bookmark notes.
 
 ## 0. Know the game
 
-Read `.claude/skills/shared/know-the-game.md` and do what it says before anything else that
+Read `{{shared:know-the-game.md}}` and do what it says before anything else that
 is not opening the window: the user can play while the game is being mapped.
 
 ## 1. Get the bookmarks
@@ -59,10 +59,13 @@ beam and glitch results to a branch and check the condition with `series`).
 
 ## 4. Report
 
-One row per bookmark: its note, the condition, what was tried, found or not, and for a find
-the branch and frame. Offer `play(branch, frame)` or `open_gui(branch)` so the user can watch
-a find, and `export_fm2` to keep it. Add a `note_add` line per bookmark for finds and for
-dead ends.
-
-Last of all, at the very bottom of the reply: the table of `stats` and the line under it
-(`know-the-game.md`, section 7).
+1. Add a `note_add` line per bookmark for finds and for dead ends so future sessions
+   remember what was tried.
+2. Call `report_findings(summary, findings)` **once, at the very end** (`know-the-game.md`,
+   section 7). Include every confirmed result as an `"input_sequence"` (or `"glitch"`) with
+   its `branch`, `start_frame`, and `hit_frame`, plus `"mechanic"` or `"dead_end"` entries
+   for anything ruled out.
+3. Give a concise plain-English summary in chat (one short row per bookmark by its title,
+   what was tried, and whether a solution was found). Do not mention internal branch numbers,
+   raw MCP tool names, or print a stats table — the user can replay any find and save the
+   full bundle directly from the Activity tab.

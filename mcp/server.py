@@ -21,6 +21,14 @@ EXE = ".exe" if os.name == "nt" else ""
 ENGINE = os.environ.get("PNES_TAS_ENGINE", os.path.join(ROOT, "bin", "pnes-tas" + EXE))
 DATA = os.environ.get("PNES_TAS_DATA", os.path.join(ROOT, "mcp", "data"))
 SAVE = os.environ.get("PNES_TAS_SAVE", os.path.join(ROOT, "save"))
+STATS_FILE = os.environ.get("PNES_TAS_STATS_FILE", os.path.join(SAVE, "studio-stats.json"))
+LIVE_STATS_FILE = os.environ.get("PNES_TAS_LIVE_STATS", os.path.join(SAVE, "studio-live.json"))
+ACTIVITY_FILE = os.environ.get("PNES_TAS_ACTIVITY_FILE", os.path.join(SAVE, "studio-activity.json"))
+FINDINGS_FILE = os.environ.get("PNES_TAS_FINDINGS_FILE", os.path.join(SAVE, "studio-findings.json"))
+MEDIA_DIR = os.environ.get("PNES_TAS_MEDIA_DIR", os.path.join(SAVE, "studio-media"))
+
+PROGRESS_KINDS = ("research", "searching", "progress", "dead_end", "verifying")
+FINDING_TYPES = ("input_sequence", "improvement", "glitch", "mechanic", "dead_end")
 
 MASTER_HZ = 236250000 / 11  # the NTSC master clock: what a real NES gets through in a second
 STAT_KEYS = ("search_frames", "session_frames", "searches", "sequences", "search_seconds", "thread_seconds")
@@ -141,7 +149,10 @@ class Engine:
             return
         if not os.path.exists(ENGINE):
             raise ToolError("%s is missing: run `make && make mcp` (`make-windows.bat` on Windows) in %s" % (ENGINE, ROOT))
-        self.proc = subprocess.Popen([ENGINE], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr, cwd=ROOT)
+        env = dict(os.environ)
+        if LIVE_STATS_FILE:
+            env["PNES_TAS_LIVE_STATS"] = LIVE_STATS_FILE
+        self.proc = subprocess.Popen([ENGINE], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr, cwd=ROOT, env=env)
 
     def call(self, command, **args):
         self.start()
@@ -166,6 +177,10 @@ class Engine:
         reply = json.loads(line)
         if not reply.get("ok"):
             raise ToolError(reply.get("error", "engine error"))
+        if "branch" in reply:
+            S.branch = reply["branch"]
+        if "frame" in reply:
+            S.frame = reply["frame"]
         return reply
 
     def stop(self):
@@ -197,6 +212,12 @@ class Session:
         self.threads = 0
         self.tool_calls = 0
         self.tool_seconds = 0.0
+        self.branch = 0
+        self.frame = 0
+        self.last_tool = ""
+        self.history = []
+        self.activity = []
+        self.findings_reported = False
 
     def read_stats(self):
         if self.engine.proc and self.engine.proc.poll() is None:
@@ -218,6 +239,60 @@ class Session:
         self.stats_since = time.time()
         self.tool_calls = 0
         self.tool_seconds = 0.0
+        self.history = []
+
+    def write_stats(self, active_tool=None, active_since=None, last_tool=None, delta_frames=0, delta_seconds=0.0):
+        if not STATS_FILE:
+            return
+        if last_tool:
+            self.last_tool = last_tool
+        now = self.stats_now()
+        t = {k: now[k] - self.stats_mark[k] for k in STAT_KEYS}
+        total_frames = int(t["search_frames"] + t["session_frames"])
+        if last_tool and (delta_frames > 0 or last_tool in ("search_start", "search_results", "beam_search", "glitch_hunt", "scan", "search_estimate")):
+            fps = (delta_frames / delta_seconds) if delta_seconds > 0 else 0.0
+            self.history.append({
+                "ts": time.time(),
+                "tool": last_tool,
+                "delta_frames": int(delta_frames),
+                "delta_seconds": round(delta_seconds, 3),
+                "total_frames": total_frames,
+                "fps": round(fps, 1),
+            })
+            if len(self.history) > 64:
+                self.history = self.history[-64:]
+        payload = {
+            "rom": os.path.basename(self.rom) if self.rom else "",
+            "rom_path": self.rom or "",
+            "branch": int(self.branch),
+            "frame": int(self.frame),
+            "search_frames": int(t["search_frames"]),
+            "session_frames": int(t["session_frames"]),
+            "searches": int(t["searches"]),
+            "sequences": int(t["sequences"]),
+            "search_seconds": round(float(t["search_seconds"]), 3),
+            "thread_seconds": round(float(t["thread_seconds"]), 3),
+            "frame_clocks": int(self.frame_clocks),
+            "threads": int(self.threads),
+            "tool_calls": int(self.tool_calls),
+            "tool_seconds": round(float(self.tool_seconds), 3),
+            "stats_since": float(self.stats_since),
+            "updated_at": time.time(),
+            "active_tool": active_tool or "",
+            "active_since": float(active_since) if active_since else 0.0,
+            "last_tool": self.last_tool,
+            "history": self.history,
+        }
+        try:
+            parent = os.path.dirname(STATS_FILE)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp = STATS_FILE + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(payload, f)
+            os.replace(tmp, STATS_FILE)
+        except OSError:
+            pass
 
     def forget(self):
         self.md5 = self.rom = self.sha1 = self.search = None
@@ -385,6 +460,7 @@ def t_stats(a):
     if a.get("reset"):
         S.stats_reset()
         text += "\nThe count starts again from here."
+    S.write_stats(last_tool="stats")
     return text
 
 
@@ -955,6 +1031,7 @@ def t_scan(a):
     unconfirmed = 0
     frame = first
     done = 0
+    last_flush = time.time()
     for i, frame in enumerate(range(first, last + 1, step)):
         if time.time() > deadline:
             break
@@ -964,6 +1041,11 @@ def t_scan(a):
             pass
         res = S.engine.call("search_results", n=1, verify=1)["results"]
         done = i + 1
+        now_t = time.time()
+        if now_t - last_flush >= 0.5:
+            S.read_stats()
+            S.write_stats(active_tool="scan", active_since=deadline - a.get("time_limit", 45))
+            last_flush = now_t
         if not res or (res[0]["objective"] - base[i]) * sign <= 0:
             continue
         if not res[0]["verified"]:
@@ -1089,7 +1171,8 @@ def read_bookmarks():
     for line in lines:
         try:
             m = json.loads(line)
-            mark = {"id": int(m["id"]), "frame": int(m["frame"]), "lag": int(m.get("lag", 0)), "time": str(m.get("time", "")), "text": str(m.get("text", ""))}
+            mark = {"id": int(m["id"]), "frame": int(m["frame"]), "lag": int(m.get("lag", 0)),
+                    "time": str(m.get("time", "")), "text": str(m.get("text", "")), "note": str(m.get("note", ""))}
         except (ValueError, TypeError, KeyError):
             continue
         mark["fm2"] = "%s-bm-%d.fm2" % (S.sha1, mark["id"])
@@ -1097,11 +1180,17 @@ def read_bookmarks():
     return marks
 
 
+def fmt_bookmark_text(m):
+    title = m.get("text") or "(no title)"
+    note = m.get("note") or ""
+    return ("%s -- %s" % (title, note)) if note else title
+
+
 def t_bookmark_list(a):
     marks = read_bookmarks()
     if not marks:
         return "No bookmarks for this ROM. They are made in the pnes window (play), with B."
-    return "\n".join("#%d  frame %d, lag %d  [%s]  %s" % (m["id"], m["frame"], m["lag"], m["time"], m["text"] or "(no note)") for m in marks)
+    return "\n".join("#%d  frame %d, lag %d  [%s]  %s" % (m["id"], m["frame"], m["lag"], m["time"], fmt_bookmark_text(m)) for m in marks)
 
 
 def t_bookmark_import(a):
@@ -1121,7 +1210,7 @@ def t_bookmark_import(a):
         except ToolError as e:
             lines.append("#%d: not imported: %s" % (m["id"], e))
             continue
-        lines.append("#%d -> branch %d, frame %d  %s" % (m["id"], r["new_branch"], m["frame"], m["text"]))
+        lines.append("#%d -> branch %d, frame %d  %s" % (m["id"], r["new_branch"], m["frame"], fmt_bookmark_text(m)))
     return ("Each bookmark is the last frame of a branch of its own: the movie that was played to get there. "
             "Go to one with branch_select(branch, frame); searches start from the frame given on the selected branch.\n" + "\n".join(lines))
 
@@ -1151,6 +1240,178 @@ def t_bookmark_delete(a):
         except OSError:
             pass
     return "Deleted %d bookmark%s." % (len(gone), "" if len(gone) == 1 else "s")
+
+
+def atomic_write_json(path, payload):
+    if not path:
+        return
+    try:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(payload, f)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def capture_png_to_file(dst_path, branch=None, frame=None, scale=2):
+    if not S.rom or not (S.engine.proc and S.engine.proc.poll() is None):
+        return ""
+    status = None
+    switched = False
+    try:
+        if branch is not None:
+            status = S.engine.call("status")
+            if status.get("loaded") and status.get("branch") != branch:
+                S.engine.call("branch_select", b=branch, frame=frame if frame is not None else 0)
+                switched = True
+        fd, raw_path = tempfile.mkstemp(suffix=".rgba")
+        os.close(fd)
+        try:
+            r = S.engine.call("screenshot", frame=frame, path=raw_path)
+            with open(raw_path, "rb") as f:
+                raw = f.read()
+        finally:
+            try:
+                os.unlink(raw_path)
+            except OSError:
+                pass
+        png = png_from_rgba(raw, r["width"], r["height"], scale)
+        parent = os.path.dirname(dst_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = dst_path + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(png)
+        os.replace(tmp, dst_path)
+        return dst_path
+    except (ToolError, OSError):
+        return ""
+    finally:
+        if switched and status and status.get("loaded"):
+            try:
+                S.engine.call("branch_select", b=status["branch"], frame=status["frame"])
+            except ToolError:
+                pass
+
+
+def t_report_progress(a):
+    kind = a["kind"]
+    if kind not in PROGRESS_KINDS:
+        raise ToolError("kind must be one of: %s" % ", ".join(PROGRESS_KINDS))
+    msg = " ".join(a["message"].strip().split())
+    if not msg:
+        raise ToolError("message is empty")
+    idx = len(S.activity) + 1
+    frame = a.get("frame")
+    branch = a.get("branch")
+    shot_path = ""
+    if a.get("screenshot", True) and S.rom:
+        shot_path = capture_png_to_file(os.path.join(MEDIA_DIR, "prog-%d.png" % idx), branch=branch, frame=frame, scale=2)
+    entry = {
+        "id": idx,
+        "ts": time.time(),
+        "time": time.strftime("%H:%M:%S"),
+        "kind": kind,
+        "message": msg,
+        "frame": int(frame) if frame is not None else int(S.frame),
+        "screenshot": shot_path,
+    }
+    S.activity.append(entry)
+    if len(S.activity) > 200:
+        S.activity = S.activity[-200:]
+    atomic_write_json(ACTIVITY_FILE, {
+        "rom": os.path.basename(S.rom) if S.rom else "",
+        "updated_at": time.time(),
+        "items": S.activity,
+    })
+    return "Progress logged (#%d%s)." % (idx, ", screenshot saved" if shot_path else "")
+
+
+def t_report_findings(a):
+    if S.findings_reported:
+        raise ToolError("report_findings has already been called for this run. Only call it once at the very end.")
+    summary = a["summary"].strip()
+    if not summary:
+        raise ToolError("summary is required")
+    raw_items = a["findings"]
+    if not isinstance(raw_items, list):
+        raise ToolError("findings must be a list")
+
+    saved_status = None
+    if S.rom and S.engine.proc and S.engine.proc.poll() is None:
+        try:
+            saved_status = S.engine.call("status")
+        except ToolError:
+            saved_status = None
+
+    items = []
+    try:
+        for i, raw in enumerate(raw_items):
+            if not isinstance(raw, dict):
+                raise ToolError("finding #%d must be an object" % (i + 1))
+            ftype = raw.get("type", "")
+            if ftype not in FINDING_TYPES:
+                raise ToolError("finding #%d type must be one of: %s" % (i + 1, ", ".join(FINDING_TYPES)))
+            title = str(raw.get("title", "")).strip()
+            desc = str(raw.get("description", "")).strip()
+            if not title:
+                raise ToolError("finding #%d needs a title" % (i + 1))
+            branch = raw.get("branch")
+            start_frame = raw.get("start_frame")
+            hit_frame = raw.get("hit_frame")
+            frames_saved = raw.get("frames_saved")
+            verified = bool(raw.get("verified", True))
+
+            if ftype in ("input_sequence", "improvement"):
+                if start_frame is None or not isinstance(start_frame, int) or isinstance(start_frame, bool) or start_frame < 0:
+                    raise ToolError("finding #%d (%s) requires a non-negative integer start_frame" % (i + 1, ftype))
+                if S.rom and (branch is None or not isinstance(branch, int) or isinstance(branch, bool) or branch < 0):
+                    raise ToolError("finding #%d (%s) requires branch (so the replay can be exported for playback)" % (i + 1, ftype))
+
+            fm2_path = ""
+            shot_path = ""
+            if S.rom and branch is not None and isinstance(branch, int) and not isinstance(branch, bool):
+                os.makedirs(MEDIA_DIR, exist_ok=True)
+                fm2_dst = os.path.join(MEDIA_DIR, "finding-%d.fm2" % (i + 1))
+                r_exp = S.engine.call("export", b=branch, path=fm2_dst)
+                fm2_path = fm2_dst
+                snap_frame = hit_frame if isinstance(hit_frame, int) else (start_frame if isinstance(start_frame, int) else max(0, r_exp["length"] - 1))
+                shot_path = capture_png_to_file(os.path.join(MEDIA_DIR, "finding-%d.png" % (i + 1)), branch=branch, frame=snap_frame, scale=2)
+
+            items.append({
+                "id": i + 1,
+                "type": ftype,
+                "title": title,
+                "description": desc,
+                "start_frame": int(start_frame) if isinstance(start_frame, int) and not isinstance(start_frame, bool) else -1,
+                "hit_frame": int(hit_frame) if isinstance(hit_frame, int) and not isinstance(hit_frame, bool) else -1,
+                "frames_saved": int(frames_saved) if isinstance(frames_saved, int) and not isinstance(frames_saved, bool) else 0,
+                "verified": verified,
+                "fm2": fm2_path,
+                "screenshot": shot_path,
+            })
+    finally:
+        if saved_status and saved_status.get("loaded"):
+            try:
+                S.engine.call("branch_select", b=saved_status["branch"], frame=saved_status["frame"])
+            except ToolError:
+                pass
+
+    S.findings_reported = True
+    atomic_write_json(FINDINGS_FILE, {
+        "ts": time.time(),
+        "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "rom": os.path.basename(S.rom) if S.rom else "",
+        "rom_path": S.rom or "",
+        "summary": summary,
+        "findings": items,
+    })
+    return "Final findings recorded (%d item%s). The user can now review, play back, and save them in the Activity tab." % (
+        len(items), "" if len(items) == 1 else "s")
 
 
 EXPR_HELP = ("Expressions: ram[addr] ram16[addr] (addr may be computed), prev(...) = the same against the reference state, "
@@ -1309,6 +1570,16 @@ TOOLS = [
     ("label_list", "List this ROM's labels.", {}, [], t_label_list),
     ("note_add", "Add a line to this ROM's logbook (kept on disk): findings, dead ends, ideas.", {"text": STR("The note"), "frame": INT("Frame it is about")}, ["text"], t_note_add),
     ("note_list", "Read the logbook.", {"n": INT("Latest n (default 50)"), "contains": STR("Only notes containing this")}, [], t_note_list),
+    ("report_progress", "Post a short one-line progress update to the user's Activity tab so the run is not a black box. Use reasonably at meaningful milestones (not on every tool call). Captures a screenshot of the current NES frame automatically when screenshot=true (default).",
+     {"kind": STR("One of: research, searching, progress, dead_end, verifying"),
+      "message": STR("Single-line plain-English update (never mention internal branch numbers or MCP tool names)"),
+      "branch": INT("Optional branch to capture the screenshot from (default: selected)"),
+      "frame": INT("Optional frame to capture the screenshot at (default: current)"),
+      "screenshot": BOOL("Capture and attach a NES screenshot (default: true when a ROM is loaded)")}, ["kind", "message"], t_report_progress),
+    ("report_findings", "Submit the final structured findings at the VERY END of the run. MUST ONLY BE CALLED ONCE, AT THE VERY END. Automatically exports replay movies and preview screenshots for playable findings so the user can watch them back and save the full result bundle.",
+     {"summary": STR("Concise plain-English summary of what was accomplished/found (no internal branch IDs or tool names)"),
+      "findings": {"type": "array", "description": "List of typed findings. Each: {type: 'input_sequence'|'improvement'|'glitch'|'mechanic'|'dead_end', title, description, branch (required for input_sequence/improvement), start_frame (required for input_sequence/improvement), hit_frame, frames_saved, verified}",
+                   "items": {"type": "object"}}}, ["summary", "findings"], t_report_findings),
 ]
 HANDLERS = {name: fn for name, _, _, _, fn in TOOLS}
 
@@ -1351,6 +1622,10 @@ def handle(msg):
         if name not in HANDLERS:
             raise RpcError("unknown tool %r" % (name,))
         began = time.time()
+        prev_now = S.stats_now()
+        prev_frames = prev_now["search_frames"] + prev_now["session_frames"]
+        if name != "stats":
+            S.write_stats(active_tool=name, active_since=began)
         try:
             if not isinstance(args, dict):
                 raise ToolError("arguments must be an object")
@@ -1360,12 +1635,16 @@ def handle(msg):
             return {"content": [{"type": "text", "text": "Error: %s" % e}], "isError": True}
         finally:
             if name != "stats":
+                elapsed = time.time() - began
                 S.tool_calls += 1
-                S.tool_seconds += time.time() - began
+                S.tool_seconds += elapsed
                 try:
                     S.read_stats()  # while the engine is there to ask: its count dies with it
                 except ToolError:
                     pass
+                cur_now = S.stats_now()
+                cur_frames = cur_now["search_frames"] + cur_now["session_frames"]
+                S.write_stats(active_tool=None, last_tool=name, delta_frames=max(0, cur_frames - prev_frames), delta_seconds=elapsed)
         if isinstance(out, str):
             out = [{"type": "text", "text": out}]
         return {"content": out}

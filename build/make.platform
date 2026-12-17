@@ -8,6 +8,7 @@ endef
 	LIBPNES=pnes.lib
 	TESTBIN=test.exe
 	PNESEMU=pnes.exe
+	PNESSTUDIO=pnes-studio.exe
 	# Tool-chain
 	# Recipes are written for cmd.exe. Without this, make 3.81 switches to sh.exe as soon as one is
 	# on PATH (Git for Windows) and then runs echo/erase/mkdir as programs, which do not exist.
@@ -54,6 +55,7 @@ endef
 	LIBPNES=libpnes.a
 	TESTBIN=test
 	PNESEMU=pnes
+	PNESSTUDIO=pnes-studio
 	# Tool-chain
 	MAKE=make
 	RM=rm

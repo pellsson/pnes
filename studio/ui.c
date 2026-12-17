@@ -1,0 +1,604 @@
+#include "ui.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static bool has_ext_ci(const char *name, const char *ext)
+{
+	const size_t nl = strlen(name), el = strlen(ext);
+	if(nl < el)
+	{
+		return false;
+	}
+	const char *a = name + nl - el;
+	for(size_t i = 0; i < el; ++i)
+	{
+		if(tolower((unsigned char)a[i]) != tolower((unsigned char)ext[i]))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool matches_exts(const char *name, const char *exts)
+{
+	const char *p = exts;
+	while(*p)
+	{
+		const char *comma = strchr(p, ',');
+		char tok[32];
+		const size_t len = comma ? (size_t)(comma - p) : strlen(p);
+		if((len > 0) && (len < sizeof(tok)))
+		{
+			memcpy(tok, p, len);
+			tok[len] = 0;
+			if(has_ext_ci(name, tok))
+			{
+				return true;
+			}
+		}
+		if(!comma) break;
+		p = comma + 1;
+	}
+	return false;
+}
+
+static bool contains_ci(const char *hay, const char *needle)
+{
+	if(!needle || !*needle)
+	{
+		return true;
+	}
+	const size_t nlen = strlen(needle);
+	for(const char *p = hay; *p; ++p)
+	{
+		size_t i = 0;
+		while((i < nlen) && p[i] && (tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])))
+		{
+			++i;
+		}
+		if(i == nlen)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+static void fmt_size(u64 sz, char *out, size_t cap)
+{
+	if(sz >= (1024ULL * 1024ULL))
+	{
+		snprintf(out, cap, "%5.1f MB", (double)sz / (1024.0 * 1024.0));
+	}
+	else if(sz >= 1024ULL)
+	{
+		snprintf(out, cap, "%5.1f KB", (double)sz / 1024.0);
+	}
+	else
+	{
+		snprintf(out, cap, "%5llu B ", (unsigned long long)sz);
+	}
+}
+
+bool tui_key_repeat(int key, u64 *next_ms)
+{
+	const u64 now = plat_get_ms();
+	if(IsKeyPressed(key))
+	{
+		*next_ms = now + 280;
+		return true;
+	}
+	if(IsKeyDown(key) && (now >= *next_ms))
+	{
+		*next_ms = now + 35;
+		return true;
+	}
+	return false;
+}
+
+bool tui_mouse_moved(void)
+{
+	const Vector2 d = GetMouseDelta();
+	return (0.0f != d.x) || (0.0f != d.y);
+}
+
+void tui_hline(float x, float y, float w, Color col)
+{
+	DrawLine((int)x, (int)y, (int)(x + w), (int)y, col);
+}
+
+void tui_box(Rectangle r, const char *title, const char *right_title, Color border, Color title_col, Color fill, Font bold)
+{
+	const int x = (int)r.x, y = (int)r.y, w = (int)r.width, h = (int)r.height;
+	if(fill.a > 0)
+	{
+		DrawRectangle(x, y, w, h, fill);
+	}
+	// Crisp 1px terminal box outline
+	DrawRectangleLines(x, y, w, h, border);
+
+	if(title && *title)
+	{
+		char buf[160];
+		snprintf(buf, sizeof(buf), " %s ", title);
+		const Vector2 sz = MeasureTextEx(bold, buf, 14.0f, 0.0f);
+		const int tx = x + 12;
+		const int ty = y - 7;
+		DrawRectangle(tx, ty, (int)sz.x + 2, 15, (fill.a > 0) ? fill : TUI_BG);
+		DrawTextEx(bold, buf, (Vector2){ (float)tx, (float)ty }, 14.0f, 0.0f, title_col);
+	}
+
+	if(right_title && *right_title)
+	{
+		char buf[160];
+		snprintf(buf, sizeof(buf), " %s ", right_title);
+		const Vector2 sz = MeasureTextEx(bold, buf, 13.0f, 0.0f);
+		const int tx = x + w - (int)sz.x - 14;
+		const int ty = y - 7;
+		if(tx > (x + 24))
+		{
+			DrawRectangle(tx, ty, (int)sz.x + 2, 15, (fill.a > 0) ? fill : TUI_BG);
+			DrawTextEx(bold, buf, (Vector2){ (float)tx, (float)ty }, 13.0f, 0.0f, TUI_MUTED);
+		}
+	}
+}
+
+void tui_badge(float x, float y, const char *text, Color bg, Color fg, Font bold)
+{
+	const Vector2 sz = MeasureTextEx(bold, text, 13.0f, 0.0f);
+	DrawRectangle((int)x, (int)y, (int)sz.x + 12, 20, bg);
+	DrawTextEx(bold, text, (Vector2){ x + 6.0f, y + 3.0f }, 13.0f, 0.0f, fg);
+}
+
+bool tui_action(Rectangle r, const char *key, const char *label, Font reg, Font bold, Color accent, bool focused, bool enabled)
+{
+	const bool hov = enabled && CheckCollisionPointRec(GetMousePosition(), r);
+	const bool lit = enabled && (hov || focused);
+	Color bg = lit ? (Color){ (unsigned char)(accent.r / 5), (unsigned char)(accent.g / 5), (unsigned char)(accent.b / 5), 255 } : TUI_PANEL;
+	Color border = !enabled ? (Color){ 36, 44, 60, 255 } : (lit ? accent : TUI_BORDER);
+	Color fg = !enabled ? TUI_MUTED : (lit ? TUI_BRIGHT : TUI_TEXT);
+
+	DrawRectangleRec(r, bg);
+	DrawRectangleLines((int)r.x, (int)r.y, (int)r.width, (int)r.height, border);
+
+	float cx = r.x + 10.0f;
+	const float cy = r.y + ((r.height - 15.0f) * 0.5f);
+	if(key && *key)
+	{
+		char kbuf[24];
+		snprintf(kbuf, sizeof(kbuf), "[%s]", key);
+		const Vector2 ksz = MeasureTextEx(bold, kbuf, 14.0f, 0.0f);
+		DrawTextEx(bold, kbuf, (Vector2){ cx, cy }, 14.0f, 0.0f, enabled ? accent : TUI_MUTED);
+		cx += ksz.x + 8.0f;
+	}
+	DrawTextEx(lit ? bold : reg, label, (Vector2){ cx, cy }, 14.0f, 0.0f, fg);
+	return hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+}
+
+void tui_footer(const tui_hint_t *hints, int count, Font reg, Font bold)
+{
+	const float w = (float)GetScreenWidth();
+	const float y = (float)GetScreenHeight() - TUI_FOOTER_H;
+	DrawRectangle(0, (int)y, (int)w, (int)TUI_FOOTER_H, TUI_BAR_BG);
+	tui_hline(0.0f, y, w, TUI_BORDER);
+
+	float x = 14.0f;
+	for(int i = 0; i < count; ++i)
+	{
+		char kbuf[32];
+		snprintf(kbuf, sizeof(kbuf), " %s ", hints[i].key);
+		const Vector2 ksz = MeasureTextEx(bold, kbuf, 12.5f, 0.0f);
+		const Vector2 dsz = MeasureTextEx(reg, hints[i].desc, 12.5f, 0.0f);
+		if((x + ksz.x + dsz.x + 20.0f) > w)
+		{
+			break;
+		}
+		DrawRectangle((int)x, (int)(y + 5.0f), (int)ksz.x, 18, TUI_SEL_BG);
+		DrawTextEx(bold, kbuf, (Vector2){ x, y + 7.0f }, 12.5f, 0.0f, TUI_CYAN);
+		x += ksz.x + 6.0f;
+		DrawTextEx(reg, hints[i].desc, (Vector2){ x, y + 7.0f }, 12.5f, 0.0f, TUI_MUTED);
+		x += dsz.x + 18.0f;
+	}
+}
+
+void ui_picker_open(ui_picker_t *p, const char *dir)
+{
+	if(!p->entries)
+	{
+		p->entries = malloc(sizeof(plat_dirent_t) * PICKER_MAX_ENTRIES);
+	}
+	snprintf(p->cwd, sizeof(p->cwd), "%s", dir);
+	p->num_entries = p->entries ? plat_list_dir(p->cwd, p->entries, PICKER_MAX_ENTRIES) : 0;
+	p->filter[0] = 0;
+	p->filter_len = 0;
+	p->cursor = 0;
+	p->scroll = 0;
+	while(GetCharPressed())
+	{
+	}
+}
+
+void ui_picker_free(ui_picker_t *p)
+{
+	free(p->entries);
+	p->entries = NULL;
+	p->num_entries = 0;
+}
+
+static bool has_parent(const char *dir)
+{
+	const size_t len = strlen(dir);
+	if(len <= 1)
+	{
+		return false;
+	}
+	// Windows drive root like "C:\"
+	if((3 == len) && (':' == dir[1]) && (('/' == dir[2]) || ('\\' == dir[2])))
+	{
+		return false;
+	}
+	return true;
+}
+
+static void go_parent(char *dir)
+{
+	size_t len = strlen(dir);
+	while((len > 1) && (('/' == dir[len - 1]) || ('\\' == dir[len - 1])))
+	{
+		dir[--len] = 0;
+	}
+	char *slash = strrchr(dir, '/');
+	char *bslash = strrchr(dir, '\\');
+	char *sep = (bslash && (!slash || (bslash > slash))) ? bslash : slash;
+	if(sep && (sep > dir))
+	{
+		// Keep trailing slash for Windows drive root "C:\"
+		if((sep == (dir + 2)) && (':' == dir[1]))
+		{
+			sep[1] = 0;
+		}
+		else
+		{
+			*sep = 0;
+		}
+	}
+	else if(sep == dir)
+	{
+		dir[1] = 0;
+	}
+}
+
+static void join_dir_entry(const char *cwd, const char *name, char out[1024])
+{
+	const size_t cl = strlen(cwd);
+	const size_t el = strlen(name);
+	const bool trailing_sep = (cl > 0) && (('/' == cwd[cl - 1]) || ('\\' == cwd[cl - 1]));
+	const size_t need = cl + (trailing_sep ? 0 : 1) + el + 1;
+	if(need > 1024)
+	{
+		out[0] = 0;
+		return;
+	}
+	memcpy(out, cwd, cl);
+	size_t pos = cl;
+	if(!trailing_sep)
+	{
+		out[pos++] = '/';
+	}
+	memcpy(out + pos, name, el + 1);
+}
+
+ui_picker_result_t ui_picker_draw(ui_picker_t *p, Rectangle r, const char *title, const char *exts, Font reg, Font bold)
+{
+	// Drag-and-drop support
+	if(IsFileDropped())
+	{
+		FilePathList dropped = LoadDroppedFiles();
+		bool picked = false;
+		for(unsigned int i = 0; i < dropped.count; ++i)
+		{
+			if(matches_exts(dropped.paths[i], exts))
+			{
+				snprintf(p->selected, sizeof(p->selected), "%s", dropped.paths[i]);
+				picked = true;
+				break;
+			}
+		}
+		UnloadDroppedFiles(dropped);
+		if(picked)
+		{
+			return PICKER_SELECTED;
+		}
+	}
+
+	// Live search typing (any printable character filters immediately)
+	bool filter_changed = false;
+	for(int ch = GetCharPressed(); ch; ch = GetCharPressed())
+	{
+		if((ch >= 0x20) && (ch < 0x7F))
+		{
+			if(('/' == ch) && (0 == p->filter_len))
+			{
+				continue; // '/' is a standard focus-search key, don't put it in the filter
+			}
+			if(p->filter_len < ((int)sizeof(p->filter) - 1))
+			{
+				p->filter[p->filter_len++] = (char)ch;
+				p->filter[p->filter_len] = 0;
+				filter_changed = true;
+			}
+		}
+	}
+
+	if(tui_key_repeat(KEY_BACKSPACE, &p->bs_repeat_ms))
+	{
+		if(p->filter_len > 0)
+		{
+			p->filter[--p->filter_len] = 0;
+			filter_changed = true;
+		}
+		else if(has_parent(p->cwd))
+		{
+			char parent[1024];
+			snprintf(parent, sizeof(parent), "%s", p->cwd);
+			go_parent(parent);
+			ui_picker_open(p, parent);
+			return PICKER_NONE;
+		}
+	}
+
+	if(IsKeyPressed(KEY_ESCAPE))
+	{
+		if(p->filter_len > 0)
+		{
+			p->filter[0] = 0;
+			p->filter_len = 0;
+			filter_changed = true;
+		}
+		else
+		{
+			return PICKER_BACK;
+		}
+	}
+
+	// Build filtered index list (-1 = virtual ".." parent dir)
+	static int vis[PICKER_MAX_ENTRIES + 1];
+	int nvis = 0;
+	if(has_parent(p->cwd) && (0 == p->filter_len))
+	{
+		vis[nvis++] = -1;
+	}
+	for(int i = 0; i < p->num_entries; ++i)
+	{
+		if('.' == p->entries[i].name[0])
+		{
+			continue;
+		}
+		if(!p->entries[i].is_dir && !matches_exts(p->entries[i].name, exts))
+		{
+			continue;
+		}
+		if(!contains_ci(p->entries[i].name, p->filter))
+		{
+			continue;
+		}
+		vis[nvis++] = i;
+	}
+
+	if(filter_changed)
+	{
+		p->cursor = 0;
+		p->scroll = 0;
+	}
+	if(p->cursor >= nvis) p->cursor = (nvis > 0) ? (nvis - 1) : 0;
+	if(p->cursor < 0) p->cursor = 0;
+
+	const float row_h = 24.0f;
+	const Rectangle list_r = { r.x + 12.0f, r.y + 68.0f, r.width - 24.0f, r.height - 80.0f };
+	int visible_rows = (int)(list_r.height / row_h);
+	if(visible_rows < 1) visible_rows = 1;
+
+	// Keyboard navigation (auto-scrolls to keep cursor in view)
+	bool moved = false;
+	if(tui_key_repeat(KEY_DOWN, &p->nav_repeat_ms))
+	{
+		if((p->cursor + 1) < nvis) { ++p->cursor; moved = true; }
+	}
+	else if(tui_key_repeat(KEY_UP, &p->nav_repeat_ms))
+	{
+		if(p->cursor > 0) { --p->cursor; moved = true; }
+	}
+	else if(tui_key_repeat(KEY_PAGE_DOWN, &p->nav_repeat_ms))
+	{
+		p->cursor += visible_rows;
+		if(p->cursor >= nvis) p->cursor = (nvis > 0) ? (nvis - 1) : 0;
+		moved = true;
+	}
+	else if(tui_key_repeat(KEY_PAGE_UP, &p->nav_repeat_ms))
+	{
+		p->cursor -= visible_rows;
+		if(p->cursor < 0) p->cursor = 0;
+		moved = true;
+	}
+	else if(IsKeyPressed(KEY_HOME))
+	{
+		p->cursor = 0;
+		moved = true;
+	}
+	else if(IsKeyPressed(KEY_END))
+	{
+		p->cursor = (nvis > 0) ? (nvis - 1) : 0;
+		moved = true;
+	}
+
+	if(moved)
+	{
+		if(p->cursor < p->scroll) p->scroll = p->cursor;
+		if(p->cursor >= (p->scroll + visible_rows)) p->scroll = p->cursor - visible_rows + 1;
+	}
+
+	// Mouse wheel scrolling anywhere over the picker box
+	if(CheckCollisionPointRec(GetMousePosition(), r))
+	{
+		const float wheel = GetMouseWheelMove();
+		if(0.0f != wheel)
+		{
+			p->scroll -= (wheel > 0.0f) ? 3 : -3;
+		}
+	}
+	const int max_scroll = (nvis > visible_rows) ? (nvis - visible_rows) : 0;
+	if(p->scroll > max_scroll) p->scroll = max_scroll;
+	if(p->scroll < 0) p->scroll = 0;
+
+	// Draw outer TUI box with item counter on top right
+	char count_str[64];
+	if(nvis > 0)
+	{
+		snprintf(count_str, sizeof(count_str), "%d/%d  |  drag & drop supported", p->cursor + 1, nvis);
+	}
+	else
+	{
+		snprintf(count_str, sizeof(count_str), "0 matches  |  drag & drop supported");
+	}
+	tui_box(r, title, count_str, TUI_BORDER_HI, TUI_CYAN, TUI_PANEL, bold);
+
+	// Line 1: CWD path + filter prompt
+	{
+		char cwd_line[1100];
+		snprintf(cwd_line, sizeof(cwd_line), "DIR: %s", p->cwd);
+		DrawTextEx(reg, cwd_line, (Vector2){ r.x + 16.0f, r.y + 14.0f }, 13.5f, 0.0f, TUI_MUTED);
+
+		const float fy = r.y + 36.0f;
+		const Rectangle fbar = { r.x + 12.0f, fy, r.width - 24.0f, 24.0f };
+		DrawRectangleRec(fbar, TUI_BG);
+		DrawRectangleLines((int)fbar.x, (int)fbar.y, (int)fbar.width, (int)fbar.height, p->filter_len ? TUI_CYAN : TUI_BORDER);
+
+		const bool blink = ((plat_get_ms() / 500) & 1) == 0;
+		char ftxt[192];
+		if(p->filter_len > 0)
+		{
+			snprintf(ftxt, sizeof(ftxt), "/ %s%s", p->filter, blink ? "_" : "");
+			DrawTextEx(bold, ftxt, (Vector2){ fbar.x + 8.0f, fbar.y + 4.0f }, 14.0f, 0.0f, TUI_AMBER);
+		}
+		else
+		{
+			snprintf(ftxt, sizeof(ftxt), "/ type to filter (%s)...%s", exts, blink ? "_" : "");
+			DrawTextEx(reg, ftxt, (Vector2){ fbar.x + 8.0f, fbar.y + 4.0f }, 13.5f, 0.0f, TUI_MUTED);
+		}
+	}
+
+	// File list area + TUI scrollbar
+	DrawRectangleRec(list_r, TUI_BG);
+	DrawRectangleLines((int)list_r.x, (int)list_r.y, (int)list_r.width, (int)list_r.height, TUI_BORDER);
+
+	const float sb_w = 12.0f;
+	const float inner_w = list_r.width - sb_w - 4.0f;
+	int activate_idx = -2;
+
+	if(IsKeyPressed(KEY_ENTER) && (nvis > 0))
+	{
+		activate_idx = p->cursor;
+	}
+
+	BeginScissorMode((int)list_r.x + 1, (int)list_r.y + 1, (int)inner_w + 2, (int)list_r.height - 2);
+	const Vector2 mp = GetMousePosition();
+	const bool mmoved = tui_mouse_moved();
+	for(int row_i = 0; (row_i < visible_rows) && ((p->scroll + row_i) < nvis); ++row_i)
+	{
+		const int vi = p->scroll + row_i;
+		const int ei = vis[vi];
+		const Rectangle row = { list_r.x + 2.0f, list_r.y + 2.0f + ((float)row_i * row_h), inner_w, row_h };
+		const bool hov = CheckCollisionPointRec(mp, row);
+		if(hov && (mmoved || IsMouseButtonPressed(MOUSE_BUTTON_LEFT)))
+		{
+			p->cursor = vi;
+		}
+		const bool sel = (vi == p->cursor);
+
+		if(sel)
+		{
+			DrawRectangleRec(row, TUI_SEL_BG);
+		}
+
+		const bool is_parent = (-1 == ei);
+		const bool is_dir = is_parent || p->entries[ei].is_dir;
+		const char *name = is_parent ? ".." : p->entries[ei].name;
+
+		char left_txt[320];
+		snprintf(left_txt, sizeof(left_txt), "%s %s%s", sel ? ">" : " ", name, is_dir ? "/" : "");
+		const Color col = sel ? (is_dir ? TUI_AMBER : TUI_BRIGHT) : (is_dir ? TUI_CYAN : TUI_GREEN);
+		DrawTextEx(sel ? bold : reg, left_txt, (Vector2){ row.x + 6.0f, row.y + 4.0f }, 14.0f, 0.0f, col);
+
+		// Right-aligned metadata (<DIR> or file size)
+		char meta[32];
+		if(is_parent) snprintf(meta, sizeof(meta), " <UP>   ");
+		else if(is_dir) snprintf(meta, sizeof(meta), " <DIR>  ");
+		else fmt_size(p->entries[ei].size, meta, sizeof(meta));
+
+		const Vector2 msz = MeasureTextEx(reg, meta, 13.0f, 0.0f);
+		DrawTextEx(reg, meta, (Vector2){ row.x + row.width - msz.x - 8.0f, row.y + 5.0f }, 13.0f, 0.0f, sel ? TUI_TEXT : TUI_MUTED);
+
+		if(hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
+		{
+			activate_idx = vi;
+		}
+	}
+
+	if(0 == nvis)
+	{
+		DrawTextEx(reg, p->filter_len ? "  No matching files for current filter. Press Esc to clear filter."
+									  : "  No matching files here. Navigate with .. or drag & drop a file onto the window.",
+			(Vector2){ list_r.x + 12.0f, list_r.y + 14.0f }, 14.0f, 0.0f, TUI_MUTED);
+	}
+	EndScissorMode();
+
+	// Scrollbar track & thumb
+	{
+		const float sx = list_r.x + list_r.width - sb_w;
+		DrawLine((int)sx, (int)list_r.y, (int)sx, (int)(list_r.y + list_r.height), TUI_BORDER);
+		if(nvis > visible_rows)
+		{
+			const float track_h = list_r.height - 6.0f;
+			float thumb_h = track_h * ((float)visible_rows / (float)nvis);
+			if(thumb_h < 20.0f) thumb_h = 20.0f;
+			const float frac = (float)p->scroll / (float)max_scroll;
+			const float ty = list_r.y + 3.0f + ((track_h - thumb_h) * frac);
+			DrawRectangle((int)(sx + 3.0f), (int)ty, 6, (int)thumb_h, TUI_CYAN);
+		}
+	}
+
+	if(activate_idx >= 0)
+	{
+		const int ei = vis[activate_idx];
+		if(-1 == ei)
+		{
+			char parent[1024];
+			snprintf(parent, sizeof(parent), "%s", p->cwd);
+			go_parent(parent);
+			ui_picker_open(p, parent);
+		}
+		else if(p->entries[ei].is_dir)
+		{
+			char next[1024];
+			join_dir_entry(p->cwd, p->entries[ei].name, next);
+			if(next[0])
+			{
+				ui_picker_open(p, next);
+			}
+		}
+		else
+		{
+			join_dir_entry(p->cwd, p->entries[ei].name, p->selected);
+			if(p->selected[0])
+			{
+				return PICKER_SELECTED;
+			}
+		}
+	}
+
+	return PICKER_NONE;
+}
