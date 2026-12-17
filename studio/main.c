@@ -8,6 +8,7 @@
 #include "bookmarks.h"
 #include "config.h"
 #include "crt_intro.h"
+#include "models.h"
 #include "plat.h"
 #include "stats_view.h"
 #include "term.h"
@@ -22,12 +23,14 @@
 typedef enum app_screen
 {
 	SCREEN_AGENT = 0,
+	SCREEN_MODEL,
 	SCREEN_MODE,
 	SCREEN_PICK_ROM,
 	SCREEN_PICK_REPLAY,
 	SCREEN_BOOKMARKS,
 	SCREEN_PLAY,
 	SCREEN_GOAL,
+	SCREEN_CONFIRM_LAUNCH,
 	SCREEN_WORKSPACE
 }
 app_screen_t;
@@ -54,10 +57,14 @@ typedef struct app_state
 	agent_kind_t selected_agent;
 	bool agent_installed;
 	int agent_cursor;
-	bool editing_model;
-	char model_buf[128];
-	int model_len;
-	u64 model_bs_ms;
+
+	model_catalog_t models;
+	int model_cursor;
+	int model_scroll;
+	int effort_cursor;
+	char launch_model[128];
+	char launch_effort[32];
+	char launch_effort_name[32];
 
 	studio_workflow_t workflow;
 	int mode_cursor;
@@ -77,6 +84,10 @@ typedef struct app_state
 	char goal[1024];
 	int goal_len;
 	u64 goal_bs_ms;
+
+	char pending_prompt[4096];
+	float prompt_scroll;
+	u64 prompt_key_ms;
 
 	emu_view_t emu;
 	bool emu_active;
@@ -342,7 +353,7 @@ static bool start_workspace(app_state_t *app)
 
 	const char *argv[32];
 	char storage[32][512];
-	agent_build_argv(&app->agents[app->selected_agent], app->repo_root, app->cfg.default_model, prompt, argv, storage);
+	agent_build_argv(&app->agents[app->selected_agent], app->repo_root, app->launch_model, app->launch_effort, prompt, argv, storage);
 	chat_log_open(app, argv);
 
 	char env_stats[1152], env_live[1152], env_save[1152], env_act[1152], env_find[1152], env_media[1152];
@@ -386,10 +397,18 @@ static void draw_tui_topbar(const app_state_t *app, const char *crumb)
 
 	if(app->agent_installed)
 	{
-		char tag[192];
-		if(app->cfg.default_model[0])
+		char tag[224];
+		if(app->launch_model[0] && app->launch_effort[0])
 		{
-			snprintf(tag, sizeof(tag), "AGENT: %.32s (%.64s)", app->agents[app->selected_agent].display_name, app->cfg.default_model);
+			snprintf(tag, sizeof(tag), "AGENT: %.32s (%.64s / %.24s)", app->agents[app->selected_agent].display_name, app->launch_model, app->launch_effort);
+		}
+		else if(app->launch_model[0])
+		{
+			snprintf(tag, sizeof(tag), "AGENT: %.32s (%.64s)", app->agents[app->selected_agent].display_name, app->launch_model);
+		}
+		else if(app->launch_effort[0])
+		{
+			snprintf(tag, sizeof(tag), "AGENT: %.32s (effort: %.24s)", app->agents[app->selected_agent].display_name, app->launch_effort);
 		}
 		else
 		{
@@ -424,6 +443,37 @@ static float draw_error_box(const app_state_t *app, float y)
 	return y + 50.0f;
 }
 
+static void apply_model_selection(app_state_t *app, int m_idx, int e_idx, bool save_cfg)
+{
+	models_resolve_launch(&app->models, m_idx, e_idx,
+		app->launch_model, sizeof(app->launch_model),
+		app->launch_effort, sizeof(app->launch_effort),
+		app->launch_effort_name, sizeof(app->launch_effort_name));
+	if(save_cfg && ((int)app->selected_agent >= 0) && ((int)app->selected_agent < AGENT_COUNT))
+	{
+		snprintf(app->cfg.agent_model[app->selected_agent], sizeof(app->cfg.agent_model[app->selected_agent]), "%s", app->launch_model);
+		snprintf(app->cfg.agent_effort[app->selected_agent], sizeof(app->cfg.agent_effort[app->selected_agent]), "%s", app->launch_effort_name);
+		config_save(&app->cfg);
+	}
+}
+
+static void enter_model_screen(app_state_t *app, bool force_reload)
+{
+	const agent_kind_t k = app->selected_agent;
+	if(force_reload || !app->models.loaded || (app->models.agent != k))
+	{
+		models_begin_load(&app->models, &app->agents[k], app->repo_root);
+	}
+	if(app->models.loaded)
+	{
+		models_find_selection(&app->models, app->cfg.agent_model[k], app->cfg.agent_effort[k], &app->model_cursor, &app->effort_cursor);
+		apply_model_selection(app, app->model_cursor, app->effort_cursor, false);
+	}
+	app->model_scroll = 0;
+	app->banner_err[0] = 0;
+	app->screen = SCREEN_MODEL;
+}
+
 static void select_agent_now(app_state_t *app, int idx)
 {
 	if((idx < 0) || (idx >= AGENT_COUNT))
@@ -445,7 +495,7 @@ static void select_agent_now(app_state_t *app, int idx)
 		config_save(&app->cfg);
 		app->banner_err[0] = 0;
 		app->mode_cursor = 0;
-		app->screen = SCREEN_MODE;
+		enter_model_screen(app, false);
 	}
 	else
 	{
@@ -459,56 +509,19 @@ static void screen_agent(app_state_t *app)
 	float y = draw_ascii_banner(app, 44.0f);
 	y = draw_error_box(app, y);
 
-	if(app->editing_model)
+	if(IsKeyPressed(KEY_DOWN) || IsKeyPressed(KEY_J))
 	{
-		for(int ch = GetCharPressed(); ch; ch = GetCharPressed())
-		{
-			if((ch >= 0x20) && (ch < 0x7F) && (app->model_len < ((int)sizeof(app->model_buf) - 1)))
-			{
-				app->model_buf[app->model_len++] = (char)ch;
-				app->model_buf[app->model_len] = 0;
-			}
-		}
-		if(tui_key_repeat(KEY_BACKSPACE, &app->model_bs_ms) && (app->model_len > 0))
-		{
-			app->model_buf[--app->model_len] = 0;
-		}
-		if(IsKeyPressed(KEY_ENTER))
-		{
-			snprintf(app->cfg.default_model, sizeof(app->cfg.default_model), "%s", app->model_buf);
-			config_save(&app->cfg);
-			app->editing_model = false;
-		}
-		else if(IsKeyPressed(KEY_ESCAPE))
-		{
-			app->editing_model = false;
-		}
+		app->agent_cursor = (app->agent_cursor + 1) % AGENT_COUNT;
 	}
-	else
+	else if(IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_K))
 	{
-		if(IsKeyPressed(KEY_DOWN) || IsKeyPressed(KEY_J))
-		{
-			app->agent_cursor = (app->agent_cursor + 1) % AGENT_COUNT;
-		}
-		else if(IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_K))
-		{
-			app->agent_cursor = (app->agent_cursor + AGENT_COUNT - 1) % AGENT_COUNT;
-		}
-		else if(IsKeyPressed(KEY_ONE)) { app->agent_cursor = 0; select_agent_now(app, 0); return; }
-		else if(IsKeyPressed(KEY_TWO)) { app->agent_cursor = 1; select_agent_now(app, 1); return; }
-		else if(IsKeyPressed(KEY_THREE)) { app->agent_cursor = 2; select_agent_now(app, 2); return; }
-		else if(IsKeyPressed(KEY_R)) { agent_detect_all(app->agents); }
-		else if(IsKeyPressed(KEY_M))
-		{
-			app->editing_model = true;
-			snprintf(app->model_buf, sizeof(app->model_buf), "%s", app->cfg.default_model);
-			app->model_len = (int)strlen(app->model_buf);
-			while(GetCharPressed())
-			{
-			}
-		}
-		else if(IsKeyPressed(KEY_ENTER)) { select_agent_now(app, app->agent_cursor); return; }
+		app->agent_cursor = (app->agent_cursor + AGENT_COUNT - 1) % AGENT_COUNT;
 	}
+	else if(IsKeyPressed(KEY_ONE)) { app->agent_cursor = 0; select_agent_now(app, 0); return; }
+	else if(IsKeyPressed(KEY_TWO)) { app->agent_cursor = 1; select_agent_now(app, 1); return; }
+	else if(IsKeyPressed(KEY_THREE)) { app->agent_cursor = 2; select_agent_now(app, 2); return; }
+	else if(IsKeyPressed(KEY_R)) { agent_detect_all(app->agents); }
+	else if(IsKeyPressed(KEY_ENTER)) { select_agent_now(app, app->agent_cursor); return; }
 
 	const float w = (float)GetScreenWidth() - 48.0f;
 	const Rectangle list_box = { 24.0f, y, w, 178.0f };
@@ -521,7 +534,7 @@ static void screen_agent(app_state_t *app)
 	{
 		const agent_info_t *a = app->agents + i;
 		const Rectangle row = { list_box.x + 10.0f, list_box.y + 22.0f + ((float)i * 48.0f), list_box.width - 20.0f, 42.0f };
-		const bool hov = !app->editing_model && CheckCollisionPointRec(mp, row);
+		const bool hov = CheckCollisionPointRec(mp, row);
 		if(hov && (mmoved || IsMouseButtonPressed(MOUSE_BUTTON_LEFT)))
 		{
 			app->agent_cursor = i;
@@ -559,16 +572,17 @@ static void screen_agent(app_state_t *app)
 
 	// Config & Install Preview panel
 	y += list_box.height + 18.0f;
-	const Rectangle det_box = { 24.0f, y, w, 162.0f };
+	const float det_h = app->cfg.last_dir[0] ? 124.0f : 98.0f;
+	const Rectangle det_box = { 24.0f, y, w, det_h };
 	const agent_info_t *cur = app->agents + app->agent_cursor;
-	tui_box(det_box, "INSTALL & USER CONFIG", app->cfg.config_path, app->editing_model ? TUI_AMBER : TUI_BORDER, TUI_TEAL, TUI_PANEL, app->tr.font_bold);
+	tui_box(det_box, "INSTALL & USER CONFIG", app->cfg.config_path, TUI_BORDER, TUI_TEAL, TUI_PANEL, app->tr.font_bold);
 
 	const char *base_dst = (AGENT_CLAUDE == cur->kind) ? "CLAUDE.md" : "AGENTS.md";
 	const char *skills_dst = (AGENT_CLAUDE == cur->kind) ? ".claude/skills/<skill>/SKILL.md" : ".agents/skills/<skill>/SKILL.md";
 	const char *mcp_dst = (AGENT_CLAUDE == cur->kind) ? ".mcp.json"
 		: ((AGENT_AGY == cur->kind) ? ".agents/plugins/pnes/{plugin.json, mcp_config.json}" : ".codex/config.toml (+ -c overrides)");
 
-	char l1[160], l2[160], l3[160], l4[200];
+	char l1[160], l2[160], l3[160];
 	snprintf(l1, sizeof(l1), "Base Instructions : .no-agent-access/BASE.md   ->  %s", base_dst);
 	snprintf(l2, sizeof(l2), "Skills & Shared   : .no-agent-access/skills/*  ->  %s", skills_dst);
 	snprintf(l3, sizeof(l3), "MCP Descriptor    : .no-agent-access/mcp/*     ->  %s", mcp_dst);
@@ -576,45 +590,19 @@ static void screen_agent(app_state_t *app)
 	DrawTextEx(app->tr.font_reg, l2, (Vector2){ det_box.x + 16.0f, det_box.y + 42.0f }, 13.5f, 0.0f, TUI_TEXT);
 	DrawTextEx(app->tr.font_reg, l3, (Vector2){ det_box.x + 16.0f, det_box.y + 64.0f }, 13.5f, 0.0f, TUI_TEXT);
 
-	// Default model row (editable with [M])
-	const float my = det_box.y + 96.0f;
-	DrawTextEx(app->tr.font_bold, "Default Model     :", (Vector2){ det_box.x + 16.0f, my + 4.0f }, 13.5f, 0.0f, app->editing_model ? TUI_AMBER : TUI_CYAN);
-	const Rectangle mbox = { det_box.x + 188.0f, my, det_box.width - 208.0f, 26.0f };
-	DrawRectangleRec(mbox, TUI_BG);
-	DrawRectangleLines((int)mbox.x, (int)mbox.y, (int)mbox.width, (int)mbox.height, app->editing_model ? TUI_AMBER : TUI_BORDER);
-	if(app->editing_model)
-	{
-		const bool blink = ((plat_get_ms() / 450) & 1) == 0;
-		snprintf(l4, sizeof(l4), "%s%s  (Enter save, Esc cancel, empty = agent default)", app->model_buf, blink ? "_" : "");
-		DrawTextEx(app->tr.font_bold, l4, (Vector2){ mbox.x + 8.0f, mbox.y + 5.0f }, 13.5f, 0.0f, TUI_AMBER);
-	}
-	else
-	{
-		snprintf(l4, sizeof(l4), "%s", app->cfg.default_model[0] ? app->cfg.default_model : "(agent default - press [M] to set)");
-		DrawTextEx(app->tr.font_reg, l4, (Vector2){ mbox.x + 8.0f, mbox.y + 5.0f }, 13.5f, 0.0f, app->cfg.default_model[0] ? TUI_BRIGHT : TUI_MUTED);
-	}
 	if(app->cfg.last_dir[0])
 	{
 		char ld[300];
 		snprintf(ld, sizeof(ld), "Last Directory    : %.240s", app->cfg.last_dir);
-		DrawTextEx(app->tr.font_reg, ld, (Vector2){ det_box.x + 16.0f, det_box.y + 132.0f }, 13.0f, 0.0f, TUI_MUTED);
+		DrawTextEx(app->tr.font_reg, ld, (Vector2){ det_box.x + 16.0f, det_box.y + 94.0f }, 13.0f, 0.0f, TUI_MUTED);
 	}
 
 	const float ay = y + det_box.height + 16.0f;
-	if(tui_action((Rectangle){ 24.0f, ay, 175.0f, 34.0f }, "R", "Rescan PATH", app->tr.font_reg, app->tr.font_bold, TUI_CYAN, false, !app->editing_model))
+	if(tui_action((Rectangle){ 24.0f, ay, 175.0f, 34.0f }, "R", "Rescan PATH", app->tr.font_reg, app->tr.font_bold, TUI_CYAN, false, true))
 	{
 		agent_detect_all(app->agents);
 	}
-	if(tui_action((Rectangle){ 212.0f, ay, 185.0f, 34.0f }, "M", "Default Model", app->tr.font_reg, app->tr.font_bold, TUI_AMBER, app->editing_model, !app->editing_model))
-	{
-		app->editing_model = true;
-		snprintf(app->model_buf, sizeof(app->model_buf), "%s", app->cfg.default_model);
-		app->model_len = (int)strlen(app->model_buf);
-		while(GetCharPressed())
-		{
-		}
-	}
-	if(tui_action((Rectangle){ 410.0f, ay, 240.0f, 34.0f }, "Enter", "Install & Continue", app->tr.font_reg, app->tr.font_bold, TUI_GREEN, true, cur->found && !app->editing_model))
+	if(tui_action((Rectangle){ 212.0f, ay, 240.0f, 34.0f }, "Enter", "Install & Continue", app->tr.font_reg, app->tr.font_bold, TUI_GREEN, true, cur->found))
 	{
 		select_agent_now(app, app->agent_cursor);
 		return;
@@ -624,8 +612,307 @@ static void screen_agent(app_state_t *app)
 		{ "Up/Down", "Navigate" },
 		{ "Enter", "Install & Continue" },
 		{ "1-3", "Quick Pick" },
-		{ "M", "Default Model" },
 		{ "R", "Rescan PATH" }
+	};
+	tui_footer(hints, 4, app->tr.font_reg, app->tr.font_bold);
+}
+
+static void screen_model(app_state_t *app)
+{
+	draw_tui_topbar(app, "/ select-model");
+	float y = draw_ascii_banner(app, 44.0f);
+	y = draw_error_box(app, y);
+
+	if(app->models.loading && models_poll_load(&app->models))
+	{
+		models_find_selection(&app->models, app->cfg.agent_model[app->selected_agent], app->cfg.agent_effort[app->selected_agent], &app->model_cursor, &app->effort_cursor);
+		apply_model_selection(app, app->model_cursor, app->effort_cursor, false);
+	}
+
+	const float w = (float)GetScreenWidth() - 48.0f;
+	const float h = (float)GetScreenHeight();
+
+	if(IsKeyPressed(KEY_ESCAPE))
+	{
+		app->banner_err[0] = 0;
+		app->screen = SCREEN_AGENT;
+		return;
+	}
+
+	if(app->models.loading)
+	{
+		static const char *const spin_chars[4] = { "|", "/", "-", "\\" };
+		const char *sp = spin_chars[(plat_get_ms() / 110) & 3];
+		const Rectangle lbox = { 24.0f, y, w, 120.0f };
+		tui_box(lbox, "LOADING MODELS", app->models.source_note, TUI_BORDER_HI, TUI_CYAN, TUI_PANEL, app->tr.font_bold);
+		char msg[160];
+		snprintf(msg, sizeof(msg), "[%s] Fetching available models for %s...", sp, app->agents[app->selected_agent].display_name);
+		DrawTextEx(app->tr.font_bold, msg, (Vector2){ lbox.x + 18.0f, lbox.y + 44.0f }, 15.0f, 0.0f, TUI_CYAN);
+		DrawTextEx(app->tr.font_reg, "Press Esc to go back to agent selection.", (Vector2){ lbox.x + 18.0f, lbox.y + 74.0f }, 13.0f, 0.0f, TUI_MUTED);
+
+		static const tui_hint_t lhints[] = {
+			{ "Esc", "Change Agent" }
+		};
+		tui_footer(lhints, 1, app->tr.font_reg, app->tr.font_bold);
+		return;
+	}
+
+	if(app->models.count <= 0)
+	{
+		models_find_selection(&app->models, NULL, NULL, &app->model_cursor, &app->effort_cursor);
+	}
+	if(app->model_cursor >= app->models.count) app->model_cursor = 0;
+	model_option_t *cur_m = (app->models.count > 0) ? (app->models.items + app->model_cursor) : NULL;
+	if(cur_m && ((app->effort_cursor < 0) || (app->effort_cursor >= cur_m->num_efforts)))
+	{
+		app->effort_cursor = cur_m->default_effort;
+	}
+
+	bool model_changed = false;
+	if(app->models.count > 0)
+	{
+		if(IsKeyPressed(KEY_DOWN) || IsKeyPressed(KEY_J))
+		{
+			app->model_cursor = (app->model_cursor + 1) % app->models.count;
+			model_changed = true;
+		}
+		else if(IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_K))
+		{
+			app->model_cursor = (app->model_cursor + app->models.count - 1) % app->models.count;
+			model_changed = true;
+		}
+		else if(IsKeyPressed(KEY_LEFT) || IsKeyPressed(KEY_H))
+		{
+			if(cur_m && (cur_m->num_efforts > 0))
+			{
+				app->effort_cursor = (app->effort_cursor + cur_m->num_efforts - 1) % cur_m->num_efforts;
+				apply_model_selection(app, app->model_cursor, app->effort_cursor, false);
+			}
+		}
+		else if(IsKeyPressed(KEY_RIGHT) || IsKeyPressed(KEY_L))
+		{
+			if(cur_m && (cur_m->num_efforts > 0))
+			{
+				app->effort_cursor = (app->effort_cursor + 1) % cur_m->num_efforts;
+				apply_model_selection(app, app->model_cursor, app->effort_cursor, false);
+			}
+		}
+		else if(IsKeyPressed(KEY_R))
+		{
+			enter_model_screen(app, true);
+			return;
+		}
+		else if(IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER))
+		{
+			apply_model_selection(app, app->model_cursor, app->effort_cursor, true);
+			app->screen = SCREEN_MODE;
+			return;
+		}
+		else
+		{
+			for(int k = 0; (k < 9) && (k < app->models.count); ++k)
+			{
+				if(IsKeyPressed(KEY_ONE + k))
+				{
+					app->model_cursor = k;
+					model_changed = true;
+					break;
+				}
+			}
+		}
+	}
+
+	if(model_changed && (app->models.count > 0))
+	{
+		cur_m = app->models.items + app->model_cursor;
+		app->effort_cursor = cur_m->default_effort;
+		apply_model_selection(app, app->model_cursor, app->effort_cursor, false);
+	}
+
+	// Layout: Model list box + Effort box + Action buttons + Footer
+	const float effort_h = 104.0f;
+	const float act_h = 52.0f;
+	float list_h = (h - y - effort_h - act_h - TUI_FOOTER_H - 36.0f);
+	if(list_h < 150.0f) list_h = 150.0f;
+
+	const Rectangle list_box = { 24.0f, y, w, list_h };
+	tui_box(list_box, "SELECT MODEL", app->models.source_note, TUI_BORDER_HI, TUI_CYAN, TUI_PANEL, app->tr.font_bold);
+
+	const float row_h = 36.0f;
+	const float inner_y = list_box.y + 18.0f;
+	const float inner_h = list_box.height - 26.0f;
+	const int vis_rows = ((int)(inner_h / row_h) > 1) ? (int)(inner_h / row_h) : 1;
+
+	if(CheckCollisionPointRec(GetMousePosition(), list_box))
+	{
+		const float wh = GetMouseWheelMove();
+		if(wh > 0.0f) app->model_scroll -= 2;
+		else if(wh < 0.0f) app->model_scroll += 2;
+	}
+	if(model_changed)
+	{
+		if(app->model_cursor < app->model_scroll) app->model_scroll = app->model_cursor;
+		if(app->model_cursor >= (app->model_scroll + vis_rows)) app->model_scroll = app->model_cursor - vis_rows + 1;
+	}
+	const int max_sc = (app->models.count > vis_rows) ? (app->models.count - vis_rows) : 0;
+	if(app->model_scroll < 0) app->model_scroll = 0;
+	if(app->model_scroll > max_sc) app->model_scroll = max_sc;
+
+	const Vector2 mp = GetMousePosition();
+	const bool mmoved = tui_mouse_moved();
+	BeginScissorMode((int)(list_box.x + 6.0f), (int)inner_y, (int)(list_box.width - 12.0f), (int)inner_h);
+	for(int i = app->model_scroll; (i < app->models.count) && (i < (app->model_scroll + vis_rows + 1)); ++i)
+	{
+		const model_option_t *m = app->models.items + i;
+		const Rectangle row = { list_box.x + 10.0f, inner_y + ((float)(i - app->model_scroll) * row_h), list_box.width - 28.0f, row_h - 4.0f };
+		const bool hov = CheckCollisionPointRec(mp, list_box) && CheckCollisionPointRec(mp, row);
+		if(hov && mmoved && (i != app->model_cursor))
+		{
+			app->model_cursor = i;
+			cur_m = app->models.items + i;
+			app->effort_cursor = cur_m->default_effort;
+			apply_model_selection(app, app->model_cursor, app->effort_cursor, false);
+		}
+		if(hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
+		{
+			if(i == app->model_cursor)
+			{
+				apply_model_selection(app, app->model_cursor, app->effort_cursor, true);
+				EndScissorMode();
+				app->screen = SCREEN_MODE;
+				return;
+			}
+			app->model_cursor = i;
+			cur_m = app->models.items + i;
+			app->effort_cursor = cur_m->default_effort;
+			apply_model_selection(app, app->model_cursor, app->effort_cursor, false);
+		}
+
+		const bool sel = (i == app->model_cursor);
+		DrawRectangleRec(row, sel ? TUI_SEL_BG : (hov ? TUI_HOV_BG : TUI_BG));
+		DrawRectangleLines((int)row.x, (int)row.y, (int)row.width, (int)row.height, sel ? TUI_CYAN : TUI_BORDER);
+
+		char head[160];
+		if(i < 9) snprintf(head, sizeof(head), "%s [%d] %s", sel ? ">" : " ", i + 1, m->label);
+		else snprintf(head, sizeof(head), "%s     %s", sel ? ">" : " ", m->label);
+		DrawTextEx(sel ? app->tr.font_bold : app->tr.font_reg, head, (Vector2){ row.x + 10.0f, row.y + 8.0f }, 14.5f, 0.0f, sel ? TUI_BRIGHT : TUI_TEXT);
+
+		if(0 == i)
+		{
+			tui_badge(row.x + row.width - 78.0f, row.y + 6.0f, "BEST", (Color){ 18, 62, 46, 255 }, TUI_GREEN, app->tr.font_bold);
+		}
+		if(m->id[0])
+		{
+			const Vector2 isz = MeasureTextEx(app->tr.font_reg, m->id, 12.5f, 0.0f);
+			const float ix = row.x + row.width - isz.x - ((0 == i) ? 92.0f : 12.0f);
+			if(ix > (row.x + 280.0f))
+			{
+				DrawTextEx(app->tr.font_reg, m->id, (Vector2){ ix, row.y + 9.0f }, 12.5f, 0.0f, TUI_MUTED);
+			}
+		}
+	}
+	EndScissorMode();
+
+	// Scrollbar for model list if overflowing
+	if(max_sc > 0)
+	{
+		const float sb_x = list_box.x + list_box.width - 13.0f;
+		const float th = ((inner_h * ((float)vis_rows / (float)app->models.count)) > 24.0f)
+			? (inner_h * ((float)vis_rows / (float)app->models.count)) : 24.0f;
+		const float ty = inner_y + ((inner_h - th) * ((float)app->model_scroll / (float)max_sc));
+		DrawRectangle((int)sb_x, (int)ty, 7, (int)th, TUI_CYAN);
+	}
+
+	// Reasoning Effort selector box
+	y += list_box.height + 16.0f;
+	const Rectangle eff_box = { 24.0f, y, w, effort_h };
+	tui_box(eff_box, "REASONING EFFORT", "Left/Right or click to pick", TUI_BORDER_HI, TUI_AMBER, TUI_PANEL, app->tr.font_bold);
+
+	if(cur_m)
+	{
+		float px = eff_box.x + 14.0f;
+		const float py = eff_box.y + 22.0f;
+		for(int e = 0; e < cur_m->num_efforts; ++e)
+		{
+			const char *ename = cur_m->efforts[e][0] ? cur_m->efforts[e] : "default";
+			const float pw = MeasureTextEx(app->tr.font_bold, ename, 14.0f, 0.0f).x + 28.0f;
+			const Rectangle pr = { px, py, pw, 32.0f };
+			const bool sel = (e == app->effort_cursor);
+			const bool hov = CheckCollisionPointRec(mp, pr);
+			DrawRectangleRec(pr, sel ? (Color){ 54, 42, 22, 255 } : (hov ? TUI_HOV_BG : TUI_BG));
+			DrawRectangleLines((int)pr.x, (int)pr.y, (int)pr.width, (int)pr.height, sel ? TUI_AMBER : TUI_BORDER);
+			DrawTextEx(sel ? app->tr.font_bold : app->tr.font_reg, ename, (Vector2){ pr.x + 14.0f, pr.y + 8.0f }, 14.0f, 0.0f, sel ? TUI_AMBER : TUI_TEXT);
+			if(hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
+			{
+				app->effort_cursor = e;
+				apply_model_selection(app, app->model_cursor, app->effort_cursor, false);
+			}
+			px += pw + 10.0f;
+		}
+
+		// Live launch-flags preview
+		char preview[256];
+		char fm[128], fe[32], fen[32];
+		models_resolve_launch(&app->models, app->model_cursor, app->effort_cursor, fm, sizeof(fm), fe, sizeof(fe), fen, sizeof(fen));
+		if(fm[0] && fe[0])
+		{
+			if(AGENT_CODEX == app->selected_agent)
+			{
+				snprintf(preview, sizeof(preview), "Launch flags:  --model %s  -c model_reasoning_effort=\"%s\"", fm, fe);
+			}
+			else
+			{
+				snprintf(preview, sizeof(preview), "Launch flags:  --model %s  --effort %s", fm, fe);
+			}
+		}
+		else if(fm[0])
+		{
+			snprintf(preview, sizeof(preview), "Launch flags:  --model %s", fm);
+		}
+		else if(fe[0])
+		{
+			if(AGENT_CODEX == app->selected_agent)
+			{
+				snprintf(preview, sizeof(preview), "Launch flags:  -c model_reasoning_effort=\"%s\"", fe);
+			}
+			else
+			{
+				snprintf(preview, sizeof(preview), "Launch flags:  --effort %s", fe);
+			}
+		}
+		else
+		{
+			snprintf(preview, sizeof(preview), "Launch flags:  (CLI default model & effort)");
+		}
+		DrawTextEx(app->tr.font_reg, preview, (Vector2){ eff_box.x + 14.0f, eff_box.y + 70.0f }, 13.0f, 0.0f, TUI_TEAL);
+	}
+
+	// Bottom action buttons
+	const float ay = y + eff_box.height + 16.0f;
+	if(tui_action((Rectangle){ 24.0f, ay, 185.0f, 34.0f }, "Esc", "Change Agent", app->tr.font_reg, app->tr.font_bold, TUI_AMBER, false, true))
+	{
+		app->banner_err[0] = 0;
+		app->screen = SCREEN_AGENT;
+		return;
+	}
+	if(tui_action((Rectangle){ 222.0f, ay, 175.0f, 34.0f }, "R", "Refresh List", app->tr.font_reg, app->tr.font_bold, TUI_CYAN, false, true))
+	{
+		enter_model_screen(app, true);
+		return;
+	}
+	if(tui_action((Rectangle){ 410.0f, ay, 210.0f, 34.0f }, "Enter", "Continue ->", app->tr.font_reg, app->tr.font_bold, TUI_GREEN, true, app->models.count > 0))
+	{
+		apply_model_selection(app, app->model_cursor, app->effort_cursor, true);
+		app->screen = SCREEN_MODE;
+		return;
+	}
+
+	static const tui_hint_t hints[] = {
+		{ "Up/Down", "Model" },
+		{ "Left/Right", "Effort" },
+		{ "Enter", "Continue" },
+		{ "R", "Refresh" },
+		{ "Esc", "Change Agent" }
 	};
 	tui_footer(hints, 5, app->tr.font_reg, app->tr.font_bold);
 }
@@ -652,6 +939,7 @@ static void screen_mode(app_state_t *app)
 	}
 	else if(IsKeyPressed(KEY_ONE)) { launch_mode(app, 0); return; }
 	else if(IsKeyPressed(KEY_TWO)) { launch_mode(app, 1); return; }
+	else if(IsKeyPressed(KEY_M)) { enter_model_screen(app, false); return; }
 	else if(IsKeyPressed(KEY_ENTER)) { launch_mode(app, app->mode_cursor); return; }
 	else if(IsKeyPressed(KEY_ESCAPE)) { app->banner_err[0] = 0; app->screen = SCREEN_AGENT; return; }
 
@@ -704,7 +992,12 @@ static void screen_mode(app_state_t *app)
 		app->screen = SCREEN_AGENT;
 		return;
 	}
-	if(tui_action((Rectangle){ 222.0f, y, 195.0f, 34.0f }, "Enter", "Continue ->", app->tr.font_reg, app->tr.font_bold, TUI_CYAN, true, true))
+	if(tui_action((Rectangle){ 222.0f, y, 195.0f, 34.0f }, "M", "Model & Effort", app->tr.font_reg, app->tr.font_bold, TUI_MAUVE, false, true))
+	{
+		enter_model_screen(app, false);
+		return;
+	}
+	if(tui_action((Rectangle){ 430.0f, y, 195.0f, 34.0f }, "Enter", "Continue ->", app->tr.font_reg, app->tr.font_bold, TUI_CYAN, true, true))
 	{
 		launch_mode(app, app->mode_cursor);
 		return;
@@ -714,9 +1007,10 @@ static void screen_mode(app_state_t *app)
 		{ "Up/Down", "Navigate" },
 		{ "Enter", "Select Workflow" },
 		{ "1-2", "Quick Pick" },
+		{ "M", "Model & Effort" },
 		{ "Esc", "Change Agent" }
 	};
-	tui_footer(hints, 4, app->tr.font_reg, app->tr.font_bold);
+	tui_footer(hints, 5, app->tr.font_reg, app->tr.font_bold);
 }
 
 static void screen_pick_rom(app_state_t *app)
@@ -796,7 +1090,10 @@ static void screen_pick_replay(app_state_t *app)
 		snprintf(app->replay_path, sizeof(app->replay_path), "%s", app->picker.selected);
 		make_rel_path(app->repo_root, app->replay_path, app->replay_rel, sizeof(app->replay_rel));
 		save_parent_as_last_dir(app, app->replay_path);
-		start_workspace(app);
+		agent_build_prompt(app->workflow, app->rom_rel, app->replay_rel, app->goal, &app->bookmarks, app->pending_prompt, sizeof(app->pending_prompt));
+		app->prompt_scroll = 0.0f;
+		app->banner_err[0] = 0;
+		app->screen = SCREEN_CONFIRM_LAUNCH;
 		return;
 	}
 
@@ -1216,7 +1513,10 @@ static void screen_goal(app_state_t *app)
 	}
 	if(!shift && IsKeyPressed(KEY_ENTER))
 	{
-		start_workspace(app);
+		agent_build_prompt(app->workflow, app->rom_rel, app->replay_rel, app->goal, &app->bookmarks, app->pending_prompt, sizeof(app->pending_prompt));
+		app->prompt_scroll = 0.0f;
+		app->banner_err[0] = 0;
+		app->screen = SCREEN_CONFIRM_LAUNCH;
 		return;
 	}
 
@@ -1284,7 +1584,10 @@ static void screen_goal(app_state_t *app)
 	}
 	if(tui_action((Rectangle){ w - 260.0f, by, 240.0f, 36.0f }, "Enter", "Launch AI Search ->", app->tr.font_reg, app->tr.font_bold, TUI_GREEN, true, true))
 	{
-		start_workspace(app);
+		agent_build_prompt(app->workflow, app->rom_rel, app->replay_rel, app->goal, &app->bookmarks, app->pending_prompt, sizeof(app->pending_prompt));
+		app->prompt_scroll = 0.0f;
+		app->banner_err[0] = 0;
+		app->screen = SCREEN_CONFIRM_LAUNCH;
 		return;
 	}
 
@@ -1295,6 +1598,179 @@ static void screen_goal(app_state_t *app)
 		{ "Esc", "Back to Bookmarks" }
 	};
 	tui_footer(hints, 4, app->tr.font_reg, app->tr.font_bold);
+}
+
+static float draw_prompt_wrapped(Font font, const char *text, float x, float y, float max_w, float font_size, Color col, bool draw, float clip_top, float clip_bot)
+{
+	const float line_h = font_size * 1.35f;
+	float cx = x;
+	float cy = y;
+	const char *p = text;
+	while(*p)
+	{
+		if('\n' == *p)
+		{
+			cx = x;
+			cy += line_h;
+			++p;
+			continue;
+		}
+		const char *ws = p;
+		while(*p && (' ' != *p) && ('\n' != *p)) ++p;
+		const char *we = p;
+		const bool had_sp = (' ' == *p);
+		if(had_sp) ++p;
+
+		char tok[384];
+		const size_t wl = (size_t)(we - ws);
+		const size_t cl = (wl < (sizeof(tok) - 2)) ? wl : (sizeof(tok) - 2);
+		memcpy(tok, ws, cl);
+		tok[cl] = 0;
+
+		const float ww = MeasureTextEx(font, tok, font_size, 0.0f).x;
+		const float sw = had_sp ? MeasureTextEx(font, " ", font_size, 0.0f).x : 0.0f;
+		if((cx > x) && ((cx + ww) > (x + max_w)))
+		{
+			cx = x;
+			cy += line_h;
+		}
+		if(ww <= max_w)
+		{
+			if(draw && ((cy + line_h) >= clip_top) && (cy <= clip_bot) && (cl > 0))
+			{
+				DrawTextEx(font, tok, (Vector2){ cx, cy }, font_size, 0.0f, col);
+			}
+			cx += ww + (had_sp ? sw : 0.0f);
+		}
+		else
+		{
+			size_t pos = 0;
+			while(pos < cl)
+			{
+				char chbuf[384];
+				size_t n = 0;
+				while((pos + n) < cl)
+				{
+					chbuf[n] = tok[pos + n];
+					chbuf[n + 1] = 0;
+					if((n > 0) && ((cx + MeasureTextEx(font, chbuf, font_size, 0.0f).x) > (x + max_w)))
+					{
+						chbuf[n] = 0;
+						break;
+					}
+					++n;
+				}
+				if(0 == n) { chbuf[0] = tok[pos]; chbuf[1] = 0; n = 1; }
+				if(draw && ((cy + line_h) >= clip_top) && (cy <= clip_bot))
+				{
+					DrawTextEx(font, chbuf, (Vector2){ cx, cy }, font_size, 0.0f, col);
+				}
+				cx += MeasureTextEx(font, chbuf, font_size, 0.0f).x;
+				pos += n;
+				if(pos < cl) { cx = x; cy += line_h; }
+			}
+			if(had_sp) cx += sw;
+		}
+	}
+	return (cy - y) + line_h;
+}
+
+static void screen_confirm_launch(app_state_t *app)
+{
+	draw_tui_topbar(app, "/ confirm-prompt");
+	const float w = (float)GetScreenWidth();
+	const float h = (float)GetScreenHeight();
+
+	// Centered modal confirmation dialog
+	DrawRectangle(0, 30, (int)w, (int)(h - 30.0f), (Color){ 8, 10, 16, 255 });
+	float mw = w * 0.80f;
+	float mh = h * 0.78f;
+	if(mw > 920.0f) mw = 920.0f;
+	if(mw < 560.0f) mw = w - 40.0f;
+	if(mh > 640.0f) mh = 640.0f;
+	if(mh < 360.0f) mh = h - 90.0f;
+	const Rectangle mr = { (w - mw) * 0.5f, 30.0f + (((h - 30.0f - TUI_FOOTER_H) - mh) * 0.5f), mw, mh };
+
+	char right_tag[160];
+	if(app->launch_model[0] && app->launch_effort[0])
+	{
+		snprintf(right_tag, sizeof(right_tag), "%.32s (%.64s / %.24s)", app->agents[app->selected_agent].display_name, app->launch_model, app->launch_effort);
+	}
+	else if(app->launch_model[0])
+	{
+		snprintf(right_tag, sizeof(right_tag), "%.32s (%.64s)", app->agents[app->selected_agent].display_name, app->launch_model);
+	}
+	else
+	{
+		snprintf(right_tag, sizeof(right_tag), "%.32s", app->agents[app->selected_agent].display_name);
+	}
+
+	tui_box(mr, "CONFIRM AI PROMPT", right_tag, TUI_CYAN, TUI_CYAN, TUI_PANEL, app->tr.font_bold);
+
+	DrawTextEx(app->tr.font_bold, "Is it OK to send this prompt to the AI?", (Vector2){ mr.x + 20.0f, mr.y + 22.0f }, 16.0f, 0.0f, TUI_BRIGHT);
+	DrawTextEx(app->tr.font_reg, "Review the exact message below. Choosing No cancels launch and returns to the start.", (Vector2){ mr.x + 20.0f, mr.y + 46.0f }, 13.0f, 0.0f, TUI_MUTED);
+
+	const Rectangle pbox = { mr.x + 20.0f, mr.y + 74.0f, mr.width - 40.0f, mr.height - 144.0f };
+	DrawRectangleRec(pbox, TUI_BG);
+	DrawRectangleLines((int)pbox.x, (int)pbox.y, (int)pbox.width, (int)pbox.height, TUI_BORDER);
+
+	const float inner_w = pbox.width - 30.0f;
+	const float total_h = draw_prompt_wrapped(app->tr.font_reg, app->pending_prompt, pbox.x + 12.0f, pbox.y + 10.0f, inner_w, 13.5f, TUI_TEXT, false, 0.0f, 0.0f);
+	const float view_h = pbox.height - 20.0f;
+	const float max_sc = (total_h > view_h) ? (total_h - view_h) : 0.0f;
+
+	if(CheckCollisionPointRec(GetMousePosition(), pbox))
+	{
+		const float wh = GetMouseWheelMove();
+		if(0.0f != wh) app->prompt_scroll -= wh * 42.0f;
+	}
+	if(tui_key_repeat(KEY_DOWN, &app->prompt_key_ms)) app->prompt_scroll += 36.0f;
+	else if(tui_key_repeat(KEY_UP, &app->prompt_key_ms)) app->prompt_scroll -= 36.0f;
+	else if(tui_key_repeat(KEY_PAGE_DOWN, &app->prompt_key_ms)) app->prompt_scroll += view_h * 0.8f;
+	else if(tui_key_repeat(KEY_PAGE_UP, &app->prompt_key_ms)) app->prompt_scroll -= view_h * 0.8f;
+	if(app->prompt_scroll < 0.0f) app->prompt_scroll = 0.0f;
+	if(app->prompt_scroll > max_sc) app->prompt_scroll = max_sc;
+
+	BeginScissorMode((int)(pbox.x + 2.0f), (int)(pbox.y + 2.0f), (int)(pbox.width - 4.0f), (int)(pbox.height - 4.0f));
+	draw_prompt_wrapped(app->tr.font_reg, app->pending_prompt, pbox.x + 12.0f, pbox.y + 10.0f - app->prompt_scroll, inner_w, 13.5f, TUI_TEXT, true, pbox.y, pbox.y + pbox.height);
+	EndScissorMode();
+
+	if(max_sc > 0.5f)
+	{
+		const float sb_x = pbox.x + pbox.width - 11.0f;
+		const float sb_h = pbox.height - 12.0f;
+		float th = sb_h * (view_h / total_h);
+		if(th < 24.0f) th = 24.0f;
+		const float ty = pbox.y + 6.0f + ((sb_h - th) * (app->prompt_scroll / max_sc));
+		DrawRectangle((int)sb_x, (int)ty, 7, (int)th, TUI_CYAN);
+	}
+
+	const float by = mr.y + mr.height - 52.0f;
+	const bool do_no = IsKeyPressed(KEY_N) || IsKeyPressed(KEY_ESCAPE)
+		|| tui_action((Rectangle){ mr.x + 20.0f, by, 236.0f, 36.0f }, "N/Esc", "No, Back to Start", app->tr.font_reg, app->tr.font_bold, TUI_RED, false, true);
+	const bool do_yes = !do_no && (IsKeyPressed(KEY_Y) || IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER)
+		|| tui_action((Rectangle){ mr.x + mr.width - 266.0f, by, 246.0f, 36.0f }, "Y/Enter", "Yes, Send Prompt", app->tr.font_reg, app->tr.font_bold, TUI_GREEN, true, true));
+
+	if(do_no)
+	{
+		app->banner_err[0] = 0;
+		app->goal[0] = 0;
+		app->goal_len = 0;
+		app->screen = SCREEN_MODE;
+		return;
+	}
+	if(do_yes)
+	{
+		start_workspace(app);
+		return;
+	}
+
+	static const tui_hint_t hints[] = {
+		{ "Y/Enter", "Yes, Send Prompt" },
+		{ "N/Esc", "No, Back to Start" },
+		{ "Up/Down/PgUp/PgDn", "Scroll Prompt" }
+	};
+	tui_footer(hints, 3, app->tr.font_reg, app->tr.font_bold);
 }
 
 static void screen_workspace(app_state_t *app)
@@ -1454,7 +1930,7 @@ static void screen_workspace(app_state_t *app)
 		while(GetCharPressed())
 		{
 		}
-		activity_view_draw(&app->activity, body_r, app->rom_path, app->chat_log_path, app->stats.stats_path, app->tr.font_reg, app->tr.font_bold);
+		activity_view_draw(&app->activity, body_r, app->rom_path, app->chat_log_path, app->stats.stats_path, app->tr.font_reg, app->tr.font_bold, !app->confirm_new_session);
 	}
 	else if(TAB_RESEARCH == app->tab)
 	{
@@ -1565,6 +2041,10 @@ int main(int argc, const char *argv[])
 
 	config_load(&app.cfg);
 	agent_detect_all(app.agents);
+	models_init(&app.models);
+	stats_view_init(&app.stats, app.save_dir);
+	activity_view_init(&app.activity, app.repo_root, app.save_dir);
+	app.screen = SCREEN_AGENT;
 	{
 		agent_kind_t saved_kind;
 		if(app.cfg.default_agent[0] && agent_parse_id(app.cfg.default_agent, &saved_kind))
@@ -1572,9 +2052,6 @@ int main(int argc, const char *argv[])
 			app.agent_cursor = (int)saved_kind;
 		}
 	}
-	stats_view_init(&app.stats, app.save_dir);
-	activity_view_init(&app.activity, app.repo_root, app.save_dir);
-	app.screen = SCREEN_AGENT;
 
 	SetConfigFlags(FLAG_WINDOW_RESIZABLE);
 	InitWindow(1280, 800, "pnes-studio");
@@ -1599,12 +2076,14 @@ int main(int argc, const char *argv[])
 		switch(app.screen)
 		{
 			case SCREEN_AGENT:			screen_agent(&app); break;
+			case SCREEN_MODEL:			screen_model(&app); break;
 			case SCREEN_MODE:			screen_mode(&app); break;
 			case SCREEN_PICK_ROM:		screen_pick_rom(&app); break;
 			case SCREEN_PICK_REPLAY:	screen_pick_replay(&app); break;
 			case SCREEN_BOOKMARKS:		screen_bookmarks(&app); break;
 			case SCREEN_PLAY:			screen_play(&app); break;
 			case SCREEN_GOAL:			screen_goal(&app); break;
+			case SCREEN_CONFIRM_LAUNCH:	screen_confirm_launch(&app); break;
 			case SCREEN_WORKSPACE:		screen_workspace(&app); break;
 		}
 
@@ -1619,6 +2098,7 @@ int main(int argc, const char *argv[])
 	}
 
 	crt_intro_shutdown(&crt);
+	models_shutdown(&app.models);
 	ui_picker_free(&app.picker);
 	stop_emu(&app);
 	stop_workspace(&app);

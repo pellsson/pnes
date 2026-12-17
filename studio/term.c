@@ -121,6 +121,14 @@ static void sb_push(term_state_t *t, const term_cell_t *row, int width)
 			t->scroll_offset = t->sb_count;
 		}
 	}
+	if(t->sel_active)
+	{
+		--t->sel_r0;
+		--t->sel_r1;
+		const int min_virt = -t->sb_count;
+		if(t->sel_r0 < min_virt) t->sel_r0 = min_virt;
+		if(t->sel_r1 < min_virt) t->sel_r1 = min_virt;
+	}
 }
 
 static void scroll_up(term_state_t *t, int top, int bot, int n)
@@ -1064,22 +1072,25 @@ void term_scroll_view(term_state_t *t, int delta_lines)
 	if(t->scroll_offset > t->sb_count) t->scroll_offset = t->sb_count;
 }
 
-const term_cell_t *term_get_visible_row(const term_state_t *t, int vis_row, int *out_width)
+const term_cell_t *term_get_virt_row(const term_state_t *t, int virt_row, int *out_width)
 {
-	if((vis_row < 0) || (vis_row >= t->rows))
+	if(virt_row >= 0)
+	{
+		if(virt_row >= t->rows)
+		{
+			*out_width = 0;
+			return NULL;
+		}
+		*out_width = t->cols;
+		return t->cells + ((size_t)virt_row * (size_t)t->cols);
+	}
+	if(t->alt_active)
 	{
 		*out_width = 0;
 		return NULL;
 	}
-	const int offset = t->alt_active ? 0 : t->scroll_offset;
-	const int virt = vis_row - offset;
-	if(virt >= 0)
-	{
-		*out_width = t->cols;
-		return t->cells + ((size_t)virt * (size_t)t->cols);
-	}
-	// From scrollback: virt == -1 is the most recent scrollback line
-	const int from_end = -virt;
+	// From scrollback: virt_row == -1 is the most recent scrollback line
+	const int from_end = -virt_row;
 	if(from_end > t->sb_count)
 	{
 		*out_width = 0;
@@ -1088,6 +1099,17 @@ const term_cell_t *term_get_visible_row(const term_state_t *t, int vis_row, int 
 	const int idx = (t->sb_head + t->sb_count - from_end) % TERM_SCROLLBACK_MAX;
 	*out_width = t->sb_widths[idx];
 	return t->sb_lines[idx];
+}
+
+const term_cell_t *term_get_visible_row(const term_state_t *t, int vis_row, int *out_width)
+{
+	if((vis_row < 0) || (vis_row >= t->rows))
+	{
+		*out_width = 0;
+		return NULL;
+	}
+	const int offset = t->alt_active ? 0 : t->scroll_offset;
+	return term_get_virt_row(t, vis_row - offset, out_width);
 }
 
 static int encode_utf8(u32 cp, char out[4])
@@ -1141,7 +1163,7 @@ char *term_copy_selection(const term_state_t *t)
 	for(int r = r0; r <= r1; ++r)
 	{
 		int w = 0;
-		const term_cell_t *row = term_get_visible_row(t, r, &w);
+		const term_cell_t *row = term_get_virt_row(t, r, &w);
 		if(!row)
 		{
 			continue;

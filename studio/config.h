@@ -8,7 +8,8 @@ typedef struct studio_config
 	char config_path[1024];
 	char last_dir[1024];
 	char default_agent[32];
-	char default_model[128];
+	char agent_model[3][128];	// indexed by agent_kind_t (claude, agy, codex)
+	char agent_effort[3][32];	// indexed by agent_kind_t
 }
 studio_config_t;
 

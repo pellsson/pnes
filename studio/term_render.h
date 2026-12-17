@@ -19,6 +19,7 @@ typedef struct term_renderer
 
 	bool dragging;
 	bool sb_dragging;
+	u64 drag_scroll_next;
 	u64 copied_until;
 	int repeat_key;
 	u64 repeat_next;

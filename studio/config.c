@@ -81,9 +81,29 @@ void config_load(studio_config_t *cfg)
 		{
 			snprintf(cfg->default_agent, sizeof(cfg->default_agent), "%s", val);
 		}
-		else if(0 == strcmp(line, "default_model"))
+		else if(0 == strcmp(line, "model_claude"))
 		{
-			snprintf(cfg->default_model, sizeof(cfg->default_model), "%s", val);
+			snprintf(cfg->agent_model[0], sizeof(cfg->agent_model[0]), "%s", val);
+		}
+		else if(0 == strcmp(line, "effort_claude"))
+		{
+			snprintf(cfg->agent_effort[0], sizeof(cfg->agent_effort[0]), "%s", val);
+		}
+		else if(0 == strcmp(line, "model_agy"))
+		{
+			snprintf(cfg->agent_model[1], sizeof(cfg->agent_model[1]), "%s", val);
+		}
+		else if(0 == strcmp(line, "effort_agy"))
+		{
+			snprintf(cfg->agent_effort[1], sizeof(cfg->agent_effort[1]), "%s", val);
+		}
+		else if(0 == strcmp(line, "model_codex"))
+		{
+			snprintf(cfg->agent_model[2], sizeof(cfg->agent_model[2]), "%s", val);
+		}
+		else if(0 == strcmp(line, "effort_codex"))
+		{
+			snprintf(cfg->agent_effort[2], sizeof(cfg->agent_effort[2]), "%s", val);
 		}
 	}
 	fclose(fp);
@@ -95,7 +115,6 @@ bool config_save(const studio_config_t *cfg)
 	{
 		return false;
 	}
-	// Ensure parent directory exists
 	char dir[1024];
 	snprintf(dir, sizeof(dir), "%s", cfg->config_path);
 	char *sep = strrchr(dir, '/');
@@ -107,13 +126,21 @@ bool config_save(const studio_config_t *cfg)
 		plat_mkdir_p(dir);
 	}
 
-	char buf[2048];
+	char buf[3072];
 	const int n = snprintf(buf, sizeof(buf),
 		"# pnes-studio user configuration\n"
 		"last_dir=%s\n"
 		"default_agent=%s\n"
-		"default_model=%s\n",
-		cfg->last_dir, cfg->default_agent, cfg->default_model);
+		"model_claude=%s\n"
+		"effort_claude=%s\n"
+		"model_agy=%s\n"
+		"effort_agy=%s\n"
+		"model_codex=%s\n"
+		"effort_codex=%s\n",
+		cfg->last_dir, cfg->default_agent,
+		cfg->agent_model[0], cfg->agent_effort[0],
+		cfg->agent_model[1], cfg->agent_effort[1],
+		cfg->agent_model[2], cfg->agent_effort[2]);
 	if((n <= 0) || ((size_t)n >= sizeof(buf)))
 	{
 		return false;

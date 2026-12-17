@@ -758,7 +758,7 @@ static void push_arg(int *argc, const char *argv_out[32], char storage[32][512],
 	++(*argc);
 }
 
-int agent_build_argv(const agent_info_t *info, const char *repo_root, const char *model, const char *prompt, const char *argv_out[32], char storage[32][512])
+int agent_build_argv(const agent_info_t *info, const char *repo_root, const char *model, const char *effort, const char *prompt, const char *argv_out[32], char storage[32][512])
 {
 	int argc = 0;
 	push_arg(&argc, argv_out, storage, info->exe_path[0] ? info->exe_path : info->exe_name);
@@ -781,6 +781,11 @@ int agent_build_argv(const agent_info_t *info, const char *repo_root, const char
 			push_arg(&argc, argv_out, storage, "--model");
 			push_arg(&argc, argv_out, storage, model);
 		}
+		if(effort && *effort)
+		{
+			push_arg(&argc, argv_out, storage, "--effort");
+			push_arg(&argc, argv_out, storage, effort);
+		}
 		if(prompt && *prompt)
 		{
 			argv_out[argc++] = prompt;
@@ -794,6 +799,11 @@ int agent_build_argv(const agent_info_t *info, const char *repo_root, const char
 		{
 			push_arg(&argc, argv_out, storage, "--model");
 			push_arg(&argc, argv_out, storage, model);
+		}
+		if(effort && *effort)
+		{
+			push_arg(&argc, argv_out, storage, "--effort");
+			push_arg(&argc, argv_out, storage, effort);
 		}
 		if(prompt && *prompt)
 		{
@@ -814,6 +824,13 @@ int agent_build_argv(const agent_info_t *info, const char *repo_root, const char
 		{
 			push_arg(&argc, argv_out, storage, "--model");
 			push_arg(&argc, argv_out, storage, model);
+		}
+		if(effort && *effort)
+		{
+			char ekv[64];
+			snprintf(ekv, sizeof(ekv), "model_reasoning_effort=\"%.31s\"", effort);
+			push_arg(&argc, argv_out, storage, "-c");
+			push_arg(&argc, argv_out, storage, ekv);
 		}
 
 		// Also pass MCP server via -c so it works even before the folder is marked trusted in ~/.codex/config.toml

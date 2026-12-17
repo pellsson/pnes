@@ -31,6 +31,7 @@ void activity_view_init(activity_view_t *av, const char *repo_root, const char *
 {
 	memset(av, 0, sizeof(*av));
 	activity_data_init(&av->data, repo_root, save_dir);
+	av->active_pane = 1;
 }
 
 void activity_view_reset(activity_view_t *av)
@@ -39,7 +40,12 @@ void activity_view_reset(activity_view_t *av)
 	unload_thumbs(av);
 	activity_data_reset_files(&av->data);
 	av->findings_scroll = 0.0f;
+	av->findings_max_scroll = 0.0f;
 	av->progress_scroll = 0.0f;
+	av->progress_max_scroll = 0.0f;
+	av->active_pane = 1;
+	av->sb_drag_pane = 0;
+	av->img_popup_open = false;
 	av->saved_msg[0] = 0;
 	av->saved_until = 0;
 	av->replay_err[0] = 0;
@@ -116,13 +122,86 @@ static const char *finding_label(const char *type)
 	return type;
 }
 
-static float draw_wrapped_block(Font font, const char *text, float x, float y, float max_w, float max_y, float font_size, Color col)
+static const char *kind_label(const char *kind)
 {
-	const float line_h = font_size * 1.32f;
-	float cx = x, cy = y;
-	const char *p = text;
-	while(*p && (cy <= max_y))
+	if(0 == strcmp(kind, "research")) return "RESEARCH";
+	if(0 == strcmp(kind, "searching")) return "SEARCHING";
+	if(0 == strcmp(kind, "progress")) return "PROGRESS";
+	if(0 == strcmp(kind, "dead_end")) return "DEAD END";
+	if(0 == strcmp(kind, "verifying")) return "VERIFYING";
+	return kind;
+}
+
+static float badge_width(Font font_bold, const char *text)
+{
+	return MeasureTextEx(font_bold, text, 13.0f, 0.0f).x + 14.0f;
+}
+
+static size_t utf8_step(const char *s, size_t max_len)
+{
+	if(0 == max_len) return 0;
+	const unsigned char c = (unsigned char)s[0];
+	size_t n = 1;
+	if((c & 0xE0) == 0xC0) n = 2;
+	else if((c & 0xF0) == 0xE0) n = 3;
+	else if((c & 0xF8) == 0xF0) n = 4;
+	return (n <= max_len) ? n : max_len;
+}
+
+static void draw_text_ellipsized(Font font, const char *text, float x, float y, float max_w, float font_size, Color col)
+{
+	if(!text || !*text || (max_w < 8.0f))
 	{
+		return;
+	}
+	if(MeasureTextEx(font, text, font_size, 0.0f).x <= max_w)
+	{
+		DrawTextEx(font, text, (Vector2){ x, y }, font_size, 0.0f, col);
+		return;
+	}
+	char buf[512];
+	const size_t total = strlen(text);
+	size_t n = 0;
+	const float ell_w = MeasureTextEx(font, "...", font_size, 0.0f).x;
+	while((n < total) && (n < (sizeof(buf) - 5)))
+	{
+		const size_t step = utf8_step(text + n, total - n);
+		if((n + step) >= (sizeof(buf) - 4))
+		{
+			break;
+		}
+		memcpy(buf + n, text + n, step);
+		buf[n + step] = 0;
+		if((MeasureTextEx(font, buf, font_size, 0.0f).x + ell_w) > max_w)
+		{
+			buf[n] = 0;
+			break;
+		}
+		n += step;
+	}
+	memcpy(buf + n, "...", 4);
+	DrawTextEx(font, buf, (Vector2){ x, y }, font_size, 0.0f, col);
+}
+
+// Measure (draw=false) or render (draw=true) wrapped text strictly inside max_w, breaking long tokens if needed.
+static float layout_wrapped_text(Font font, const char *text, float max_w, float font_size, bool draw, float x, float y, float max_y, Color col)
+{
+	if(!text || !*text)
+	{
+		return 0.0f;
+	}
+	if(max_w < 24.0f) max_w = 24.0f;
+	const float line_h = font_size * 1.32f;
+	float cx = x;
+	float cy = y;
+	const char *p = text;
+
+	while(*p)
+	{
+		if(draw && ((cy + font_size) > max_y))
+		{
+			break;
+		}
 		if('\n' == *p)
 		{
 			cx = x;
@@ -130,27 +209,341 @@ static float draw_wrapped_block(Font font, const char *text, float x, float y, f
 			++p;
 			continue;
 		}
-		// Grab next word + following space
+
+		// Grab next word + single trailing space if present
 		const char *wstart = p;
 		while(*p && (' ' != *p) && ('\n' != *p)) ++p;
-		if(' ' == *p) ++p;
-		char word[256];
-		const size_t wl = (size_t)(p - wstart);
-		const size_t copy_l = (wl < (sizeof(word) - 1)) ? wl : (sizeof(word) - 1);
-		memcpy(word, wstart, copy_l);
-		word[copy_l] = 0;
+		const char *wend = p;
+		bool had_space = false;
+		if(' ' == *p)
+		{
+			had_space = true;
+			++p;
+		}
 
-		const Vector2 sz = MeasureTextEx(font, word, font_size, 0.0f);
-		if((cx > x) && ((cx + sz.x) > (x + max_w)))
+		const size_t raw_len = (size_t)(wend - wstart);
+		char tok[384];
+		const size_t copy_len = (raw_len < (sizeof(tok) - 2)) ? raw_len : (sizeof(tok) - 2);
+		memcpy(tok, wstart, copy_len);
+		tok[copy_len] = 0;
+
+		const float word_w = MeasureTextEx(font, tok, font_size, 0.0f).x;
+		const float sp_w = had_space ? MeasureTextEx(font, " ", font_size, 0.0f).x : 0.0f;
+
+		if((cx > x) && ((cx + word_w) > (x + max_w)))
 		{
 			cx = x;
 			cy += line_h;
-			if(cy > max_y) break;
+			if(draw && ((cy + font_size) > max_y))
+			{
+				break;
+			}
 		}
-		DrawTextEx(font, word, (Vector2){ cx, cy }, font_size, 0.0f, col);
-		cx += sz.x;
+
+		if(word_w <= max_w)
+		{
+			if(draw && (copy_len > 0))
+			{
+				DrawTextEx(font, tok, (Vector2){ cx, cy }, font_size, 0.0f, col);
+			}
+			cx += word_w;
+			if(had_space && ((cx + sp_w) <= (x + max_w)))
+			{
+				cx += sp_w;
+			}
+			else if(had_space)
+			{
+				// Trailing space pushes next word to next line cleanly
+				cx = x + max_w + 1.0f;
+			}
+		}
+		else
+		{
+			// Single token is wider than max_w: break cleanly by UTF-8 characters
+			size_t pos = 0;
+			while(pos < copy_len)
+			{
+				if(draw && ((cy + font_size) > max_y))
+				{
+					break;
+				}
+				char chunk[384];
+				size_t clen = 0;
+				while((pos + clen) < copy_len)
+				{
+					const size_t step = utf8_step(tok + pos + clen, copy_len - (pos + clen));
+					memcpy(chunk + clen, tok + pos + clen, step);
+					chunk[clen + step] = 0;
+					const float cw = MeasureTextEx(font, chunk, font_size, 0.0f).x;
+					if((clen > 0) && ((cx + cw) > (x + max_w)))
+					{
+						chunk[clen] = 0;
+						break;
+					}
+					clen += step;
+					if((cx + cw) > (x + max_w))
+					{
+						break;
+					}
+				}
+				if(0 == clen)
+				{
+					const size_t step = utf8_step(tok + pos, copy_len - pos);
+					memcpy(chunk, tok + pos, step);
+					chunk[step] = 0;
+					clen = step;
+				}
+				if(draw)
+				{
+					DrawTextEx(font, chunk, (Vector2){ cx, cy }, font_size, 0.0f, col);
+				}
+				cx += MeasureTextEx(font, chunk, font_size, 0.0f).x;
+				pos += clen;
+				if(pos < copy_len)
+				{
+					cx = x;
+					cy += line_h;
+				}
+			}
+			if(had_space)
+			{
+				if((cx + sp_w) <= (x + max_w)) cx += sp_w;
+				else cx = x + max_w + 1.0f;
+			}
+		}
 	}
 	return (cy - y) + line_h;
+}
+
+static void open_image_popup(activity_view_t *av, const char *path, const char *type, const char *title, const char *text, const char *meta, Color accent)
+{
+	snprintf(av->img_popup_path, sizeof(av->img_popup_path), "%s", path ? path : "");
+	snprintf(av->img_popup_type, sizeof(av->img_popup_type), "%s", type ? type : "");
+	snprintf(av->img_popup_title, sizeof(av->img_popup_title), "%s", title ? title : "");
+	snprintf(av->img_popup_text, sizeof(av->img_popup_text), "%s", text ? text : "");
+	snprintf(av->img_popup_meta, sizeof(av->img_popup_meta), "%s", meta ? meta : "");
+	av->img_popup_accent = accent;
+	av->img_popup_open = true;
+}
+
+static Rectangle fit_aspect(Rectangle bounds, float src_w, float src_h)
+{
+	if((src_w <= 0.0f) || (src_h <= 0.0f) || (bounds.width <= 0.0f) || (bounds.height <= 0.0f))
+	{
+		return bounds;
+	}
+	const float sx = bounds.width / src_w;
+	const float sy = bounds.height / src_h;
+	const float s = (sx < sy) ? sx : sy;
+	const float dw = src_w * s;
+	const float dh = src_h * s;
+	return (Rectangle){
+		bounds.x + ((bounds.width - dw) * 0.5f),
+		bounds.y + ((bounds.height - dh) * 0.5f),
+		dw,
+		dh
+	};
+}
+
+static bool draw_clickable_thumb(Texture2D *tex, Rectangle box, Rectangle clip_rect, bool allow_input, Color accent, Font font_bold)
+{
+	const Rectangle dst = fit_aspect(box, (float)tex->width, (float)tex->height);
+	const Vector2 mp = GetMousePosition();
+	const bool hov = allow_input && CheckCollisionPointRec(mp, clip_rect) && CheckCollisionPointRec(mp, dst);
+
+	SetTextureFilter(*tex, TEXTURE_FILTER_BILINEAR);
+	DrawRectangleRec(dst, BLACK);
+	DrawTexturePro(*tex,
+		(Rectangle){ 0.0f, 0.0f, (float)tex->width, (float)tex->height },
+		dst, (Vector2){ 0.0f, 0.0f }, 0.0f, WHITE);
+	DrawRectangleLines((int)dst.x, (int)dst.y, (int)dst.width, (int)dst.height, hov ? accent : TUI_BORDER);
+	if(hov)
+	{
+		DrawRectangle((int)(dst.x + dst.width - 24.0f), (int)(dst.y + dst.height - 18.0f), 22, 16, (Color){ 13, 16, 23, 220 });
+		DrawTextEx(font_bold, "+", (Vector2){ dst.x + dst.width - 17.0f, dst.y + dst.height - 17.0f }, 13.0f, 0.0f, accent);
+		if(IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+static void draw_tui_scrollbar(activity_view_t *av, int pane_id, Rectangle track, float content_h, float view_h, float *scroll, bool allow_input)
+{
+	const float max_sc = (content_h > view_h) ? (content_h - view_h) : 0.0f;
+	if(*scroll < 0.0f) *scroll = 0.0f;
+	if(*scroll > max_sc) *scroll = max_sc;
+	if(max_sc <= 0.5f)
+	{
+		if(av->sb_drag_pane == pane_id) av->sb_drag_pane = 0;
+		return;
+	}
+
+	DrawLine((int)(track.x - 2.0f), (int)track.y, (int)(track.x - 2.0f), (int)(track.y + track.height), (Color){ 36, 44, 62, 255 });
+	DrawRectangleRec(track, (Color){ 16, 20, 30, 255 });
+
+	float thumb_h = track.height * (view_h / content_h);
+	if(thumb_h < 28.0f) thumb_h = 28.0f;
+	if(thumb_h > track.height) thumb_h = track.height;
+
+	const float travel = track.height - thumb_h;
+	const float frac = (travel > 0.0f) ? (*scroll / max_sc) : 0.0f;
+	const float thumb_y = track.y + (travel * frac);
+	const Rectangle thumb = { track.x + 1.0f, thumb_y, track.width - 2.0f, thumb_h };
+
+	const Vector2 mp = GetMousePosition();
+	const bool hov_track = allow_input && CheckCollisionPointRec(mp, track);
+	const bool hov_thumb = allow_input && CheckCollisionPointRec(mp, thumb);
+
+	if(allow_input && (0 == av->sb_drag_pane) && hov_track && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
+	{
+		av->sb_drag_pane = pane_id;
+		av->active_pane = (1 == pane_id) ? 0 : 1;
+		if(hov_thumb)
+		{
+			av->sb_drag_offset = mp.y - thumb_y;
+		}
+		else
+		{
+			av->sb_drag_offset = thumb_h * 0.5f;
+			if(travel > 0.0f)
+			{
+				float nf = (mp.y - track.y - av->sb_drag_offset) / travel;
+				if(nf < 0.0f) nf = 0.0f;
+				if(nf > 1.0f) nf = 1.0f;
+				*scroll = nf * max_sc;
+			}
+		}
+	}
+
+	if(av->sb_drag_pane == pane_id)
+	{
+		if(allow_input && IsMouseButtonDown(MOUSE_BUTTON_LEFT))
+		{
+			if(travel > 0.0f)
+			{
+				float nf = (mp.y - track.y - av->sb_drag_offset) / travel;
+				if(nf < 0.0f) nf = 0.0f;
+				if(nf > 1.0f) nf = 1.0f;
+				*scroll = nf * max_sc;
+			}
+		}
+		else
+		{
+			av->sb_drag_pane = 0;
+		}
+	}
+
+	const bool dragging = (av->sb_drag_pane == pane_id);
+	const Color tcol = dragging ? TUI_CYAN : (hov_thumb ? TUI_TEXT : (Color){ 100, 116, 139, 200 });
+	const float draw_ty = track.y + ((travel > 0.0f) ? (travel * (*scroll / max_sc)) : 0.0f);
+	DrawRectangle((int)thumb.x, (int)draw_ty, (int)thumb.width, (int)thumb.height, tcol);
+}
+
+static void draw_image_popup(activity_view_t *av, Rectangle rect, Font font_reg, Font font_bold, bool allow_input)
+{
+	DrawRectangleRec(rect, (Color){ 6, 8, 12, 212 });
+
+	float mw = rect.width * 0.84f;
+	float mh = rect.height * 0.88f;
+	if(mw > 920.0f) mw = 920.0f;
+	if(mw < 460.0f) mw = (rect.width > 40.0f) ? (rect.width - 40.0f) : rect.width;
+	if(mh > 760.0f) mh = 760.0f;
+	if(mh < 380.0f) mh = (rect.height > 32.0f) ? (rect.height - 32.0f) : rect.height;
+
+	const Rectangle mr = {
+		rect.x + ((rect.width - mw) * 0.5f),
+		rect.y + ((rect.height - mh) * 0.5f),
+		mw,
+		mh
+	};
+
+	char dialog_title[128];
+	if(av->img_popup_type[0] && av->img_popup_title[0])
+	{
+		snprintf(dialog_title, sizeof(dialog_title), "%s: %.56s%s",
+			av->img_popup_type, av->img_popup_title, (strlen(av->img_popup_title) > 56) ? "..." : "");
+	}
+	else if(av->img_popup_type[0])
+	{
+		snprintf(dialog_title, sizeof(dialog_title), "%s", av->img_popup_type);
+	}
+	else
+	{
+		snprintf(dialog_title, sizeof(dialog_title), "SCREENSHOT");
+	}
+	tui_box(mr, dialog_title, av->img_popup_meta[0] ? av->img_popup_meta : NULL, av->img_popup_accent, av->img_popup_accent, TUI_PANEL, font_bold);
+
+	const float pad = 18.0f;
+	float cur_y = mr.y + 22.0f;
+	const float inner_w = mr.width - (pad * 2.0f);
+
+	// Header strip: type badge + title/description text (wrapped safely, capped so image stays large)
+	const bool title_same_as_text = (0 == strcmp(av->img_popup_title, av->img_popup_text));
+	if(av->img_popup_type[0] && av->img_popup_title[0] && !title_same_as_text)
+	{
+		tui_badge(mr.x + pad, cur_y, av->img_popup_type, TUI_SEL_BG, av->img_popup_accent, font_bold);
+		const float bw = badge_width(font_bold, av->img_popup_type) + 8.0f;
+		draw_text_ellipsized(font_bold, av->img_popup_title, mr.x + pad + bw, cur_y + 2.0f, inner_w - bw, 15.0f, TUI_BRIGHT);
+		cur_y += 28.0f;
+	}
+	else if(av->img_popup_type[0])
+	{
+		tui_badge(mr.x + pad, cur_y, av->img_popup_type, TUI_SEL_BG, av->img_popup_accent, font_bold);
+		const float bw = badge_width(font_bold, av->img_popup_type) + 8.0f;
+		if(av->img_popup_meta[0])
+		{
+			draw_text_ellipsized(font_reg, av->img_popup_meta, mr.x + pad + bw, cur_y + 3.0f, inner_w - bw, 13.0f, TUI_TEAL);
+		}
+		cur_y += 26.0f;
+	}
+
+	if(av->img_popup_text[0])
+	{
+		const float text_h = layout_wrapped_text(font_reg, av->img_popup_text, inner_w, 13.5f, false, 0.0f, 0.0f, 0.0f, TUI_TEXT);
+		const float cap_h = (text_h > 72.0f) ? 72.0f : text_h;
+		BeginScissorMode((int)(mr.x + pad), (int)cur_y, (int)inner_w, (int)(cap_h + 2.0f));
+		layout_wrapped_text(font_reg, av->img_popup_text, inner_w, 13.5f, true, mr.x + pad, cur_y, cur_y + cap_h + 2.0f, TUI_TEXT);
+		EndScissorMode();
+		cur_y += cap_h + 12.0f;
+	}
+
+	// Bottom [Enter] Close button
+	const float btn_w = 210.0f;
+	const float btn_h = 36.0f;
+	const Rectangle close_r = { mr.x + ((mr.width - btn_w) * 0.5f), mr.y + mr.height - btn_h - 14.0f, btn_w, btn_h };
+
+	// Centered large pixel-crisp screenshot in the middle area
+	const Rectangle img_frame = { mr.x + pad, cur_y, inner_w, (close_r.y - 14.0f) - cur_y };
+	if((img_frame.width > 20.0f) && (img_frame.height > 20.0f))
+	{
+		DrawRectangleRec(img_frame, TUI_BG);
+		DrawRectangleLines((int)img_frame.x, (int)img_frame.y, (int)img_frame.width, (int)img_frame.height, TUI_BORDER);
+		Texture2D *tex = get_thumb(av, av->img_popup_path);
+		if(tex)
+		{
+			const Rectangle pad_frame = { img_frame.x + 8.0f, img_frame.y + 8.0f, img_frame.width - 16.0f, img_frame.height - 16.0f };
+			const Rectangle dst = fit_aspect(pad_frame, (float)tex->width, (float)tex->height);
+			SetTextureFilter(*tex, TEXTURE_FILTER_POINT);
+			DrawTexturePro(*tex,
+				(Rectangle){ 0.0f, 0.0f, (float)tex->width, (float)tex->height },
+				dst, (Vector2){ 0.0f, 0.0f }, 0.0f, WHITE);
+			DrawRectangleLines((int)dst.x, (int)dst.y, (int)dst.width, (int)dst.height, TUI_BORDER_HI);
+		}
+		else
+		{
+			DrawTextEx(font_reg, "Screenshot image unavailable.", (Vector2){ img_frame.x + 16.0f, img_frame.y + 16.0f }, 14.0f, 0.0f, TUI_MUTED);
+		}
+	}
+
+	const bool btn_close = tui_action(close_r, "Enter", "Close", font_reg, font_bold, TUI_CYAN, true, allow_input);
+	const bool outside_click = allow_input && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !CheckCollisionPointRec(GetMousePosition(), mr);
+	const bool key_close = allow_input && (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER) || IsKeyPressed(KEY_ESCAPE));
+	if(btn_close || outside_click || key_close)
+	{
+		av->img_popup_open = false;
+	}
 }
 
 static bool open_finding_replay(activity_view_t *av, const finding_item_t *f, const char *rom_path, Font font_reg, Font font_bold)
@@ -178,24 +571,24 @@ static bool open_finding_replay(activity_view_t *av, const finding_item_t *f, co
 	return true;
 }
 
-static void draw_inline_replay(activity_view_t *av, Rectangle rect, Font font_reg, Font font_bold)
+static void draw_inline_replay(activity_view_t *av, Rectangle rect, Font font_reg, Font font_bold, bool allow_input)
 {
 	DrawRectangleRec(rect, TUI_BG);
 	const float side_w = 340.0f;
 	const Rectangle emu_r = { rect.x, rect.y, rect.width - side_w, rect.height };
 	const Rectangle side_r = { rect.x + rect.width - side_w, rect.y, side_w, rect.height };
 
-	if(IsKeyPressed(KEY_ESCAPE))
+	if(allow_input && IsKeyPressed(KEY_ESCAPE))
 	{
 		stop_replay(av);
 		return;
 	}
-	if(IsKeyPressed(KEY_R))
+	if(allow_input && IsKeyPressed(KEY_R))
 	{
 		emu_view_restart_replay(&av->replay_emu);
 	}
 
-	emu_view_update(&av->replay_emu, true, false);
+	emu_view_update(&av->replay_emu, allow_input, false);
 	DrawRectangleRec(emu_r, BLACK);
 	emu_view_draw(&av->replay_emu, emu_r, true);
 
@@ -208,8 +601,8 @@ static void draw_inline_replay(activity_view_t *av, Rectangle rect, Font font_re
 
 	tui_badge(px, y, "FINDING REPLAY", TUI_GREEN, TUI_BAR_BG, font_bold);
 	y += 30.0f;
-	DrawTextEx(font_bold, av->replay_title, (Vector2){ px, y }, 15.0f, 0.0f, TUI_BRIGHT);
-	y += 24.0f;
+	const float title_h = layout_wrapped_text(font_bold, av->replay_title, pw, 15.0f, true, px, y, y + 48.0f, TUI_BRIGHT);
+	y += ((title_h > 48.0f) ? 48.0f : title_h) + 6.0f;
 
 	char fmeta[128];
 	if(av->replay_hit_frame >= 0)
@@ -220,13 +613,15 @@ static void draw_inline_replay(activity_view_t *av, Rectangle rect, Font font_re
 	{
 		snprintf(fmeta, sizeof(fmeta), "Start: f%u", av->replay_start_frame);
 	}
-	DrawTextEx(font_reg, fmeta, (Vector2){ px, y }, 13.0f, 0.0f, TUI_CYAN);
-	y += 26.0f;
+	draw_text_ellipsized(font_reg, fmeta, px, y, pw, 13.0f, TUI_CYAN);
+	y += 24.0f;
 
 	const Rectangle dbox = { px, y, pw, 160.0f };
 	tui_box(dbox, "DESCRIPTION", NULL, TUI_BORDER, TUI_TEAL, TUI_PANEL, font_bold);
-	draw_wrapped_block(font_reg, av->replay_desc, dbox.x + 10.0f, dbox.y + 18.0f, dbox.width - 20.0f, dbox.y + dbox.height - 16.0f, 13.0f, TUI_TEXT);
-	y += dbox.height + 18.0f;
+	BeginScissorMode((int)(dbox.x + 4.0f), (int)(dbox.y + 14.0f), (int)(dbox.width - 8.0f), (int)(dbox.height - 20.0f));
+	layout_wrapped_text(font_reg, av->replay_desc, dbox.width - 20.0f, 13.0f, true, dbox.x + 10.0f, dbox.y + 18.0f, dbox.y + dbox.height - 8.0f, TUI_TEXT);
+	EndScissorMode();
+	y += dbox.height + 16.0f;
 
 	const Rectangle cbox = { px, y, pw, 150.0f };
 	tui_box(cbox, "PLAYBACK KEYS", NULL, TUI_BORDER, TUI_AMBER, TUI_PANEL, font_bold);
@@ -241,30 +636,32 @@ static void draw_inline_replay(activity_view_t *av, Rectangle rect, Font font_re
 	float ky = cbox.y + 18.0f;
 	for(size_t i = 0; i < (sizeof(keys) / sizeof(keys[0])); ++i)
 	{
-		DrawTextEx(font_reg, keys[i], (Vector2){ cbox.x + 10.0f, ky }, 12.5f, 0.0f, (0 == i) ? TUI_GREEN : TUI_TEXT);
+		draw_text_ellipsized(font_reg, keys[i], cbox.x + 10.0f, ky, cbox.width - 20.0f, 12.5f, (0 == i) ? TUI_GREEN : TUI_TEXT);
 		ky += 20.0f;
 	}
 
-	if(tui_action((Rectangle){ px, side_r.y + side_r.height - 94.0f, pw, 36.0f }, "R", "Restart from Start Frame", font_reg, font_bold, TUI_CYAN, false, true))
+	if(tui_action((Rectangle){ px, side_r.y + side_r.height - 94.0f, pw, 36.0f }, "R", "Restart from Start Frame", font_reg, font_bold, TUI_CYAN, false, allow_input))
 	{
 		emu_view_restart_replay(&av->replay_emu);
 	}
-	if(tui_action((Rectangle){ px, side_r.y + side_r.height - 48.0f, pw, 36.0f }, "Esc", "Close Replay", font_reg, font_bold, TUI_AMBER, true, true))
+	if(tui_action((Rectangle){ px, side_r.y + side_r.height - 48.0f, pw, 36.0f }, "Esc", "Close Replay", font_reg, font_bold, TUI_AMBER, true, allow_input))
 	{
 		stop_replay(av);
 	}
 }
 
-void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_path, const char *chat_log_path, const char *stats_json_path, Font font_reg, Font font_bold)
+void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_path, const char *chat_log_path, const char *stats_json_path, Font font_reg, Font font_bold, bool allow_input)
 {
 	if(av->replay_open)
 	{
-		draw_inline_replay(av, rect, font_reg, font_bold);
+		draw_inline_replay(av, rect, font_reg, font_bold, allow_input);
 		return;
 	}
 
 	DrawRectangleRec(rect, TUI_BG);
 
+	const bool bg_input = allow_input && !av->img_popup_open;
+	bool opened_popup_this_frame = false;
 	const float pad = 16.0f;
 	const float w = rect.width - (pad * 2.0f);
 	float y = rect.y + pad + 4.0f;
@@ -274,7 +671,7 @@ void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_pat
 		const Rectangle er = { rect.x + pad, y, w, 32.0f };
 		DrawRectangleRec(er, (Color){ 46, 18, 28, 255 });
 		DrawRectangleLines((int)er.x, (int)er.y, (int)er.width, (int)er.height, TUI_RED);
-		DrawTextEx(font_bold, av->replay_err, (Vector2){ er.x + 12.0f, er.y + 8.0f }, 13.0f, 0.0f, TUI_RED);
+		draw_text_ellipsized(font_bold, av->replay_err, er.x + 12.0f, er.y + 8.0f, er.width - 24.0f, 13.0f, TUI_RED);
 		y += 40.0f;
 	}
 
@@ -283,18 +680,56 @@ void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_pat
 		const Rectangle sr = { rect.x + pad, y, w, 32.0f };
 		DrawRectangleRec(sr, (Color){ 18, 62, 46, 255 });
 		DrawRectangleLines((int)sr.x, (int)sr.y, (int)sr.width, (int)sr.height, TUI_GREEN);
-		DrawTextEx(font_bold, av->saved_msg, (Vector2){ sr.x + 12.0f, sr.y + 8.0f }, 13.0f, 0.0f, TUI_GREEN);
+		draw_text_ellipsized(font_bold, av->saved_msg, sr.x + 12.0f, sr.y + 8.0f, sr.width - 24.0f, 13.0f, TUI_GREEN);
 		y += 40.0f;
 	}
 
-	const float body_h = (rect.y + rect.height - pad) - y;
+	const float body_h = (rect.y + rect.height - TUI_FOOTER_H - 10.0f) - y;
 	const float gap = 16.0f;
 
-	// Left/Right split: Left = Final Findings (54%), Right = Live Activity Feed (46%)
+	// Left/Right split: Left = Final Findings, Right = Live Activity Feed
 	const float left_w = av->data.has_findings ? (w * 0.56f) : (w * 0.36f);
 	const float right_w = w - left_w - gap;
 	const Rectangle left_r = { rect.x + pad, y, left_w, body_h };
 	const Rectangle right_r = { rect.x + pad + left_w + gap, y, right_w, body_h };
+
+	// Focus tracking + keyboard scrolling (PgUp/PgDn, Up/Down, Home/End, Tab)
+	if(!av->data.has_findings)
+	{
+		av->active_pane = 1;
+	}
+	if(bg_input)
+	{
+		const Vector2 mp = GetMousePosition();
+		if(tui_mouse_moved() || IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
+		{
+			if(av->data.has_findings && CheckCollisionPointRec(mp, left_r)) av->active_pane = 0;
+			else if(CheckCollisionPointRec(mp, right_r)) av->active_pane = 1;
+		}
+		if(av->data.has_findings && IsKeyPressed(KEY_TAB))
+		{
+			av->active_pane = 1 - av->active_pane;
+		}
+
+		// Pick target pane for keyboard scrolling (prefer active pane, fall back to whichever pane actually overflows)
+		int kpane = av->active_pane;
+		if((0 == kpane) && (av->findings_max_scroll <= 0.5f) && (av->progress_max_scroll > 0.5f)) kpane = 1;
+		else if((1 == kpane) && (av->progress_max_scroll <= 0.5f) && (av->findings_max_scroll > 0.5f)) kpane = 0;
+
+		float *kscroll = (0 == kpane) ? &av->findings_scroll : &av->progress_scroll;
+		const float kmax = (0 == kpane) ? av->findings_max_scroll : av->progress_max_scroll;
+		const float page_step = ((body_h - 80.0f) > 120.0f) ? ((body_h - 80.0f) * 0.85f) : 120.0f;
+
+		if(tui_key_repeat(KEY_PAGE_DOWN, &av->key_repeat_ms)) *kscroll += page_step;
+		else if(tui_key_repeat(KEY_PAGE_UP, &av->key_repeat_ms)) *kscroll -= page_step;
+		else if(tui_key_repeat(KEY_DOWN, &av->key_repeat_ms)) *kscroll += 48.0f;
+		else if(tui_key_repeat(KEY_UP, &av->key_repeat_ms)) *kscroll -= 48.0f;
+		else if(IsKeyPressed(KEY_HOME)) *kscroll = 0.0f;
+		else if(IsKeyPressed(KEY_END)) *kscroll = kmax;
+
+		if(*kscroll < 0.0f) *kscroll = 0.0f;
+		if(*kscroll > kmax) *kscroll = kmax;
+	}
 
 	//
 	// LEFT PANEL: FINAL FINDINGS
@@ -304,12 +739,13 @@ void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_pat
 		if(av->data.has_findings) snprintf(rtag, sizeof(rtag), "%d item%s  |  %s", av->data.num_findings, (1 == av->data.num_findings) ? "" : "s", av->data.findings_time);
 		else snprintf(rtag, sizeof(rtag), "populated when run completes");
 
-		tui_box(left_r, "FINAL FINDINGS", rtag, av->data.has_findings ? TUI_GREEN : TUI_BORDER, av->data.has_findings ? TUI_GREEN : TUI_MUTED, TUI_PANEL, font_bold);
+		const Color left_border = av->data.has_findings ? ((0 == av->active_pane) ? TUI_GREEN : TUI_BORDER_HI) : TUI_BORDER;
+		tui_box(left_r, "FINAL FINDINGS", rtag, left_border, av->data.has_findings ? TUI_GREEN : TUI_MUTED, TUI_PANEL, font_bold);
 
 		// Save Result button in top-right of Final Findings panel
 		const bool can_save = av->data.has_findings || (av->data.num_items > 0);
-		if(tui_action((Rectangle){ left_r.x + left_r.width - 172.0f, left_r.y + 14.0f, 158.0f, 30.0f }, "S", "Save Result", font_reg, font_bold, TUI_GREEN, av->data.has_findings, can_save)
-			|| (can_save && IsKeyPressed(KEY_S)))
+		if(tui_action((Rectangle){ left_r.x + left_r.width - 172.0f, left_r.y + 14.0f, 158.0f, 30.0f }, "S", "Save Result", font_reg, font_bold, TUI_GREEN, av->data.has_findings, bg_input && can_save)
+			|| (bg_input && can_save && IsKeyPressed(KEY_S)))
 		{
 			char saved_dir[1024] = { 0 };
 			if(activity_save_result(&av->data, rom_path, chat_log_path, stats_json_path, saved_dir, sizeof(saved_dir)))
@@ -321,40 +757,78 @@ void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_pat
 
 		if(!av->data.has_findings)
 		{
-			DrawTextEx(font_reg,
-				"Final findings will appear here once the\nAI finishes its research and calls\nreport_findings at the end of the run.\n\nWatch live progress updates on the right,\nor switch to TAS Research (Alt+2) to chat.",
-				(Vector2){ left_r.x + 16.0f, left_r.y + 58.0f }, 13.5f, 0.0f, TUI_MUTED);
+			av->findings_max_scroll = 0.0f;
+			const Rectangle eclip = { left_r.x + 12.0f, left_r.y + 52.0f, left_r.width - 24.0f, left_r.height - 62.0f };
+			BeginScissorMode((int)eclip.x, (int)eclip.y, (int)eclip.width, (int)eclip.height);
+			layout_wrapped_text(font_reg,
+				"Final findings will appear here once the AI finishes its research and calls report_findings at the end of the run.\n\nWatch live progress updates on the right, or switch to TAS Research (Alt+2) to chat.",
+				eclip.width - 8.0f, 13.5f, true, eclip.x + 4.0f, eclip.y + 6.0f, eclip.y + eclip.height, TUI_MUTED);
+			EndScissorMode();
 		}
 		else
 		{
-			const Rectangle inner = { left_r.x + 12.0f, left_r.y + 52.0f, left_r.width - 24.0f, left_r.height - 64.0f };
-			if(CheckCollisionPointRec(GetMousePosition(), inner))
+			const float sb_w = 12.0f;
+			const Rectangle inner = { left_r.x + 12.0f, left_r.y + 52.0f, left_r.width - 24.0f - sb_w - 4.0f, left_r.height - 64.0f };
+			const Rectangle sb_track = { inner.x + inner.width + 6.0f, inner.y, sb_w, inner.height };
+
+			if(bg_input && CheckCollisionPointRec(GetMousePosition(), left_r))
 			{
 				const float wh = GetMouseWheelMove();
-				if(0.0f != wh) av->findings_scroll -= wh * 42.0f;
+				if(0.0f != wh) av->findings_scroll -= wh * 48.0f;
 			}
 			if(av->findings_scroll < 0.0f) av->findings_scroll = 0.0f;
+			if(av->findings_scroll > av->findings_max_scroll) av->findings_scroll = av->findings_max_scroll;
 
 			BeginScissorMode((int)inner.x, (int)inner.y, (int)inner.width, (int)inner.height);
 			float fy = inner.y - av->findings_scroll;
 
-			// Summary box
-			const Rectangle sbox = { inner.x, fy, inner.width - 6.0f, 76.0f };
-			DrawRectangleRec(sbox, TUI_BG);
-			DrawRectangleLines((int)sbox.x, (int)sbox.y, (int)sbox.width, (int)sbox.height, TUI_BORDER);
-			DrawTextEx(font_bold, "SUMMARY", (Vector2){ sbox.x + 10.0f, sbox.y + 6.0f }, 12.0f, 0.0f, TUI_CYAN);
-			draw_wrapped_block(font_reg, av->data.findings_summary, sbox.x + 10.0f, sbox.y + 22.0f, sbox.width - 20.0f, sbox.y + sbox.height - 10.0f, 13.0f, TUI_BRIGHT);
-			fy += sbox.height + 12.0f;
+			// Dynamic-height Summary box
+			const float sum_text_h = layout_wrapped_text(font_reg, av->data.findings_summary, inner.width - 20.0f, 13.0f, false, 0.0f, 0.0f, 0.0f, TUI_BRIGHT);
+			const float sbox_h = ((28.0f + sum_text_h + 10.0f) > 64.0f) ? (28.0f + sum_text_h + 10.0f) : 64.0f;
+			const Rectangle sbox = { inner.x, fy, inner.width, sbox_h };
+			if(((sbox.y + sbox.height) >= inner.y) && (sbox.y <= (inner.y + inner.height)))
+			{
+				DrawRectangleRec(sbox, TUI_BG);
+				DrawRectangleLines((int)sbox.x, (int)sbox.y, (int)sbox.width, (int)sbox.height, TUI_BORDER);
+				DrawTextEx(font_bold, "SUMMARY", (Vector2){ sbox.x + 10.0f, sbox.y + 6.0f }, 12.0f, 0.0f, TUI_CYAN);
+				layout_wrapped_text(font_reg, av->data.findings_summary, sbox.width - 20.0f, 13.0f, true, sbox.x + 10.0f, sbox.y + 24.0f, sbox.y + sbox.height - 6.0f, TUI_BRIGHT);
+			}
+			fy += sbox_h + 12.0f;
 
-			// Typed finding cards
+			// Typed finding cards (dynamically sized so text never exits boxes)
 			int play_idx = -1;
 			for(int i = 0; i < av->data.num_findings; ++i)
 			{
 				const finding_item_t *f = av->data.findings + i;
 				Texture2D *thumb = get_thumb(av, f->screenshot);
 				const bool playable = (0 != f->fm2[0]) && plat_file_exists(f->fm2);
-				const float card_h = playable ? 148.0f : 118.0f;
-				const Rectangle cr = { inner.x, fy, inner.width - 6.0f, card_h };
+				const char *flabel = finding_label(f->type);
+				const float badge_w = badge_width(font_bold, flabel);
+
+				const float thumb_w = thumb ? 128.0f : 0.0f;
+				const float thumb_h = thumb ? 120.0f : 0.0f;
+				const float text_w = inner.width - 24.0f - (thumb ? (thumb_w + 14.0f) : 0.0f);
+
+				const bool title_inline = (text_w - badge_w - 8.0f) >= 140.0f;
+				const float title_w = title_inline ? (text_w - badge_w - 8.0f) : text_w;
+				const float title_h = layout_wrapped_text(font_bold, f->title, title_w, 14.5f, false, 0.0f, 0.0f, 0.0f, TUI_BRIGHT);
+				const float hdr_h = title_inline ? ((title_h > 22.0f) ? title_h : 22.0f) : (26.0f + title_h);
+
+				char meta[160] = { 0 };
+				size_t mp_len = 0;
+				if(f->start_frame >= 0) mp_len += (size_t)snprintf(meta + mp_len, sizeof(meta) - mp_len, "start f%d  ", f->start_frame);
+				if(f->hit_frame >= 0) mp_len += (size_t)snprintf(meta + mp_len, sizeof(meta) - mp_len, "hit f%d  ", f->hit_frame);
+				if(f->frames_saved != 0) mp_len += (size_t)snprintf(meta + mp_len, sizeof(meta) - mp_len, "(%d frames saved)  ", f->frames_saved);
+				if(playable) snprintf(meta + mp_len, sizeof(meta) - mp_len, "%s", f->verified ? "[verified]" : "[unverified]");
+
+				const float meta_h = meta[0] ? (layout_wrapped_text(font_reg, meta, text_w, 12.5f, false, 0.0f, 0.0f, 0.0f, TUI_TEAL) + 4.0f) : 0.0f;
+				const float desc_h = layout_wrapped_text(font_reg, f->description, text_w, 13.0f, false, 0.0f, 0.0f, 0.0f, TUI_TEXT);
+
+				float card_h = 12.0f + hdr_h + 6.0f + meta_h + desc_h + (playable ? 44.0f : 12.0f);
+				const float min_h = thumb ? (thumb_h + 24.0f) : 92.0f;
+				if(card_h < min_h) card_h = min_h;
+
+				const Rectangle cr = { inner.x, fy, inner.width, card_h };
 
 				if(((cr.y + cr.height) >= inner.y) && (cr.y <= (inner.y + inner.height)))
 				{
@@ -363,33 +837,34 @@ void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_pat
 					DrawRectangleLines((int)cr.x, (int)cr.y, (int)cr.width, (int)cr.height, fc);
 					DrawRectangle((int)cr.x, (int)cr.y, 4, (int)cr.height, fc);
 
-					tui_badge(cr.x + 12.0f, cr.y + 10.0f, finding_label(f->type), TUI_SEL_BG, fc, font_bold);
-					DrawTextEx(font_bold, f->title, (Vector2){ cr.x + 122.0f, cr.y + 12.0f }, 14.5f, 0.0f, TUI_BRIGHT);
+					float ty = cr.y + 10.0f;
+					tui_badge(cr.x + 12.0f, ty, flabel, TUI_SEL_BG, fc, font_bold);
+					if(title_inline)
+					{
+						layout_wrapped_text(font_bold, f->title, title_w, 14.5f, true, cr.x + 12.0f + badge_w + 8.0f, ty + 1.0f, cr.y + card_h - 8.0f, TUI_BRIGHT);
+					}
+					else
+					{
+						layout_wrapped_text(font_bold, f->title, text_w, 14.5f, true, cr.x + 12.0f, ty + 26.0f, cr.y + card_h - 8.0f, TUI_BRIGHT);
+					}
+					ty += hdr_h + 6.0f;
 
-					// Frame metadata line
-					char meta[160] = { 0 };
-					size_t mp_len = 0;
-					if(f->start_frame >= 0) mp_len += (size_t)snprintf(meta + mp_len, sizeof(meta) - mp_len, "start f%d  ", f->start_frame);
-					if(f->hit_frame >= 0) mp_len += (size_t)snprintf(meta + mp_len, sizeof(meta) - mp_len, "hit f%d  ", f->hit_frame);
-					if(f->frames_saved != 0) mp_len += (size_t)snprintf(meta + mp_len, sizeof(meta) - mp_len, "(%d frames saved)  ", f->frames_saved);
-					if(playable) snprintf(meta + mp_len, sizeof(meta) - mp_len, "%s", f->verified ? "[verified]" : "[unverified]");
 					if(meta[0])
 					{
-						DrawTextEx(font_reg, meta, (Vector2){ cr.x + 12.0f, cr.y + 36.0f }, 12.5f, 0.0f, TUI_TEAL);
+						layout_wrapped_text(font_reg, meta, text_w, 12.5f, true, cr.x + 12.0f, ty, cr.y + card_h - 8.0f, TUI_TEAL);
+						ty += meta_h;
 					}
 
-					const float thumb_w = thumb ? 128.0f : 0.0f;
-					const float text_w = cr.width - 24.0f - (thumb ? (thumb_w + 12.0f) : 0.0f);
-					draw_wrapped_block(font_reg, f->description, cr.x + 12.0f, cr.y + (meta[0] ? 56.0f : 38.0f), text_w, cr.y + card_h - (playable ? 44.0f : 12.0f), 13.0f, TUI_TEXT);
+					layout_wrapped_text(font_reg, f->description, text_w, 13.0f, true, cr.x + 12.0f, ty, cr.y + card_h - (playable ? 40.0f : 8.0f), TUI_TEXT);
 
 					if(thumb)
 					{
-						const float th = 120.0f;
-						const Rectangle tr = { cr.x + cr.width - thumb_w - 10.0f, cr.y + 12.0f, thumb_w, th };
-						DrawTexturePro(*thumb,
-							(Rectangle){ 0.0f, 0.0f, (float)thumb->width, (float)thumb->height },
-							tr, (Vector2){ 0.0f, 0.0f }, 0.0f, WHITE);
-						DrawRectangleLines((int)tr.x, (int)tr.y, (int)tr.width, (int)tr.height, TUI_BORDER);
+						const Rectangle tbox = { cr.x + cr.width - thumb_w - 10.0f, cr.y + 12.0f, thumb_w, thumb_h };
+						if(draw_clickable_thumb(thumb, tbox, inner, bg_input && (0 == av->sb_drag_pane), fc, font_bold))
+						{
+							open_image_popup(av, f->screenshot, flabel, f->title, f->description, meta, fc);
+							opened_popup_this_frame = true;
+						}
 					}
 
 					if(playable)
@@ -398,7 +873,8 @@ void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_pat
 						if(f->start_frame >= 0) snprintf(plabel, sizeof(plabel), "Play from frame %d", f->start_frame);
 						else snprintf(plabel, sizeof(plabel), "Play Replay");
 						const Rectangle pbtn = { cr.x + 12.0f, cr.y + card_h - 36.0f, 224.0f, 28.0f };
-						if(tui_action(pbtn, "PLAY", plabel, font_reg, font_bold, TUI_GREEN, false, true))
+						const bool pbtn_visible = CheckCollisionPointRec(GetMousePosition(), inner);
+						if(tui_action(pbtn, "PLAY", plabel, font_reg, font_bold, TUI_GREEN, false, bg_input && pbtn_visible && (0 == av->sb_drag_pane)))
 						{
 							play_idx = i;
 						}
@@ -407,9 +883,10 @@ void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_pat
 				fy += card_h + 10.0f;
 			}
 			const float total_h = (fy + av->findings_scroll) - inner.y;
-			const float max_sc = (total_h > inner.height) ? (total_h - inner.height) : 0.0f;
-			if(av->findings_scroll > max_sc) av->findings_scroll = max_sc;
+			av->findings_max_scroll = (total_h > inner.height) ? (total_h - inner.height) : 0.0f;
 			EndScissorMode();
+
+			draw_tui_scrollbar(av, 1, sb_track, total_h, inner.height, &av->findings_scroll, bg_input);
 
 			if(play_idx >= 0)
 			{
@@ -424,22 +901,28 @@ void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_pat
 	{
 		char atag[48];
 		snprintf(atag, sizeof(atag), "%d update%s", av->data.num_items, (1 == av->data.num_items) ? "" : "s");
-		tui_box(right_r, "LIVE ACTIVITY", atag, TUI_BORDER_HI, TUI_CYAN, TUI_PANEL, font_bold);
+		const Color right_border = (1 == av->active_pane) ? TUI_BORDER_HI : TUI_BORDER;
+		tui_box(right_r, "LIVE ACTIVITY", atag, right_border, TUI_CYAN, TUI_PANEL, font_bold);
 
-		const Rectangle inner = { right_r.x + 12.0f, right_r.y + 20.0f, right_r.width - 24.0f, right_r.height - 32.0f };
-		if(CheckCollisionPointRec(GetMousePosition(), inner))
+		const float sb_w = 12.0f;
+		const Rectangle inner = { right_r.x + 12.0f, right_r.y + 20.0f, right_r.width - 24.0f - sb_w - 4.0f, right_r.height - 32.0f };
+		const Rectangle sb_track = { inner.x + inner.width + 6.0f, inner.y, sb_w, inner.height };
+
+		if(bg_input && CheckCollisionPointRec(GetMousePosition(), right_r))
 		{
 			const float wh = GetMouseWheelMove();
-			if(0.0f != wh) av->progress_scroll -= wh * 42.0f;
+			if(0.0f != wh) av->progress_scroll -= wh * 48.0f;
 		}
 		if(av->progress_scroll < 0.0f) av->progress_scroll = 0.0f;
+		if(av->progress_scroll > av->progress_max_scroll) av->progress_scroll = av->progress_max_scroll;
 
+		float total_h = 0.0f;
 		BeginScissorMode((int)inner.x, (int)inner.y, (int)inner.width, (int)inner.height);
 		if(0 == av->data.num_items)
 		{
-			DrawTextEx(font_reg,
-				"No progress updates yet.\n\nAs the AI maps the game, tests ideas, and runs searches,\nlive updates and NES frame snapshots will stream here.",
-				(Vector2){ inner.x + 8.0f, inner.y + 12.0f }, 13.5f, 0.0f, TUI_MUTED);
+			layout_wrapped_text(font_reg,
+				"No progress updates yet.\n\nAs the AI maps the game, tests ideas, and runs searches, live updates and NES frame snapshots will stream here.",
+				inner.width - 12.0f, 13.5f, true, inner.x + 6.0f, inner.y + 10.0f, inner.y + inner.height, TUI_MUTED);
 		}
 		else
 		{
@@ -448,8 +931,15 @@ void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_pat
 			{
 				const activity_item_t *it = av->data.items + i;
 				Texture2D *thumb = get_thumb(av, it->screenshot);
-				const float card_h = thumb ? 96.0f : 64.0f;
-				const Rectangle cr = { inner.x, py, inner.width - 4.0f, card_h };
+				const float tw = thumb ? 96.0f : 0.0f;
+				const float th = thumb ? 84.0f : 0.0f;
+				const float max_tw = inner.width - 20.0f - (thumb ? (tw + 12.0f) : 0.0f);
+				const float msg_h = layout_wrapped_text(font_reg, it->message, max_tw, 13.0f, false, 0.0f, 0.0f, 0.0f, TUI_TEXT);
+				float card_h = 34.0f + msg_h + 10.0f;
+				const float min_h = thumb ? (th + 14.0f) : 58.0f;
+				if(card_h < min_h) card_h = min_h;
+
+				const Rectangle cr = { inner.x, py, inner.width, card_h };
 
 				if(((cr.y + cr.height) >= inner.y) && (cr.y <= (inner.y + inner.height)))
 				{
@@ -461,27 +951,55 @@ void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_pat
 					char hdr[64];
 					snprintf(hdr, sizeof(hdr), "%s  f%d", it->time, it->frame);
 					tui_badge(cr.x + 10.0f, cr.y + 8.0f, it->kind, TUI_SEL_BG, kc, font_bold);
-					DrawTextEx(font_reg, hdr, (Vector2){ cr.x + 104.0f, cr.y + 11.0f }, 12.0f, 0.0f, TUI_MUTED);
+					const float bw = badge_width(font_bold, it->kind);
+					draw_text_ellipsized(font_reg, hdr, cr.x + 10.0f + bw + 6.0f, cr.y + 11.0f, max_tw - bw - 6.0f, 12.0f, TUI_MUTED);
 
-					const float tw = thumb ? 96.0f : 0.0f;
-					const float max_tw = cr.width - 20.0f - (thumb ? (tw + 10.0f) : 0.0f);
-					draw_wrapped_block(font_reg, it->message, cr.x + 10.0f, cr.y + 34.0f, max_tw, cr.y + card_h - 10.0f, 13.0f, TUI_TEXT);
+					layout_wrapped_text(font_reg, it->message, max_tw, 13.0f, true, cr.x + 10.0f, cr.y + 34.0f, cr.y + card_h - 6.0f, TUI_TEXT);
 
 					if(thumb)
 					{
-						const Rectangle tr = { cr.x + cr.width - tw - 8.0f, cr.y + 6.0f, tw, card_h - 12.0f };
-						DrawTexturePro(*thumb,
-							(Rectangle){ 0.0f, 0.0f, (float)thumb->width, (float)thumb->height },
-							tr, (Vector2){ 0.0f, 0.0f }, 0.0f, WHITE);
-						DrawRectangleLines((int)tr.x, (int)tr.y, (int)tr.width, (int)tr.height, TUI_BORDER);
+						const Rectangle tbox = { cr.x + cr.width - tw - 8.0f, cr.y + 7.0f, tw, th };
+						if(draw_clickable_thumb(thumb, tbox, inner, bg_input && (0 == av->sb_drag_pane), kc, font_bold))
+						{
+							open_image_popup(av, it->screenshot, kind_label(it->kind), it->message, it->message, hdr, kc);
+							opened_popup_this_frame = true;
+						}
 					}
 				}
 				py += card_h + 8.0f;
 			}
-			const float total_h = (py + av->progress_scroll) - inner.y;
-			const float max_sc = (total_h > inner.height) ? (total_h - inner.height) : 0.0f;
-			if(av->progress_scroll > max_sc) av->progress_scroll = max_sc;
+			total_h = (py + av->progress_scroll) - inner.y;
 		}
+		av->progress_max_scroll = (total_h > inner.height) ? (total_h - inner.height) : 0.0f;
 		EndScissorMode();
+
+		draw_tui_scrollbar(av, 2, sb_track, total_h, inner.height, &av->progress_scroll, bg_input);
+	}
+
+	// Bottom TUI shortcut bar
+	if(av->data.has_findings)
+	{
+		static const tui_hint_t hints[] = {
+			{ "PgUp/PgDn", "Scroll" },
+			{ "Tab", "Switch Pane" },
+			{ "Click Image", "Enlarge" },
+			{ "S", "Save Result" }
+		};
+		tui_footer(hints, 4, font_reg, font_bold);
+	}
+	else
+	{
+		static const tui_hint_t hints[] = {
+			{ "PgUp/PgDn", "Scroll" },
+			{ "Click Image", "Enlarge" },
+			{ "S", "Save Result" }
+		};
+		tui_footer(hints, 3, font_reg, font_bold);
+	}
+
+	// Image lightbox modal on top of everything in the Activity tab
+	if(av->img_popup_open)
+	{
+		draw_image_popup(av, rect, font_reg, font_bold, allow_input && !opened_popup_this_frame);
 	}
 }

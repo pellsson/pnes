@@ -24,11 +24,26 @@ typedef struct activity_view
 	int num_thumbs;
 
 	float findings_scroll;
+	float findings_max_scroll;
 	float progress_scroll;
+	float progress_max_scroll;
+	int active_pane;	// 0 = findings (left), 1 = activity (right)
+	int sb_drag_pane;	// 0 = none, 1 = findings, 2 = activity
+	float sb_drag_offset;
+	u64 key_repeat_ms;
 
 	// Save result confirmation banner
 	char saved_msg[1280];
 	u64 saved_until;
+
+	// Centered image lightbox popup
+	bool img_popup_open;
+	char img_popup_path[1024];
+	char img_popup_type[48];
+	char img_popup_title[256];
+	char img_popup_text[1024];
+	char img_popup_meta[128];
+	Color img_popup_accent;
 
 	// Inline embedded replay player for input_sequence / improvement / glitch findings
 	bool replay_open;
@@ -45,6 +60,6 @@ void activity_view_init(activity_view_t *av, const char *repo_root, const char *
 void activity_view_reset(activity_view_t *av);
 void activity_view_shutdown(activity_view_t *av);
 void activity_view_poll(activity_view_t *av);
-void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_path, const char *chat_log_path, const char *stats_json_path, Font font_reg, Font font_bold);
+void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_path, const char *chat_log_path, const char *stats_json_path, Font font_reg, Font font_bold, bool allow_input);
 
 #endif

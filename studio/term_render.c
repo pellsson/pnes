@@ -316,24 +316,51 @@ void term_renderer_input(term_renderer_t *tr, term_state_t *t, term_write_fn wri
 				send_str(write_fn, write_ctx, up ? "\x1b[5~" : "\x1b[6~");
 			}
 		}
+	}
 
-		// Mouse click/drag selection (auto-copies on release!)
+	// Mouse click/drag selection with edge auto-scroll into scrollback (auto-copies on release!)
+	if(!tr->sb_dragging)
+	{
 		const int mc = (int)((mp.x - rect.x - TERM_PAD_X) / tr->cell_w);
 		const int mr = (int)((mp.y - rect.y - TERM_PAD_Y) / tr->cell_h);
 		const int cc = (mc < 0) ? 0 : ((mc >= t->cols) ? (t->cols - 1) : mc);
 		const int cr = (mr < 0) ? 0 : ((mr >= t->rows) ? (t->rows - 1) : mr);
+		const int offset = t->alt_active ? 0 : t->scroll_offset;
 
-		if(IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
+		if(hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
 		{
 			tr->dragging = true;
+			tr->drag_scroll_next = now;
 			t->sel_active = false;
-			t->sel_r0 = t->sel_r1 = cr;
+			t->sel_r0 = t->sel_r1 = cr - offset;
 			t->sel_c0 = t->sel_c1 = cc;
 		}
 		else if(tr->dragging && IsMouseButtonDown(MOUSE_BUTTON_LEFT))
 		{
-			t->sel_r1 = cr;
-			t->sel_c1 = cc;
+			if(!t->alt_active)
+			{
+				const float top_edge = rect.y + TERM_PAD_Y + (tr->cell_h * 0.6f);
+				const float bot_edge = rect.y + rect.height - TERM_PAD_Y - (tr->cell_h * 0.6f);
+				if((mp.y < top_edge) && (now >= tr->drag_scroll_next))
+				{
+					const float dist = top_edge - mp.y;
+					const int step = (dist > 64.0f) ? 3 : ((dist > 24.0f) ? 2 : 1);
+					term_scroll_view(t, step);
+					tr->drag_scroll_next = now + ((dist > 80.0f) ? 25 : 45);
+				}
+				else if((mp.y > bot_edge) && (now >= tr->drag_scroll_next))
+				{
+					const float dist = mp.y - bot_edge;
+					const int step = (dist > 64.0f) ? 3 : ((dist > 24.0f) ? 2 : 1);
+					term_scroll_view(t, -step);
+					tr->drag_scroll_next = now + ((dist > 80.0f) ? 25 : 45);
+				}
+			}
+			const int cur_off = t->alt_active ? 0 : t->scroll_offset;
+			const int cr_eff = (mp.y < (rect.y + TERM_PAD_Y)) ? 0 : ((mp.y > (rect.y + rect.height - TERM_PAD_Y)) ? (t->rows - 1) : cr);
+			const int cc_eff = (mp.y < rect.y) ? 0 : ((mp.y > (rect.y + rect.height)) ? (t->cols - 1) : cc);
+			t->sel_r1 = cr_eff - cur_off;
+			t->sel_c1 = cc_eff;
 			if((t->sel_r0 != t->sel_r1) || (t->sel_c0 != t->sel_c1))
 			{
 				t->sel_active = true;
@@ -352,20 +379,6 @@ void term_renderer_input(term_renderer_t *tr, term_state_t *t, term_write_fn wri
 				}
 				free(sel);
 			}
-		}
-	}
-	else if(tr->dragging && IsMouseButtonReleased(MOUSE_BUTTON_LEFT))
-	{
-		tr->dragging = false;
-		if(t->sel_active)
-		{
-			char *sel = term_copy_selection(t);
-			if(sel && *sel)
-			{
-				SetClipboardText(sel);
-				tr->copied_until = now + 1500;
-			}
-			free(sel);
 		}
 	}
 
@@ -401,20 +414,21 @@ void term_renderer_input(term_renderer_t *tr, term_state_t *t, term_write_fn wri
 		return;
 	}
 
-	// Shift+PageUp / Shift+PageDown / Shift+End for local scrollback
-	if(shift && !t->alt_active)
+	// PageUp / PageDown (and Shift+End) for local scrollback on primary screen
+	if(!t->alt_active && !ctrl && !alt)
 	{
+		const int page_lines = ((t->rows * 3) / 4 > 4) ? ((t->rows * 3) / 4) : 4;
 		if(key_trig(tr, KEY_PAGE_UP, now))
 		{
-			term_scroll_view(t, t->rows / 2);
+			term_scroll_view(t, page_lines);
 			return;
 		}
 		if(key_trig(tr, KEY_PAGE_DOWN, now))
 		{
-			term_scroll_view(t, -(t->rows / 2));
+			term_scroll_view(t, -page_lines);
 			return;
 		}
-		if(IsKeyPressed(KEY_END))
+		if(shift && IsKeyPressed(KEY_END))
 		{
 			t->scroll_offset = 0;
 			return;
@@ -495,12 +509,13 @@ void term_renderer_input(term_renderer_t *tr, term_state_t *t, term_write_fn wri
 	}
 }
 
-static bool cell_selected(const term_state_t *t, int r, int c)
+static bool cell_selected(const term_state_t *t, int vis_r, int c)
 {
 	if(!t->sel_active)
 	{
 		return false;
 	}
+	const int r = vis_r - (t->alt_active ? 0 : t->scroll_offset);
 	int r0 = t->sel_r0, c0 = t->sel_c0, r1 = t->sel_r1, c1 = t->sel_c1;
 	if((r0 > r1) || ((r0 == r1) && (c0 > c1)))
 	{

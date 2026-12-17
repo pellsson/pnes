@@ -276,8 +276,38 @@ void stats_view_badge(const stats_view_t *sv, char *out, size_t out_size, bool *
 static void draw_tui_kpi(Rectangle r, const char *title, const char *big_val, const char *sub, Color accent, Font reg, Font bold)
 {
 	tui_box(r, title, NULL, accent, accent, TUI_PANEL, bold);
-	DrawTextEx(bold, big_val, (Vector2){ r.x + 14.0f, r.y + 22.0f }, 24.0f, 0.0f, TUI_BRIGHT);
+	const float avail_w = r.width - 28.0f;
+	float fsz = 24.0f;
+	const Vector2 m = MeasureTextEx(bold, big_val, fsz, 0.0f);
+	if((avail_w > 40.0f) && (m.x > avail_w))
+	{
+		fsz = fsz * (avail_w / m.x);
+		if(fsz < 14.0f) fsz = 14.0f;
+	}
+	DrawTextEx(bold, big_val, (Vector2){ r.x + 14.0f, r.y + 22.0f + ((24.0f - fsz) * 0.5f) }, fsz, 0.0f, TUI_BRIGHT);
 	DrawTextEx(reg, sub, (Vector2){ r.x + 14.0f, r.y + 56.0f }, 13.0f, 0.0f, TUI_MUTED);
+}
+
+static bool hist_rate_meaningful(const stats_hist_item_t *h)
+{
+	// Only show FPS when a call synchronously emulated substantial frames over measurable time
+	if((h->delta_frames < 30) || (h->delta_seconds < 0.01) || (h->fps < 1.0))
+	{
+		return false;
+	}
+	static const char *const non_rate_tools[] = {
+		"search_start", "search_status", "search_results", "search_stop", "search_estimate",
+		"load_rom", "open_rom", "load_movie", "bookmark", "screenshot",
+		"report_progress", "report_findings", "play", "open_gui", "stats"
+	};
+	for(size_t i = 0; i < (sizeof(non_rate_tools) / sizeof(non_rate_tools[0])); ++i)
+	{
+		if(0 == strcmp(h->tool, non_rate_tools[i]))
+		{
+			return false;
+		}
+	}
+	return true;
 }
 
 void stats_view_draw(const stats_view_t *sv, Rectangle rect, Font font_reg, Font font_bold)
@@ -358,10 +388,12 @@ void stats_view_draw(const stats_view_t *sv, Rectangle rect, Font font_reg, Font
 	{
 		const double fps = (double)search_f / search_sec;
 		const double mult = (fps * (double)(sv->frame_clocks ? sv->frame_clocks : (341ULL * 4ULL * 262ULL))) / MASTER_HZ;
-		fmt_commas((u64)fps, v3, sizeof(v3));
+		char fc[32];
+		fmt_commas((u64)fps, fc, sizeof(fc));
+		snprintf(v3, sizeof(v3), "%s fps", fc);
 		char mc[32];
 		fmt_commas((u64)mult, mc, sizeof(mc));
-		snprintf(s3, sizeof(s3), "fps  (%sx real NES)", mc);
+		snprintf(s3, sizeof(s3), "%sx real NES", mc);
 	}
 	else
 	{
@@ -518,10 +550,28 @@ void stats_view_draw(const stats_view_t *sv, Rectangle rect, Font font_reg, Font
 			{
 				DrawRectangle((int)(right_r.x + 14.0f), (int)(ty - 2.0f), (int)(right_r.width - 28.0f), 19, TUI_BG);
 			}
-			char dfc[32], fpsc[32], line[180];
-			fmt_commas(h->delta_frames, dfc, sizeof(dfc));
-			fmt_commas((u64)h->fps, fpsc, sizeof(fpsc));
-			snprintf(line, sizeof(line), "%-18s  +%13s   %7.2fs   %s fps", h->tool, dfc, h->delta_seconds, fpsc);
+			char dfc[40], rate_str[40], line[180];
+			if(h->delta_frames > 0)
+			{
+				char tmp[32];
+				fmt_commas(h->delta_frames, tmp, sizeof(tmp));
+				snprintf(dfc, sizeof(dfc), "+%s", tmp);
+			}
+			else
+			{
+				snprintf(dfc, sizeof(dfc), "-");
+			}
+			if(hist_rate_meaningful(h))
+			{
+				char fpsc[32];
+				fmt_commas((u64)h->fps, fpsc, sizeof(fpsc));
+				snprintf(rate_str, sizeof(rate_str), "%s fps", fpsc);
+			}
+			else
+			{
+				snprintf(rate_str, sizeof(rate_str), "-");
+			}
+			snprintf(line, sizeof(line), "%-18s  %14s   %7.2fs   %s", h->tool, dfc, h->delta_seconds, rate_str);
 			DrawTextEx(font_reg, line, (Vector2){ right_r.x + 16.0f, ty }, 13.0f, 0.0f, (0 == row_n) ? TUI_BRIGHT : TUI_TEXT);
 			ty += 20.0f;
 		}

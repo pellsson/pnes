@@ -88,7 +88,7 @@ typedef struct term_state
 	int osc_len;
 	bool osc_esc;
 
-	// Selection (viewport coordinates: row 0..rows-1, col 0..cols-1)
+	// Selection (virtual row coordinates: -sb_count..rows-1, col 0..cols-1)
 	bool sel_active;
 	int sel_r0, sel_c0;
 	int sel_r1, sel_c1;
@@ -103,6 +103,9 @@ void term_free(term_state_t *t);
 void term_resize(term_state_t *t, int cols, int rows);
 void term_feed(term_state_t *t, const u8 *data, size_t len);
 void term_scroll_view(term_state_t *t, int delta_lines);
+
+// Fetch row by virtual index (0..rows-1 = active screen, -1..-sb_count = scrollback).
+const term_cell_t *term_get_virt_row(const term_state_t *t, int virt_row, int *out_width);
 
 // Fetch row `vis_row` (0 = top of viewport .. rows-1 = bottom), accounting for scroll_offset.
 const term_cell_t *term_get_visible_row(const term_state_t *t, int vis_row, int *out_width);

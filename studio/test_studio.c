@@ -2,6 +2,7 @@
 #include "agent.h"
 #include "bookmarks.h"
 #include "config.h"
+#include "models.h"
 #include "plat.h"
 #include "term.h"
 
@@ -102,6 +103,15 @@ static void test_terminal(void)
 	char *sel = term_copy_selection(&t);
 	check((NULL != sel) && (0 == strcmp(sel, "Line 14")), "selection copy");
 	free(sel);
+
+	// Multi-page selection spanning scrollback (virt < 0) into active screen (virt >= 0)
+	t.sel_active = true;
+	t.sel_r0 = -2; t.sel_c0 = 0;
+	t.sel_r1 = 0; t.sel_c1 = 6;
+	sel = term_copy_selection(&t);
+	check((NULL != sel) && (NULL != strstr(sel, "Line 03")) && (NULL != strstr(sel, "Line 05")), "scrollback selection copy");
+	free(sel);
+	t.sel_active = false;
 
 	// DECSTBM scroll region (top=1, bot=6) still captures scrollback, and CSI 3J preserves it
 	const int sb_before = t.sb_count;
@@ -216,43 +226,101 @@ static void test_bookmarks_and_agent(void)
 	check(bookmarks_delete_all(save_dir, rom_id), "bookmarks_delete_all");
 	check(bookmarks_load(&bms, save_dir, rom_id) && (0 == bms.count), "all bookmarks removed");
 
-	// Clean launch flags + --model check across all 3 agents
+	// Clean launch flags + --model + effort check across all 3 agents
 	{
 		agent_info_t infos[AGENT_COUNT];
 		agent_detect_all(infos);
 		const char *argv[32];
 		char storage[32][512];
 
-		int ac = agent_build_argv(&infos[AGENT_CLAUDE], root, "opus", "hi", argv, storage);
-		bool has_proj = false, has_strict = false, has_model = false;
+		int ac = agent_build_argv(&infos[AGENT_CLAUDE], root, "opus", "max", "hi", argv, storage);
+		bool has_proj = false, has_strict = false, has_model = false, has_effort = false;
 		for(int i = 0; i < ac; ++i)
 		{
 			if(0 == strcmp(argv[i], "--setting-sources")) has_proj = true;
 			if(0 == strcmp(argv[i], "--strict-mcp-config")) has_strict = true;
 			if((0 == strcmp(argv[i], "--model")) && ((i + 1) < ac) && (0 == strcmp(argv[i + 1], "opus"))) has_model = true;
+			if((0 == strcmp(argv[i], "--effort")) && ((i + 1) < ac) && (0 == strcmp(argv[i + 1], "max"))) has_effort = true;
 		}
-		check(has_proj && has_strict && has_model, "claude clean flags + model");
+		check(has_proj && has_strict && has_model && has_effort, "claude clean flags + model + effort");
 
-		ac = agent_build_argv(&infos[AGENT_AGY], root, "gemini-pro", "hi", argv, storage);
+		ac = agent_build_argv(&infos[AGENT_AGY], root, "gemini-pro-orchestrator-neon", "xhigh", "hi", argv, storage);
 		bool has_nosrv = false;
 		has_model = false;
+		has_effort = false;
 		for(int i = 0; i < ac; ++i)
 		{
 			if(0 == strcmp(argv[i], "--no-server")) has_nosrv = true;
-			if((0 == strcmp(argv[i], "--model")) && ((i + 1) < ac) && (0 == strcmp(argv[i + 1], "gemini-pro"))) has_model = true;
+			if((0 == strcmp(argv[i], "--model")) && ((i + 1) < ac) && (0 == strcmp(argv[i + 1], "gemini-pro-orchestrator-neon"))) has_model = true;
+			if((0 == strcmp(argv[i], "--effort")) && ((i + 1) < ac) && (0 == strcmp(argv[i + 1], "xhigh"))) has_effort = true;
 		}
-		check(has_nosrv && has_model, "agy clean flags + model");
+		check(has_nosrv && has_model && has_effort, "agy clean flags + model + effort");
 
-		ac = agent_build_argv(&infos[AGENT_CODEX], root, "o3", "hi", argv, storage);
+		ac = agent_build_argv(&infos[AGENT_CODEX], root, "gpt-6-luna", "max", "hi", argv, storage);
 		bool has_noalt = false, has_dis = false;
 		has_model = false;
+		has_effort = false;
 		for(int i = 0; i < ac; ++i)
 		{
 			if(0 == strcmp(argv[i], "--no-alt-screen")) has_noalt = true;
 			if((0 == strcmp(argv[i], "--disable")) && ((i + 1) < ac) && (0 == strcmp(argv[i + 1], "memories"))) has_dis = true;
-			if((0 == strcmp(argv[i], "--model")) && ((i + 1) < ac) && (0 == strcmp(argv[i + 1], "o3"))) has_model = true;
+			if((0 == strcmp(argv[i], "--model")) && ((i + 1) < ac) && (0 == strcmp(argv[i + 1], "gpt-6-luna"))) has_model = true;
+			if((0 == strcmp(argv[i], "-c")) && ((i + 1) < ac) && (0 == strcmp(argv[i + 1], "model_reasoning_effort=\"max\""))) has_effort = true;
 		}
-		check(has_noalt && has_dis && has_model, "codex clean flags + model");
+		check(has_noalt && has_dis && has_model && has_effort, "codex clean flags + model + effort");
+	}
+
+	// Model catalog parsing & best-default selection across all 3 CLIs
+	{
+		model_catalog_t cat;
+		models_init(&cat);
+		int mi = 0, ei = 0;
+		char lm[128], le[32], len[32];
+
+		// Claude
+		models_load_claude(&cat);
+		models_find_selection(&cat, NULL, NULL, &mi, &ei);
+		models_resolve_launch(&cat, mi, ei, lm, sizeof(lm), le, sizeof(le), len, sizeof(len));
+		check((0 == mi) && (0 == strcmp(lm, "fable")) && (0 == strcmp(le, "max")), "claude best default = fable/max");
+
+		// Agy output with realistic PTY \r\n line endings + >600 bytes of spinner frames + \x1b[K
+		char agy_raw[2048] = { 0 };
+		size_t ap = 0;
+		for(int s = 0; s < 22; ++s)
+		{
+			ap += (size_t)snprintf(agy_raw + ap, sizeof(agy_raw) - ap, "\r\xe2\xa0\x8b Fetching available models...");
+		}
+		snprintf(agy_raw + ap, sizeof(agy_raw) - ap,
+			"\r\x1b[Kgemini-4-neon-high            Gemini 4 Neon (High)\r\n"
+			"gemini-4-neon-xhigh           Gemini 4 Neon (XHigh)\r\n"
+			"gemini-4-neon-low             Gemini 4 Neon (Low)\r\n"
+			"gemini-pro-orchestrator-neon  Orchestrator (Neon)\r\n");
+		models_parse_agy_output(&cat, agy_raw);
+		models_find_selection(&cat, NULL, NULL, &mi, &ei);
+		models_resolve_launch(&cat, mi, ei, lm, sizeof(lm), le, sizeof(le), len, sizeof(len));
+		check((cat.count >= 3) && (0 == mi) && (0 == strcmp(lm, "gemini-4-neon-xhigh")) && (0 == le[0]) && (0 == strcmp(len, "xhigh")),
+			"agy parses PTY CRLF + long spinner and defaults to top family highest effort");
+		models_find_selection(&cat, "gemini-4-neon-low", "low", &mi, &ei);
+		models_resolve_launch(&cat, mi, ei, lm, sizeof(lm), le, sizeof(le), len, sizeof(len));
+		check((0 == mi) && (0 == strcmp(lm, "gemini-4-neon-low")), "agy restores saved effort variant");
+		models_find_selection(&cat, "gemini-pro-orchestrator-neon", "high", &mi, &ei);
+		models_resolve_launch(&cat, mi, ei, lm, sizeof(lm), le, sizeof(le), len, sizeof(len));
+		check((1 == mi) && (0 == strcmp(lm, "gemini-pro-orchestrator-neon")) && (0 == strcmp(le, "high")),
+			"agy non-suffixed model uses --effort flag");
+
+		// Codex models_cache.json visible-first + priority sort (includes all cached models)
+		const char *codex_raw =
+			"{\"models\":["
+			"{\"slug\":\"hidden-one\",\"display_name\":\"Hidden\",\"priority\":1,\"visibility\":\"hide\",\"supported_reasoning_levels\":[{\"effort\":\"high\"}]},"
+			"{\"slug\":\"gpt-5.6-luna\",\"display_name\":\"GPT-5.6-Luna\",\"priority\":4,\"visibility\":\"list\",\"supported_reasoning_levels\":[{\"effort\":\"low\"},{\"effort\":\"high\"}]},"
+			"{\"slug\":\"gpt-6-luna\",\"display_name\":\"GPT-6-Luna\",\"priority\":2,\"visibility\":\"list\",\"supported_reasoning_levels\":[{\"effort\":\"low\"},{\"effort\":\"medium\"},{\"effort\":\"max\"}]}"
+			"]}";
+		models_parse_codex_json(&cat, codex_raw);
+		models_find_selection(&cat, NULL, NULL, &mi, &ei);
+		models_resolve_launch(&cat, mi, ei, lm, sizeof(lm), le, sizeof(le), len, sizeof(len));
+		check((cat.count == 4) && (0 == mi) && (0 == strcmp(lm, "gpt-6-luna")) && (0 == strcmp(le, "max")),
+			"codex puts visible first by priority, keeps all models, defaults to best/max");
+		models_shutdown(&cat);
 	}
 
 	// Config round-trip
@@ -262,14 +330,16 @@ static void test_bookmarks_and_agent(void)
 		snprintf(wcfg.config_path, sizeof(wcfg.config_path), "%s/cfg/config", root);
 		snprintf(wcfg.last_dir, sizeof(wcfg.last_dir), "/tmp/roms");
 		snprintf(wcfg.default_agent, sizeof(wcfg.default_agent), "claude");
-		snprintf(wcfg.default_model, sizeof(wcfg.default_model), "sonnet");
+		snprintf(wcfg.agent_model[AGENT_CLAUDE], sizeof(wcfg.agent_model[AGENT_CLAUDE]), "opus");
+		snprintf(wcfg.agent_effort[AGENT_CLAUDE], sizeof(wcfg.agent_effort[AGENT_CLAUDE]), "max");
 		check(config_save(&wcfg), "config_save");
 		// Read back via direct parse check
 		char *raw = NULL;
 		check(plat_read_file(wcfg.config_path, &raw, NULL)
 			&& (NULL != strstr(raw, "last_dir=/tmp/roms"))
 			&& (NULL != strstr(raw, "default_agent=claude"))
-			&& (NULL != strstr(raw, "default_model=sonnet")), "config file contents");
+			&& (NULL != strstr(raw, "model_claude=opus"))
+			&& (NULL != strstr(raw, "effort_claude=max")), "config file contents");
 		free(raw);
 		(void)rcfg;
 	}

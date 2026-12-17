@@ -47,8 +47,8 @@ bool agent_install(const char *repo_root, agent_kind_t kind, char *err, size_t e
 // Build the initial prompt string for the selected workflow.
 void agent_build_prompt(studio_workflow_t wf, const char *rom_rel, const char *replay_rel, const char *goal, const studio_bookmark_list_t *bms, char *out, size_t out_size);
 
-// Build NULL-terminated argv for spawning the agent CLI in a PTY (with clean/no-memory flags + optional model).
+// Build NULL-terminated argv for spawning the agent CLI in a PTY (with clean/no-memory flags + optional model & effort).
 // `prompt` pointer is referenced directly in argv_out if non-empty.
-int agent_build_argv(const agent_info_t *info, const char *repo_root, const char *model, const char *prompt, const char *argv_out[32], char storage[32][512]);
+int agent_build_argv(const agent_info_t *info, const char *repo_root, const char *model, const char *effort, const char *prompt, const char *argv_out[32], char storage[32][512]);
 
 #endif
