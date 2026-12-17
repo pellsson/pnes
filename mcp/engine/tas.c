@@ -149,10 +149,19 @@ static void begin_frame(tas_t *t)
 	pnes_set_input(1, tas_branch_get(t, t->cur, t->frame, 1));
 }
 
+// Frames the session has run since the process started, on either engine.
+static u64 g_frames_run;
+
+u64 tas_frames_run(void)
+{
+	return g_frames_run;
+}
+
 static void end_frame(tas_t *t)
 {
 	t->mid = false;
 	++t->frame;
+	++g_frames_run;
 	save_keyframe(t);
 }
 

@@ -93,6 +93,17 @@ typedef struct search_status
 }
 search_status_t;
 
+// What the searches of this process have emulated, the one that is running included.
+typedef struct search_totals
+{
+	u64 searches;
+	u64 sequences;
+	u64 frames;
+	double seconds;			// wall time with a search running
+	double thread_seconds;	// the same, times the threads of each search
+}
+search_totals_t;
+
 u64 search_total(const search_spec_t *spec, char *err, size_t err_size);
 
 bool search_pool_start(const char *rom, u32 threads);
@@ -104,6 +115,7 @@ bool search_start(const search_spec_t *spec, u32 threads, char *err, size_t err_
 void search_cancel(void);
 void search_wait(void);
 void search_status(search_status_t *out);
+void search_totals(search_totals_t *out);
 
 bool search_pool_run(void (*fn)(void *arg, u32 thread, u32 threads), void *arg, u32 threads);
 

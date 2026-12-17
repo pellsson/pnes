@@ -22,6 +22,9 @@ ENGINE = os.environ.get("PNES_TAS_ENGINE", os.path.join(ROOT, "bin", "pnes-tas" 
 DATA = os.environ.get("PNES_TAS_DATA", os.path.join(ROOT, "mcp", "data"))
 SAVE = os.environ.get("PNES_TAS_SAVE", os.path.join(ROOT, "save"))
 
+MASTER_HZ = 236250000 / 11  # the NTSC master clock: what a real NES gets through in a second
+STAT_KEYS = ("search_frames", "session_frames", "searches", "sequences", "search_seconds", "thread_seconds")
+
 BUTTONS = "RLDUTSBA"  # FM2 order; bit 7 .. bit 0
 ALIASES = {"<": "L", ">": "R", "^": "U", "V": "D"}
 KEYWORDS = {"ram", "ram16", "prev", "s8", "s16", "abs", "min", "max", "input", "input2", "frame", "lag", "sp", "pc", "a", "x", "y"}
@@ -157,6 +160,7 @@ class Engine:
             line = b""
         if not line:
             self.proc = None
+            S.engine_lost()
             S.forget()
             raise ToolError("the engine died (state is lost: load the ROM again)")
         reply = json.loads(line)
@@ -184,6 +188,36 @@ class Session:
         self.sha1 = None
         self.labels = {}
         self.search = None
+        # What has been emulated. The engine counts for as long as it lives; the count of one that died is kept here.
+        self.stats_gone = dict.fromkeys(STAT_KEYS, 0)
+        self.stats_seen = dict.fromkeys(STAT_KEYS, 0)
+        self.stats_mark = dict.fromkeys(STAT_KEYS, 0)
+        self.stats_since = time.time()
+        self.frame_clocks = 0
+        self.threads = 0
+        self.tool_calls = 0
+        self.tool_seconds = 0.0
+
+    def read_stats(self):
+        if self.engine.proc and self.engine.proc.poll() is None:
+            r = self.engine.call("stats")
+            self.stats_seen = {k: r[k] for k in STAT_KEYS}
+            self.frame_clocks = r["frame_clocks"]
+            self.threads = r["threads"]
+
+    def engine_lost(self):
+        for k in STAT_KEYS:
+            self.stats_gone[k] += self.stats_seen[k]
+            self.stats_seen[k] = 0
+
+    def stats_now(self):
+        return {k: self.stats_gone[k] + self.stats_seen[k] for k in STAT_KEYS}
+
+    def stats_reset(self):
+        self.stats_mark = self.stats_now()
+        self.stats_since = time.time()
+        self.tool_calls = 0
+        self.tool_seconds = 0.0
 
     def forget(self):
         self.md5 = self.rom = self.sha1 = self.search = None
@@ -310,6 +344,48 @@ def t_status(a):
     if not r["loaded"]:
         return "No ROM loaded."
     return "%s (md5 %s), %d search threads.\n%s" % (r["rom"], r["md5"], r["threads"], S.where(r))
+
+
+def fmt_count(n):
+    return "{:,}".format(int(n))
+
+
+def fmt_span(sec):
+    """A length of time in its two largest units."""
+    if sec < 60:
+        return "%.1f s" % sec
+    parts = []
+    for name, size in (("year", 31557600), ("day", 86400), ("h", 3600), ("min", 60), ("s", 1)):
+        n = int(sec // size)
+        sec -= n * size
+        if n or parts:
+            parts.append("%d %s%s" % (n, name, "s" if name in ("year", "day") and n != 1 else ""))
+        if len(parts) == 2:
+            break
+    return " ".join(parts)
+
+
+def t_stats(a):
+    S.read_stats()
+    now = S.stats_now()
+    t = {k: now[k] - S.stats_mark[k] for k in STAT_KEYS}
+    frames = t["search_frames"] + t["session_frames"]
+    clocks = frames * S.frame_clocks
+    nes = clocks / MASTER_HZ
+    rows = [("Frames played", "%s (%s by searches, %s in the session)" % (fmt_count(frames), fmt_count(t["search_frames"]), fmt_count(t["session_frames"]))),
+            ("Master clocks", fmt_count(clocks)),
+            ("On a real NES", "%s (%s s)" % (fmt_span(nes), fmt_count(nes))),
+            ("Here", "%s since the count began, %s of it inside %d tool calls" % (fmt_span(time.time() - S.stats_since), fmt_span(S.tool_seconds), S.tool_calls)),
+            ("Searching", "%s on the clock, %s of thread time, %d threads" % (fmt_span(t["search_seconds"]), fmt_span(t["thread_seconds"]), S.threads)),
+            ("Searches", "%s, trying %s input sequences" % (fmt_count(t["searches"]), fmt_count(t["sequences"])))]
+    if t["search_seconds"] > 0 and S.frame_clocks:
+        fps = t["search_frames"] / t["search_seconds"]
+        rows.insert(5, ("Speed", "%s frames a second while searching, %s times a real NES" % (fmt_count(fps), fmt_count(fps * S.frame_clocks / MASTER_HZ))))
+    text = "| Emulated | |\n|---|---|\n" + "\n".join("| %s | %s |" % row for row in rows)
+    if a.get("reset"):
+        S.stats_reset()
+        text += "\nThe count starts again from here."
+    return text
 
 
 def t_seek(a):
@@ -1127,6 +1203,10 @@ TOOLS = [
     ("load", "Load a ROM (mappers 0 NROM, 1 MMC1, 2 UxROM, 9 MMC2) and optionally a movie (FM2, or BizHawk BK2). Paths are relative to the pnes repo. Frame F always means: the state at the start of frame F, before its input is read.",
      {"rom": STR("ROM path"), "fm2": STR("Movie path: FM2 or BK2"), "threads": INT("Search threads (default: one per CPU)")}, ["rom"], t_load),
     ("status", "Where the session is: ROM, frame, branch, state hash.", {}, [], t_status),
+    ("stats", "What has been emulated since the count began (when the server started, or at the last reset), on every thread: frames, master clocks, how long that is "
+              "on a real NES, and what it took here. A small table, made to close a report with. Counting costs the searches nothing: every thread counts for itself "
+              "and the sums are made when it is done.",
+     {"reset": BOOL("Start the count again from zero after this reply")}, [], t_stats),
     ("seek", "Go to the start of a frame of the selected branch (interpreter, exact).", {"frame": INT("Frame number")}, ["frame"], t_seek),
     ("run_frame", "Run n whole frames forward on the interpreter (from mid-frame: finishes the current frame first, counted as one).", {"n": INT("Frames (default 1)")}, [], t_run_frame),
     ("step", "Execute up to n instructions on the interpreter. Stops early on a watch hit or at the end of the frame, never crosses a frame boundary.",
@@ -1270,6 +1350,7 @@ def handle(msg):
         args = params.get("arguments") or {}
         if name not in HANDLERS:
             raise RpcError("unknown tool %r" % (name,))
+        began = time.time()
         try:
             if not isinstance(args, dict):
                 raise ToolError("arguments must be an object")
@@ -1277,6 +1358,14 @@ def handle(msg):
             out = HANDLERS[name](args)
         except ToolError as e:
             return {"content": [{"type": "text", "text": "Error: %s" % e}], "isError": True}
+        finally:
+            if name != "stats":
+                S.tool_calls += 1
+                S.tool_seconds += time.time() - began
+                try:
+                    S.read_stats()  # while the engine is there to ask: its count dies with it
+                except ToolError:
+                    pass
         if isinstance(out, str):
             out = [{"type": "text", "text": out}]
         return {"content": out}

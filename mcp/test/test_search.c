@@ -622,13 +622,26 @@ static void test_speed_scaling(tas_t *t)
 {
 	static search_hit_t got[SEARCH_MAX_RESULTS];
 	search_status_t one, all;
+	search_totals_t before, after;
 
 	spec_begin(t, "ram[$86] == 300", false);
 	spec_segment(5, k_lrab, 12);
+	search_totals(&before);
 	run_search(1, got, &one);
 	run_search(0, got, &all);
+	search_totals(&after);
 	CHECK((one.done == one.total) && (all.done == all.total) && (all.frames >= one.frames),
 		"frames: %llu on one thread, %llu on %u", (unsigned long long)one.frames, (unsigned long long)all.frames, all.threads);
+
+	CHECK((2 == (after.searches - before.searches)) && ((one.frames + all.frames) == (after.frames - before.frames))
+		&& ((one.done + all.done) == (after.sequences - before.sequences)),
+		"totals: %llu searches, %llu frames, %llu sequences more", (unsigned long long)(after.searches - before.searches),
+		(unsigned long long)(after.frames - before.frames), (unsigned long long)(after.sequences - before.sequences));
+	const double seconds = after.seconds - before.seconds;
+	const double thread_seconds = after.thread_seconds - before.thread_seconds;
+	CHECK((seconds > 0.0) && (seconds < (one.seconds + all.seconds + 0.001)) && (thread_seconds >= seconds)
+		&& (thread_seconds <= ((one.seconds + (all.seconds * all.threads)) + 0.001)),
+		"totals: %.3f s on the clock, %.3f s of thread time", seconds, thread_seconds);
 
 	CHECK(one.frames < (one.total * 5 / 4), "one thread emulated %llu frames for %llu sequences of 5 frames",
 		(unsigned long long)one.frames, (unsigned long long)one.total);

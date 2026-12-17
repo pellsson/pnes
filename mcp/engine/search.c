@@ -25,6 +25,7 @@ typedef struct worker
 
 	hit_list_t hits;
 
+	// A line of its own per worker. Each worker writes its counts, once per sequence; nothing is shared while it runs.
 	_Alignas(64) atomic_ullong done;
 	atomic_ullong num_hits;
 	atomic_ullong frames;
@@ -62,7 +63,11 @@ static struct
 	bool cancelled;
 	bool have_results;
 	struct timespec started;
+	struct timespec ended;
 	double seconds;
+
+	// Every search that has ended: added once, when its workers are idle.
+	search_totals_t totals;
 
 	hit_list_t merged;
 }
@@ -322,12 +327,11 @@ typedef struct frame_state
 }
 frame_state_t;
 
-static pnes_inline void run_one_frame(worker_t *w, u8 pad0, u8 pad1)
+static pnes_inline void run_one_frame(u8 pad0, u8 pad1)
 {
 	pnes_set_input(0, pad0);
 	pnes_set_input(1, pad1);
 	pnes_jit_run_frame();
-	atomic_fetch_add_explicit(&w->frames, 1, memory_order_relaxed);
 }
 
 static pnes_inline void sample_values(const search_spec_t *spec, const expr_ctx_t *ctx, frame_state_t *fs)
@@ -386,6 +390,7 @@ static void run_range(worker_t *w, path_t *p)
 	u64 span[SEARCH_MAX_DEPTH];
 	expr_ctx_t ctx;
 	u64 budget = w->budget;
+	u64 frames = 0; // counted here, published with every finished sequence
 
 	ctx.state = pnes;
 	ctx.prev = spec->start->data;
@@ -445,7 +450,8 @@ static void run_range(worker_t *w, path_t *p)
 		{
 			const u8 pad0 = g.alphabet[j][digit[j]];
 
-			run_one_frame(w, pad0, spec->pad1[j]);
+			run_one_frame(pad0, spec->pad1[j]);
+			++frames;
 
 			ctx.frame = (s64)spec->start_frame + j + 1;
 			ctx.lag = pnes->lag_frames;
@@ -474,6 +480,7 @@ static void run_range(worker_t *w, path_t *p)
 				}
 				const u64 n = next - idx;
 				atomic_fetch_add_explicit(&w->done, n, memory_order_relaxed);
+				atomic_store_explicit(&w->frames, frames, memory_order_relaxed);
 				budget = (budget > n) ? (budget - n) : 0;
 				idx = next;
 				skipped = true;
@@ -502,7 +509,8 @@ static void run_range(worker_t *w, path_t *p)
 
 		for(u32 f = 0; (f < spec->tail_frames) && !hit && !dead; ++f)
 		{
-			run_one_frame(w, spec->tail_pad0[f], spec->pad1[depth + f]);
+			run_one_frame(spec->tail_pad0[f], spec->pad1[depth + f]);
+			++frames;
 
 			ctx.frame = (s64)spec->start_frame + depth + f + 1;
 			ctx.lag = pnes->lag_frames;
@@ -530,6 +538,7 @@ static void run_range(worker_t *w, path_t *p)
 		}
 
 		atomic_fetch_add_explicit(&w->done, 1, memory_order_relaxed);
+		atomic_store_explicit(&w->frames, frames, memory_order_relaxed);
 		--budget;
 		++idx;
 	}
@@ -586,7 +595,10 @@ static void *worker_main(void *arg)
 
 		pthread_mutex_lock(&g.lock);
 		w->has_work = false;
-		--g.active;
+		if(0 == --g.active)
+		{
+			clock_gettime(CLOCK_MONOTONIC, &g.ended);
+		}
 		pthread_cond_broadcast(&g.idle);
 	}
 
@@ -842,11 +854,16 @@ void search_cancel(void)
 	atomic_store(&g.stop, true);
 }
 
+static double seconds_from_start(const struct timespec *to)
+{
+	return (double)(to->tv_sec - g.started.tv_sec) + ((double)(to->tv_nsec - g.started.tv_nsec) / 1e9);
+}
+
 static double elapsed(void)
 {
 	struct timespec now;
 	clock_gettime(CLOCK_MONOTONIC, &now);
-	return (double)(now.tv_sec - g.started.tv_sec) + ((double)(now.tv_nsec - g.started.tv_nsec) / 1e9);
+	return seconds_from_start(&now);
 }
 
 static void finish_locked(void)
@@ -856,14 +873,17 @@ static void finish_locked(void)
 		return;
 	}
 
-	g.seconds = elapsed();
+	// Up to when the last worker went idle, not up to when somebody came to ask.
+	g.seconds = g.used_threads ? seconds_from_start(&g.ended) : 0.0;
 	g.merged.count = 0;
 
 	u64 done = 0;
+	u64 frames = 0;
 	for(u32 i = 0; i < g.used_threads; ++i)
 	{
 		const worker_t *w = g.workers + i;
 		done += atomic_load(&w->done);
+		frames += atomic_load(&w->frames);
 		for(u32 h = 0; h < w->hits.count; ++h)
 		{
 			hit_list_add(&g.spec, &g.merged, w->hits.hit + h);
@@ -872,6 +892,15 @@ static void finish_locked(void)
 	hit_list_sort(&g.spec, &g.merged);
 	g.cancelled = (done < g.total);
 	g.have_results = true;
+
+	if(g.used_threads)
+	{
+		g.totals.searches += 1;
+		g.totals.sequences += done;
+		g.totals.frames += frames;
+		g.totals.seconds += g.seconds;
+		g.totals.thread_seconds += g.seconds * g.used_threads;
+	}
 }
 
 bool search_pool_run(void (*fn)(void *arg, u32 thread, u32 threads), void *arg, u32 threads)
@@ -950,6 +979,31 @@ void search_status(search_status_t *out)
 	}
 	out->seconds = out->running ? elapsed() : g.seconds;
 	out->cancelled = !out->running && g.cancelled;
+	pthread_mutex_unlock(&g.lock);
+}
+
+void search_totals(search_totals_t *out)
+{
+	pthread_once(&g_once, init_once);
+
+	pthread_mutex_lock(&g.lock);
+	if(g.num_workers && !g.active)
+	{
+		finish_locked();
+	}
+	*out = g.totals;
+	if(g.num_workers && g.active && !g.job)
+	{
+		const double seconds = elapsed();
+		out->searches += 1;
+		for(u32 i = 0; i < g.used_threads; ++i)
+		{
+			out->sequences += atomic_load(&g.workers[i].done);
+			out->frames += atomic_load(&g.workers[i].frames);
+		}
+		out->seconds += seconds;
+		out->thread_seconds += seconds * g.used_threads;
+	}
 	pthread_mutex_unlock(&g.lock);
 }
 

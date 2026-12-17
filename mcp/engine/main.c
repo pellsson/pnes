@@ -30,6 +30,28 @@ static struct
 }
 g;
 
+// What the beam search and the glitch hunt have emulated: each adds its own count once, when it is done.
+static struct
+{
+	u64 runs;
+	u64 frames;
+	double seconds;
+	double thread_seconds;
+}
+g_work;
+
+static void work_add(u64 frames, const struct timespec *began, u32 threads)
+{
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	const double seconds = (double)(now.tv_sec - began->tv_sec) + ((double)(now.tv_nsec - began->tv_nsec) / 1e9);
+
+	g_work.runs += 1;
+	g_work.frames += frames;
+	g_work.seconds += seconds;
+	g_work.thread_seconds += seconds * threads;
+}
+
 static char *g_buf;
 static size_t g_len, g_cap;
 
@@ -358,6 +380,23 @@ static bool cmd_status(void)
 		jb(",\"threads\":%u,\"pc\":%u", search_pool_threads(), pnes->pc);
 		jb_where();
 	}
+	return true;
+}
+
+// A frame is 262 lines of 341 dots.
+#define FRAME_CLOCKS ((u64)PNES_PPU_TO_MASTER(PPU_W) * 262)
+
+// Counted where the frames are run, each thread for itself, and only added up here.
+static bool cmd_stats(void)
+{
+	search_totals_t st;
+	search_totals(&st);
+	jb("{\"ok\":true,\"search_frames\":%llu,\"session_frames\":%llu,\"searches\":%llu,\"sequences\":%llu,"
+		"\"search_seconds\":%.3f,\"thread_seconds\":%.3f,\"threads\":%u,\"frame_clocks\":%llu",
+		(unsigned long long)(st.frames + g_work.frames), (unsigned long long)tas_frames_run(),
+		(unsigned long long)(st.searches + g_work.runs), (unsigned long long)st.sequences,
+		st.seconds + g_work.seconds, st.thread_seconds + g_work.thread_seconds, search_pool_threads(),
+		(unsigned long long)FRAME_CLOCKS);
 	return true;
 }
 
@@ -2256,9 +2295,12 @@ static bool cmd_beam(void)
 	free(cand);
 	free(pruned);
 
+	const u32 used_threads = (search_pool_threads() && ((0 == threads) || ((u32)threads > search_pool_threads()))) ? search_pool_threads() : (threads ? (u32)threads : 1);
+	work_add(frames + (u64)depth, &began, used_threads); // the branch's own path ran too
+
 	jb("{\"ok\":true,\"start_frame\":%lld,\"levels\":%u,\"emulated\":%llu,\"max_states\":%u,\"truncated\":%s,\"out_of_budget\":%s,\"out_of_time\":%s,\"threads\":%u,\"found\":%s,\"results\":[",
 		(long long)frame, level, (unsigned long long)frames, max_states, truncated ? "true" : "false", out_of_budget ? "true" : "false",
-		out_of_time ? "true" : "false", (search_pool_threads() && ((0 == threads) || ((u32)threads > search_pool_threads()))) ? search_pool_threads() : (threads ? (u32)threads : 1),
+		out_of_time ? "true" : "false", used_threads,
 		(num_hits && !final_states) ? "true" : "false");
 	for(u32 h = 0; h < num_hits; ++h)
 	{
@@ -2502,6 +2544,9 @@ static bool cmd_glitch(void)
 	ctx.state = pnes;
 	ctx.prev = g.start->data;
 
+	struct timespec began;
+	clock_gettime(CLOCK_MONOTONIC, &began);
+
 	for(; (done < trials) && ((emulated + (u64)frames) <= (u64)budget); ++done)
 	{
 		glitch_trial_t t;
@@ -2596,6 +2641,7 @@ static bool cmd_glitch(void)
 			}
 		}
 	}
+	work_add(emulated, &began, 1);
 
 	typedef struct confirmed
 	{
@@ -2729,7 +2775,7 @@ static const struct
 }
 g_commands[] =
 {
-	{ "load", cmd_load }, { "status", cmd_status }, { "seek", cmd_seek }, { "run", cmd_run },
+	{ "load", cmd_load }, { "status", cmd_status }, { "stats", cmd_stats }, { "seek", cmd_seek }, { "run", cmd_run },
 	{ "step", cmd_step }, { "until", cmd_until }, { "ram", cmd_ram }, { "state", cmd_state },
 	{ "disasm", cmd_disasm }, { "inputs", cmd_inputs },
 	{ "watch_add", cmd_watch_add }, { "watch_remove", cmd_watch_remove }, { "watch_list", cmd_watch_list },

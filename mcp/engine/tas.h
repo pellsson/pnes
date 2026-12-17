@@ -73,6 +73,7 @@ bool tas_load(tas_t *t, const char *rom, const char *fm2);
 void tas_free(tas_t *t);
 
 void tas_run_frame(tas_t *t, tas_engine_t engine);
+u64 tas_frames_run(void);
 
 void tas_step(tas_t *t, u64 max_steps, bool ignore_watches, pnes_debug_result_t *out);
 

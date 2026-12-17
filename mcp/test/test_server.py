@@ -145,7 +145,7 @@ def test_protocol(data):
 
     tools = c.rpc("tools/list")["result"]["tools"]
     names = [t["name"] for t in tools]
-    check(len(names) == len(set(names)) == 45, "45 tools, got %d" % len(names))
+    check(len(names) == len(set(names)) == 46, "46 tools, got %d" % len(names))
     for want in ("load", "seek", "step", "run_until", "read_ram", "watch_add", "branch_set_input", "branch_splice", "export_fm2", "series",
                  "search_estimate", "search_start", "search_status", "search_cancel", "search_results", "screenshot", "label_set", "note_add"):
         check(want in names, "tool %s is missing" % want)
@@ -489,6 +489,56 @@ def test_extras(c, data, h330):
 
     text = c.call("open_gui", branch=1)
     check("Opened branch 1" in text and os.path.exists(os.path.join(data, "8e3630186e35d477231bf8fd50e54cdd", "gui-branch1.fm2")), "open_gui: %s" % text)
+
+
+def stat_rows(text):
+    rows = dict(re.findall(r"^\| ([^|]+) \| ([^|]*) \|$", text, re.M))
+    m = re.match(r"([\d,]+) \(([\d,]+) by searches, ([\d,]+) in the session\)", rows.get("Frames played", ""))
+    check(m is not None, "stats table: %s" % text[:300])
+    rows["frames"], rows["search"], rows["session"] = (int(g.replace(",", "")) for g in m.groups()) if m else (0, 0, 0)
+    return rows
+
+
+def test_stats(data):
+    print("=== What was emulated ===")
+    c = Client(data)
+    r = stat_rows(c.call("stats"))
+    check(r["frames"] == 0 and r["Master clocks"] == "0" and "Speed" not in r, "nothing emulated before a load: %s" % r)
+
+    c.call("load", rom=ROM, fm2=MOVIE)
+    c.call("seek", frame=330)
+    r = stat_rows(c.call("stats", reset=True))
+    check(r["session"] >= 330 and r["search"] == 0 and r["Master clocks"] == "{:,}".format(r["frames"] * 341 * 4 * 262), "frames of a seek: %s" % r)
+    nes = r["frames"] * 341 * 4 * 262 / (236250000 / 11)
+    check(r["On a real NES"] == "%s (%s s)" % (server.fmt_span(nes), "{:,}".format(int(nes))), "NES time: %s" % r["On a real NES"])
+    r = stat_rows(c.call("stats"))
+    check(r["frames"] == 0 and "inside 0 tool calls" in r["Here"], "a reset starts from zero: %s" % r)
+
+    c.call("search_start", frame=330, segments=[{"frames": 4, "buttons": "<>ab"}], tail_frames=6, tail_input="RB", cond="1")
+    status = c.call("search_status", wait_seconds=30)
+    emulated = int(re.search(r"(\d+) frames in", status).group(1))
+    r = stat_rows(c.call("stats"))
+    check(r["search"] == emulated > 20736 and r["session"] == 0 and r["Searches"] == "1, trying 20,736 input sequences", "frames of a search: %s (%s)" % (r, status))
+    check("Speed" in r and "thread time" in r["Searching"] and "inside 2 tool calls" in r["Here"], "speed and time: %s" % r)
+
+    c.call("load", rom=ROM, fm2=MOVIE)
+    check(stat_rows(c.call("stats"))["search"] == emulated, "the count outlives the search threads of a load")
+    c.call("seek", frame=330)
+    c.call("beam_search", frame=330, max_frames=5, buttons="RLA", width=64, maximize="ram[$86]")
+    beam = stat_rows(c.call("stats"))
+    check(beam["search"] > emulated and beam["Searches"].startswith("2,"), "a beam search counts: %s" % beam)
+    c.call("glitch_hunt", frame=330, trial_frames=20, trials=10, buttons="RLAB", base_from=300, base_to=400)
+    glitch = stat_rows(c.call("stats"))
+    check(glitch["search"] == beam["search"] + 200 and glitch["Searches"].startswith("3,"), "a glitch hunt counts: %s" % glitch)
+    c.close()
+
+    s = server.Session()
+    s.stats_seen = dict.fromkeys(server.STAT_KEYS, 5)
+    s.engine_lost()
+    s.stats_seen = dict.fromkeys(server.STAT_KEYS, 2)
+    check(s.stats_now() == dict.fromkeys(server.STAT_KEYS, 7), "the count of an engine that died is kept")
+    check(server.fmt_span(59.94) == "59.9 s" and server.fmt_span(3725) == "1 h 2 min" and server.fmt_span(86400 * 400) == "1 year 34 days"
+          and server.fmt_span(2 * 86400 + 3600) == "2 days 1 h", "time spans")
 
 
 def test_glitch(c, h330):
@@ -867,6 +917,7 @@ def main():
         test_units()
         c = test_protocol(os.path.join(tmp, "data"))
         test_session(c, os.path.join(tmp, "data"), tmp)
+        test_stats(os.path.join(tmp, "datastats"))
         test_gui(os.path.join(tmp, "datagui"), tmp)
         test_bookmarks(os.path.join(tmp, "datamarks"), tmp)
         test_banked(os.path.join(tmp, "data2"), tmp, 2, "uxrom")
