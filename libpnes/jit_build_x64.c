@@ -1406,6 +1406,30 @@ static pnes_inline void begin_call(void)
 	begin_call_ex(true);
 }
 
+static u16 next_pc(const instruction_t *p)
+{
+	u32 size = 2;
+	switch(p->org_op->oper)
+	{
+		case oper_none: case oper_acc: size = 1; break;
+		case oper_abs: case oper_abs_x: case oper_abs_y: case oper_ind: case oper_jmp: size = 3; break;
+		default: break;
+	}
+	return (u16)(p->org_addr + size);
+}
+
+// The PPU tells a poll loop by the address of the instruction that reads $2002.
+static pnes_inline void begin_read_call(const instruction_t *p, bool sync_clocks)
+{
+	const u32 saved = exact_pc;
+	if(p->org_op)
+	{
+		exact_pc = 0x10000 | next_pc(p);
+	}
+	begin_call_ex(sync_clocks);
+	exact_pc = saved;
+}
+
 static pnes_inline void end_call(void)
 {
 	end_call_ex(true);
@@ -1801,7 +1825,14 @@ static bool emit_io_inst_abs(const instruction_t *p, u16 addr, u8 offset_reg, en
 		sync_clocks = read_clocks || write_clocks;
 	}
 
-	begin_call_ex(sync_clocks);
+	if(io_read_memory(p) && (ppu_read_u8 == pnes->page_table[pnes_page_idx(addr)].io_read))
+	{
+		begin_read_call(p, sync_clocks);
+	}
+	else
+	{
+		begin_call_ex(sync_clocks);
+	}
 
 	if(io_read_memory(p) && !(pnes->page_table[pnes_page_idx(addr)].flags & PAGE_FLAG_IO_READ))
 	{
@@ -2026,7 +2057,14 @@ static bool emit_pointer_access(const instruction_t *p, enc_srcmem read, enc_dst
 
 	patch_rel32_here(to_io);
 	pnes->valid_flags = 0;
-	begin_call();
+	if(io_read_memory(p))
+	{
+		begin_read_call(p, true);
+	}
+	else
+	{
+		begin_call();
+	}
 	if(io_read_memory(p))
 	{
 		emit_mov_r32_r32(arg1_reg, memory_reg); // before arg0: memory_reg is arg0 on Windows
@@ -4646,14 +4684,7 @@ jit_page_t *jit_assemble_block(block_t *b)
 		exact_pc = 0;
 		if(pnes->jit_exact_timing && p->org_op)
 		{
-			u32 size = 2;
-			switch(p->org_op->oper)
-			{
-				case oper_none: case oper_acc: size = 1; break;
-				case oper_abs: case oper_abs_x: case oper_abs_y: case oper_ind: case oper_jmp: size = 3; break;
-				default: break;
-			}
-			exact_pc = 0x10000 | (u16)(p->org_addr + size);
+			exact_pc = 0x10000 | next_pc(p);
 		}
 
 		if(p->flags & JIT_IFLAG_DONT_ASSEMBLE)
