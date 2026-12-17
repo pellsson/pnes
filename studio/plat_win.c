@@ -1,3 +1,5 @@
+#define _CRT_RAND_S // rand_s, before <stdlib.h>
+
 #include "plat.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -239,6 +241,30 @@ u64 plat_file_mtime_ms(const char *path)
 	ui.LowPart = data.ftLastWriteTime.dwLowDateTime;
 	ui.HighPart = data.ftLastWriteTime.dwHighDateTime;
 	return (u64)(ui.QuadPart / 10000ULL);
+}
+
+bool plat_random_bytes(u8 *buf, size_t len)
+{
+	for(size_t i = 0; i < len;)
+	{
+		unsigned int v = 0;
+		if(0 != rand_s(&v))
+		{
+			return false;
+		}
+		for(int b = 0; (b < 4) && (i < len); ++b, ++i)
+		{
+			buf[i] = (u8)(v >> (b * 8));
+		}
+	}
+	return true;
+}
+
+bool plat_instance_lock(const char *path)
+{
+	// Opened with no sharing, so a second open fails for as long as this handle lives: it is never closed.
+	const HANDLE h = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+	return INVALID_HANDLE_VALUE != h;
 }
 
 #define PTY_RING_SIZE 65536
@@ -579,7 +605,7 @@ void plat_pty_close(plat_pty_t *p)
 	}
 	if(p->proc)
 	{
-		if(WAIT_TIMEOUT == WaitForSingleObject(p->proc, 300))
+		if(WAIT_TIMEOUT == WaitForSingleObject(p->proc, PLAT_PTY_CLOSE_GRACE_MS))
 		{
 			TerminateProcess(p->proc, 1);
 			WaitForSingleObject(p->proc, 500);

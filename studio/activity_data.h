@@ -58,6 +58,12 @@ typedef struct activity_data
 }
 activity_data_t;
 
+// The value of the first "key": in [s, end) of a JSON text, for the flat objects studio reads.
+bool jfind_int_in(const char *s, const char *end, const char *key, s64 *out);
+bool jfind_str_in(const char *s, const char *end, const char *key, char *out, size_t cap);
+// Lower case letters and digits with single dashes between them: "item" if nothing is left.
+void studio_make_slug(const char *src, char *out, size_t cap);
+
 void activity_data_init(activity_data_t *ad, const char *repo_root, const char *save_dir);
 void activity_data_reset_files(activity_data_t *ad);
 // Returns true if either activity or findings changed on disk.

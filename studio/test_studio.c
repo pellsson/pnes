@@ -4,6 +4,7 @@
 #include "config.h"
 #include "models.h"
 #include "plat.h"
+#include "session_store.h"
 #include "term.h"
 
 #include <stdio.h>
@@ -186,6 +187,13 @@ static void test_bookmarks_and_agent(void)
 	snprintf(p, sizeof(p), "%s/.codex/config.toml", root);
 	{
 		char *txt = NULL;
+		check(plat_read_file(p, &txt, NULL) && (NULL != strstr(txt, "env_vars = [\"PNES_TAS_SESSION_DIR\", ")) && (NULL != strstr(txt, "\"PNES_TAS_MEDIA_DIR\"]")),
+			"codex is told which variables its MCP server is to get");
+		free(txt);
+	}
+	snprintf(p, sizeof(p), "%s/.codex/config.toml", root);
+	{
+		char *txt = NULL;
 		check(plat_read_file(p, &txt, NULL) && (NULL != strstr(txt, "[mcp_servers.\"pnes-tas\"]")), "codex config.toml valid");
 		free(txt);
 	}
@@ -233,7 +241,7 @@ static void test_bookmarks_and_agent(void)
 		const char *argv[32];
 		char storage[32][512];
 
-		int ac = agent_build_argv(&infos[AGENT_CLAUDE], root, "opus", "max", "hi", argv, storage);
+		int ac = agent_build_argv(&infos[AGENT_CLAUDE], root, "opus", "max", "hi", NULL, argv, storage);
 		bool has_proj = false, has_strict = false, has_model = false, has_effort = false;
 		for(int i = 0; i < ac; ++i)
 		{
@@ -244,7 +252,7 @@ static void test_bookmarks_and_agent(void)
 		}
 		check(has_proj && has_strict && has_model && has_effort, "claude clean flags + model + effort");
 
-		ac = agent_build_argv(&infos[AGENT_AGY], root, "gemini-pro-orchestrator-neon", "xhigh", "hi", argv, storage);
+		ac = agent_build_argv(&infos[AGENT_AGY], root, "gemini-pro-orchestrator-neon", "xhigh", "hi", NULL, argv, storage);
 		bool has_nosrv = false;
 		has_model = false;
 		has_effort = false;
@@ -256,7 +264,7 @@ static void test_bookmarks_and_agent(void)
 		}
 		check(has_nosrv && has_model && has_effort, "agy clean flags + model + effort");
 
-		ac = agent_build_argv(&infos[AGENT_CODEX], root, "gpt-6-luna", "max", "hi", argv, storage);
+		ac = agent_build_argv(&infos[AGENT_CODEX], root, "gpt-6-luna", "max", "hi", NULL, argv, storage);
 		bool has_noalt = false, has_dis = false;
 		has_model = false;
 		has_effort = false;
@@ -268,6 +276,15 @@ static void test_bookmarks_and_agent(void)
 			if((0 == strcmp(argv[i], "-c")) && ((i + 1) < ac) && (0 == strcmp(argv[i + 1], "model_reasoning_effort=\"max\""))) has_effort = true;
 		}
 		check(has_noalt && has_dis && has_model && has_effort, "codex clean flags + model + effort");
+		bool has_env = false;
+		for(int i = 1; i < ac; ++i)
+		{
+			if((0 == strcmp(argv[i - 1], "-c")) && (0 == strncmp(argv[i], "mcp_servers.", 12)) && (NULL != strstr(argv[i], ".env_vars=[\"PNES_TAS_SESSION_DIR\", ")))
+			{
+				has_env = true;
+			}
+		}
+		check(has_env, "codex passes the session's variables on to the MCP server");
 	}
 
 	// Model catalog parsing & best-default selection across all 3 CLIs
@@ -407,10 +424,255 @@ static void test_bookmarks_and_agent(void)
 	plat_rmdir_rf(root);
 }
 
+// Where an argument is in argv, -1 if it is not.
+static int arg_at(const char **argv, int ac, const char *arg)
+{
+	for(int i = 0; i < ac; ++i)
+	{
+		if(0 == strcmp(argv[i], arg))
+		{
+			return i;
+		}
+	}
+	return -1;
+}
+
+// Whether `arg` is in argv with `value` right after it.
+static bool arg_is(const char **argv, int ac, const char *arg, const char *value)
+{
+	const int i = arg_at(argv, ac, arg);
+	return (i >= 0) && ((i + 1) < ac) && (0 == strcmp(argv[i + 1], value));
+}
+
+static void test_sessions(void)
+{
+	printf("=== Sessions ===\n");
+	char save[512], root[600], p[1500];
+	snprintf(save, sizeof(save), "/tmp/pnes-studio-test-sessions-%llu", (unsigned long long)plat_get_ms());
+	studio_sessions_root(save, root, sizeof(root));
+
+	studio_session_t *list = NULL;
+	check((0 == studio_session_list(root, &list)) && (NULL == list), "no sessions before the first");
+
+	const char *goal = "Find a \"wall clip\" in 1-2.\nUnder 30 frames\tor not at all: C:\\roms, 100% {\"rom_path\": \"x\"}";
+	studio_session_t a;
+	memset(&a, 0, sizeof(a));
+	snprintf(a.agent, sizeof(a.agent), "codex");
+	snprintf(a.model, sizeof(a.model), "gpt-test");
+	a.workflow = WORKFLOW_SEARCH;
+	snprintf(a.rom_path, sizeof(a.rom_path), "/roms/Super Mario Bros. (W) [!].nes");
+	snprintf(a.rom_rel, sizeof(a.rom_rel), "../roms/Super Mario Bros. (W) [!].nes");
+	snprintf(a.rom_id, sizeof(a.rom_id), "0123456789abcdef0123456789abcdef01234567");
+	snprintf(a.goal, sizeof(a.goal), "%s", goal);
+	check(studio_session_create(root, &a), "create a session");
+	check((NULL != strstr(a.id, "-super-mario-bros-w")) && plat_dir_exists(a.dir) && (19 == strlen(a.created)), "it is a directory named for its time and ROM");
+
+	studio_session_t b;
+	check(studio_session_load(a.dir, &b), "load it");
+	check((0 == strcmp(b.id, a.id)) && (0 == strcmp(b.dir, a.dir)) && (0 == strcmp(b.created, a.created)) && (0 == strcmp(b.updated, a.updated))
+		&& (0 == strcmp(b.agent, "codex")) && (0 == strcmp(b.model, "gpt-test")) && (WORKFLOW_SEARCH == b.workflow)
+		&& (0 == strcmp(b.rom_path, a.rom_path)) && (0 == strcmp(b.rom_rel, a.rom_rel)) && (0 == strcmp(b.rom_id, a.rom_id))
+		&& (0 == b.replay_path[0]) && (0 == b.native_id[0]) && !b.has_findings, "as it was saved");
+	check(0 == strcmp(b.goal, goal), "a goal with quotes, lines and what looks like a key");
+
+	// One more for the same ROM in the same second.
+	studio_session_t c;
+	memset(&c, 0, sizeof(c));
+	snprintf(c.agent, sizeof(c.agent), "claude");
+	c.workflow = WORKFLOW_IMPROVE;
+	snprintf(c.rom_path, sizeof(c.rom_path), "%s", a.rom_path);
+	snprintf(c.replay_path, sizeof(c.replay_path), "/movies/run.fm2");
+	snprintf(c.replay_rel, sizeof(c.replay_rel), "../movies/run.fm2");
+	check(studio_session_create(root, &c) && (0 != strcmp(c.dir, a.dir)), "a second session has its own directory");
+	check(studio_session_load(c.dir, &b) && (WORKFLOW_IMPROVE == b.workflow) && (0 == strcmp(b.replay_rel, "../movies/run.fm2")) && (0 == b.goal[0]), "a movie and no goal");
+
+	// The agent's id for the conversation: the one studio chose, unless the agent told the MCP server its own.
+	char id[128], uuid[37], uuid2[37];
+	check(!studio_session_native_id(&a, id, sizeof(id)) && (0 == id[0]), "no id before there is one");
+	studio_session_new_uuid(uuid);
+	studio_session_new_uuid(uuid2);
+	check((36 == strlen(uuid)) && ('-' == uuid[8]) && ('-' == uuid[13]) && ('-' == uuid[18]) && ('-' == uuid[23]) && ('4' == uuid[14])
+		&& (NULL != strchr("89ab", uuid[19])) && (0 != strcmp(uuid, uuid2)), "a version 4 UUID, another each time");
+	snprintf(a.native_id, sizeof(a.native_id), "%s", uuid);
+	check(studio_session_save(&a) && studio_session_load(a.dir, &b) && studio_session_native_id(&b, id, sizeof(id)) && (0 == strcmp(id, uuid)), "the id studio chose");
+	snprintf(p, sizeof(p), "%s/studio-agent.json", a.dir);
+	const char *agent_json = "{\"session_id\": \"01a2860b-afac-7742-9296-e556008819b4\", \"updated_at\": 1.5}";
+	check(plat_write_file_atomic(p, agent_json, strlen(agent_json)) && studio_session_native_id(&b, id, sizeof(id))
+		&& (0 == strcmp(id, "01a2860b-afac-7742-9296-e556008819b4")), "the id the agent gave the MCP server");
+	studio_session_forget_native_id(&b);
+	check(!plat_file_exists(p) && !studio_session_native_id(&b, id, sizeof(id)), "an id forgotten");
+
+	// Most recently used first. `a` is made the one: saving gives the time of now, which the other has too.
+	snprintf(p, sizeof(p), "%s/session.json", a.dir);
+	char *raw = NULL;
+	size_t raw_len = 0;
+	check(plat_read_file(p, &raw, &raw_len), "read session.json");
+	char *upd = raw ? strstr(raw, "\"updated\": \"") : NULL;
+	check(NULL != upd, "session.json has its time of last use");
+	if(upd)
+	{
+		memcpy(upd + 12, "2099-01-01 00:00:00", 19);
+		plat_write_file_atomic(p, raw, raw_len);
+	}
+	free(raw);
+	snprintf(p, sizeof(p), "%s/studio-findings.json", c.dir);
+	plat_write_file_atomic(p, "{}", 2);
+	snprintf(p, sizeof(p), "%s/not-a-session", root);
+	plat_mkdir_p(p);
+	const int listed = studio_session_list(root, &list);
+	check((2 == listed) && (0 == strcmp(list[0].id, a.id)) && (0 == strcmp(list[1].id, c.id)), "listed, most recently used first");
+	check((2 == listed) && !list[0].has_findings && list[1].has_findings, "with whether there are findings");
+	free(list);
+
+	studio_session_t bogus;
+	memset(&bogus, 0, sizeof(bogus));
+	check(!studio_session_delete(&bogus), "nothing is deleted for a session with no directory");
+	snprintf(bogus.dir, sizeof(bogus.dir), "%.1200s", p);
+	check(!studio_session_delete(&bogus) && plat_dir_exists(p), "nor a directory that is not a session");
+	check(studio_session_delete(&c) && !plat_dir_exists(c.dir) && (1 == studio_session_list(root, &list)) && (0 == strcmp(list[0].id, a.id)), "delete a session");
+	free(list);
+
+	// One studio at a time.
+	snprintf(p, sizeof(p), "%s/studio.lock", save);
+	check(plat_instance_lock(p), "the instance lock");
+	check(!plat_instance_lock(p), "is not given twice");
+
+	// A new conversation and one carried on, for each agent.
+	agent_info_t infos[AGENT_COUNT];
+	agent_detect_all(infos);
+	const char *argv[32];
+	char storage[32][512];
+	const agent_launch_t fresh = { .session_uuid = uuid };
+	const agent_launch_t resume = { .session_uuid = uuid2, .resume_id = uuid };
+
+	int ac = agent_build_argv(&infos[AGENT_CLAUDE], save, "", NULL, "go", &fresh, argv, storage);
+	check(arg_is(argv, ac, "--session-id", uuid) && (arg_at(argv, ac, "--resume") < 0) && (0 == strcmp(argv[ac - 1], "go")) && (NULL == argv[ac]), "claude: a new conversation with the id studio chose");
+	ac = agent_build_argv(&infos[AGENT_CLAUDE], save, "opus", NULL, "", &resume, argv, storage);
+	check(arg_is(argv, ac, "--resume", uuid) && (arg_at(argv, ac, "--session-id") < 0) && arg_is(argv, ac, "--model", "opus") && (arg_at(argv, ac, "--strict-mcp-config") > 0),
+		"claude: carried on, with the flags of a new one");
+
+	ac = agent_build_argv(&infos[AGENT_CODEX], save, "", NULL, "go", &fresh, argv, storage);
+	check((arg_at(argv, ac, "resume") < 0) && (arg_at(argv, ac, uuid) < 0) && (0 == strcmp(argv[ac - 1], "go")), "codex: a new conversation is given no id");
+	ac = agent_build_argv(&infos[AGENT_CODEX], save, "o3", NULL, NULL, &resume, argv, storage);
+	bool config_after = true;
+	for(int i = 0; i < ac; ++i)
+	{
+		if((0 == strcmp(argv[i], "-c")) && (i < 1))
+		{
+			config_after = false;
+		}
+	}
+	check((1 == arg_at(argv, ac, "resume")) && config_after && arg_is(argv, ac, "-c", "check_for_update_on_startup=false") && (0 == strcmp(argv[ac - 1], uuid))
+		&& (arg_at(argv, ac, "--no-alt-screen") > 1) && arg_is(argv, ac, "--model", "o3") && (NULL == argv[ac]), "codex: resume <options> <id>");
+
+	ac = agent_build_argv(&infos[AGENT_AGY], save, "", NULL, "go", &fresh, argv, storage);
+	check((arg_at(argv, ac, "--conversation") < 0) && arg_is(argv, ac, "-i", "go"), "agy: a new conversation is given no id");
+	ac = agent_build_argv(&infos[AGENT_AGY], save, "", NULL, "", &resume, argv, storage);
+	check(arg_is(argv, ac, "--conversation", uuid) && (arg_at(argv, ac, "-i") < 0) && (arg_at(argv, ac, "--no-server") > 0), "agy: --conversation <id>");
+
+	plat_rmdir_rf(save);
+}
+
+#ifndef _WIN32
+#include <signal.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+// Reads the PTY until `want` lines of digits have come, each a process id.
+static int read_pids(plat_pty_t *pty, long *pids, int want)
+{
+	char text[256];
+	int len = 0;
+	int got = 0;
+	const u64 until = plat_get_ms() + 5000;
+	while((got < want) && (plat_get_ms() < until))
+	{
+		u8 buf[128];
+		const int n = plat_pty_read(pty, buf, (int)sizeof(buf));
+		for(int i = 0; (i < n) && (len < ((int)sizeof(text) - 1)); ++i)
+		{
+			text[len++] = (char)buf[i];
+		}
+		text[len] = 0;
+		got = 0;
+		for(char *p = text; (got < want) && *p;)
+		{
+			char *end = NULL;
+			const long v = strtol(p, &end, 10);
+			if((end != p) && (('\r' == *end) || ('\n' == *end)))
+			{
+				pids[got++] = v;
+			}
+			p = strchr(p, '\n');
+			if(!p)
+			{
+				break;
+			}
+			++p;
+		}
+	}
+	return got;
+}
+
+// A process that was killed is there until whoever it was left to has reaped it: that is given a moment.
+static bool process_gone(long pid)
+{
+	const u64 until = plat_get_ms() + 2000;
+	while(0 == kill((pid_t)pid, 0))
+	{
+		if(plat_get_ms() >= until)
+		{
+			return false;
+		}
+		usleep(10000);
+	}
+	return true;
+}
+
+// Closing the PTY of an agent ends the agent and what it started: its MCP server, and the engine of that.
+static void test_pty_close(void)
+{
+	printf("=== Closing a PTY ===\n");
+	long pids[2] = { 0, 0 };
+
+	// A child that goes when it is told to, with one of its own behind it.
+	const char *polite[] = { "/bin/sh", "-c", "sleep 300 & echo $!; echo $$; wait", NULL };
+	plat_pty_t *pty = plat_pty_spawn(polite, "/", NULL, 80, 24);
+	check(NULL != pty, "spawn a shell with a child of its own");
+	if(pty)
+	{
+		const bool got = (2 == read_pids(pty, pids, 2));
+		check(got && (0 == kill((pid_t)pids[0], 0)) && (0 == kill((pid_t)pids[1], 0)), "both are running");
+		const u64 began = plat_get_ms();
+		plat_pty_close(pty);
+		check((plat_get_ms() - began) < 1000, "one that goes when told to is not waited for");
+		check(got && process_gone(pids[0]) && process_gone(pids[1]), "and what it started went with it");
+	}
+
+	// One that does not: it is given the time, and then is not asked.
+	const char *deaf[] = { "/bin/sh", "-c", "trap '' TERM HUP; sleep 300 & echo $!; echo $$; wait", NULL };
+	pty = plat_pty_spawn(deaf, "/", NULL, 80, 24);
+	check(NULL != pty, "spawn a shell that ignores being told to go");
+	if(pty)
+	{
+		const bool got = (2 == read_pids(pty, pids, 2));
+		const u64 began = plat_get_ms();
+		plat_pty_close(pty);
+		const u64 took = plat_get_ms() - began;
+		check((took >= (PLAT_PTY_CLOSE_GRACE_MS - 100)) && (took < (PLAT_PTY_CLOSE_GRACE_MS + 1500)), "it is given the time it has, and no more");
+		check(got && process_gone(pids[0]) && process_gone(pids[1]), "and is gone, with what it started");
+	}
+}
+#endif
+
 int main(void)
 {
 	test_terminal();
 	test_bookmarks_and_agent();
+	test_sessions();
+#ifndef _WIN32
+	test_pty_close();
+#endif
 	printf("\n%d checks, %d failed\n", g_checks, g_failed);
 	printf("%s\n", g_failed ? "=== STUDIO TESTS FAILED ===" : "=== STUDIO TESTS PASSED ===");
 	return g_failed ? 1 : 0;

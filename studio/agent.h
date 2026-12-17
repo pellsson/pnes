@@ -47,8 +47,16 @@ bool agent_install(const char *repo_root, agent_kind_t kind, char *err, size_t e
 // Build the initial prompt string for the selected workflow.
 void agent_build_prompt(studio_workflow_t wf, const char *rom_rel, const char *replay_rel, const char *goal, const studio_bookmark_list_t *bms, char *out, size_t out_size);
 
+// Which conversation a launch is for. All NULL or empty: a new one, with whatever id the CLI gives it.
+typedef struct agent_launch
+{
+	const char *session_uuid;	// the id a new conversation is to have. Only Claude Code takes one: the others pick their own.
+	const char *resume_id;		// the CLI's own id of the conversation to carry on with, instead of a new one
+}
+agent_launch_t;
+
 // Build NULL-terminated argv for spawning the agent CLI in a PTY (with clean/no-memory flags + optional model & effort).
-// `prompt` pointer is referenced directly in argv_out if non-empty.
-int agent_build_argv(const agent_info_t *info, const char *repo_root, const char *model, const char *effort, const char *prompt, const char *argv_out[32], char storage[32][512]);
+// `prompt` pointer is referenced directly in argv_out if non-empty. `launch` may be NULL.
+int agent_build_argv(const agent_info_t *info, const char *repo_root, const char *model, const char *effort, const char *prompt, const agent_launch_t *launch, const char *argv_out[32], char storage[32][512]);
 
 #endif

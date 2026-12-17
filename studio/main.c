@@ -10,6 +10,7 @@
 #include "crt_intro.h"
 #include "models.h"
 #include "plat.h"
+#include "session_store.h"
 #include "stats_view.h"
 #include "term.h"
 #include "term_render.h"
@@ -20,9 +21,15 @@
 #include <string.h>
 #include <time.h>
 
+// A resumed agent that ends with an error within this long, with nothing typed to it, had no conversation to
+// carry on: Claude Code says so within a second, Codex within two.
+#define RESUME_FAIL_MS	6000
+#define WS_NOTICE_MS	12000
+
 typedef enum app_screen
 {
-	SCREEN_AGENT = 0,
+	SCREEN_SESSIONS = 0,
+	SCREEN_AGENT,
 	SCREEN_MODEL,
 	SCREEN_MODE,
 	SCREEN_PICK_ROM,
@@ -98,7 +105,7 @@ typedef struct app_state
 	char game_err[256];
 
 	ws_tab_t tab;
-	bool confirm_new_session;
+	bool confirm_close;
 	term_state_t term;
 	bool term_ready;
 	term_renderer_t tr;
@@ -115,6 +122,21 @@ typedef struct app_state
 
 	activity_view_t activity;
 	stats_view_t stats;
+
+	// Saved sessions: the list of the first screen, and the one that is open in the workspace.
+	char sessions_root[1152];
+	studio_session_t *sessions;
+	int num_sessions;
+	int sess_cursor; // 0 is "new session", i + 1 is sessions[i]
+	int sess_scroll;
+	bool confirm_delete;
+	studio_session_t sess;
+	bool sess_open;
+	bool resumed; // the agent was started to carry on its conversation, not on the session's prompt
+	bool typed_to; // something was typed to the agent since it was started
+	u64 launch_ms;
+	char ws_notice[160];
+	u64 ws_notice_until_ms;
 }
 app_state_t;
 
@@ -219,14 +241,13 @@ static void chat_log_close(app_state_t *app)
 static void chat_log_open(app_state_t *app, const char *const *argv)
 {
 	chat_log_close(app);
-	plat_mkdir_p(app->save_dir);
 
 	char stamp[32];
 	const time_t now = time(NULL);
 	strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", localtime(&now));
 
-	snprintf(app->chat_log_path, sizeof(app->chat_log_path), "%.1080s/studio-chat-%s.log", app->save_dir, stamp);
-	snprintf(app->chat_raw_path, sizeof(app->chat_raw_path), "%.1080s/studio-chat-%s.raw.log", app->save_dir, stamp);
+	snprintf(app->chat_log_path, sizeof(app->chat_log_path), "%.1080s/studio-chat-%s.log", app->sess.dir, stamp);
+	snprintf(app->chat_raw_path, sizeof(app->chat_raw_path), "%.1080s/studio-chat-%s.raw.log", app->sess.dir, stamp);
 	app->chat_log_fp = fopen(app->chat_log_path, "wb");
 	app->chat_raw_fp = fopen(app->chat_raw_path, "wb");
 	app->strip_state = 0;
@@ -285,6 +306,7 @@ static void chat_log_output(app_state_t *app, const u8 *buf, int len)
 static void pty_write_logged(const u8 *data, int len, void *ctx)
 {
 	app_state_t *app = (app_state_t *)ctx;
+	app->typed_to = true;
 	if(app->pty)
 	{
 		plat_pty_write(app->pty, data, len);
@@ -387,10 +409,19 @@ static void tick_game(app_state_t *app)
 	app->game_shown = shown;
 }
 
-static bool start_workspace(app_state_t *app)
+static void ws_notice(app_state_t *app, const char *text)
+{
+	snprintf(app->ws_notice, sizeof(app->ws_notice), "%s", text);
+	app->ws_notice_until_ms = plat_get_ms() + WS_NOTICE_MS;
+}
+
+// Starts the agent of app->sess in the workspace. With `resume` it carries on the conversation it had there, if
+// it has one: a new session, and one whose agent never got as far as having one, start on the session's prompt.
+static bool start_workspace(app_state_t *app, bool resume)
 {
 	stop_workspace(app);
 	app->banner_err[0] = 0;
+	app->ws_notice[0] = 0;
 
 	const float bar_h = 30.0f;
 	const Rectangle ws_rect = { 0.0f, bar_h, (float)GetScreenWidth(), (float)GetScreenHeight() - bar_h };
@@ -404,27 +435,60 @@ static bool start_workspace(app_state_t *app)
 	}
 	app->term_ready = true;
 
-	stats_view_reset_files(&app->stats);
-	activity_view_reset(&app->activity);
+	// What a session shows is what is in its directory, where the MCP server writes it: looking there is all
+	// that opening one again takes.
+	stats_view_init(&app->stats, app->sess.dir);
+	activity_view_init(&app->activity, app->repo_root, app->sess.dir);
 	plat_mkdir_p(app->save_dir);
+	if(plat_file_exists(app->stats.live_path))
+	{
+		// A search that was cut off with the session's last agent left its progress saying it still runs.
+		static const char idle[] = "{\"active\":false}";
+		plat_write_file_atomic(app->stats.live_path, idle, sizeof(idle) - 1);
+	}
 
-	char prompt[4096];
-	agent_build_prompt(app->workflow, app->rom_rel, app->replay_rel, app->goal, &app->bookmarks, prompt, sizeof(prompt));
+	const agent_info_t *agent = &app->agents[app->selected_agent];
+	char resume_id[128] = { 0 };
+	if(resume)
+	{
+		studio_session_native_id(&app->sess, resume_id, sizeof(resume_id));
+	}
+	app->resumed = (0 != resume_id[0]);
+	if(!app->resumed && (AGENT_CLAUDE == agent->kind))
+	{
+		// Claude Code takes the id of a new conversation from whoever starts it. The others choose their own,
+		// which the MCP server writes to the session's directory when the agent first calls a tool.
+		studio_session_new_uuid(app->sess.native_id);
+	}
+	if(!studio_session_save(&app->sess))
+	{
+		snprintf(app->banner_err, sizeof(app->banner_err), "Unable to write the session to %.180s", app->sess.dir);
+		stop_workspace(app);
+		return false;
+	}
+
+	char prompt[4096] = { 0 };
+	if(!app->resumed)
+	{
+		agent_build_prompt(app->workflow, app->rom_rel, app->replay_rel, app->goal, &app->bookmarks, prompt, sizeof(prompt));
+	}
 
 	const char *argv[32];
 	char storage[32][512];
-	agent_build_argv(&app->agents[app->selected_agent], app->repo_root, app->launch_model, app->launch_effort, prompt, argv, storage);
+	const agent_launch_t launch = { .session_uuid = app->sess.native_id, .resume_id = resume_id };
+	agent_build_argv(agent, app->repo_root, app->sess.model, app->launch_effort, prompt, &launch, argv, storage);
 	chat_log_open(app, argv);
 
-	char env_stats[1152], env_live[1152], env_save[1152], env_act[1152], env_find[1152], env_media[1152];
+	char env_stats[1152], env_live[1152], env_save[1152], env_act[1152], env_find[1152], env_media[1152], env_session[1320];
 	snprintf(env_stats, sizeof(env_stats), "PNES_TAS_STATS_FILE=%s", app->stats.stats_path);
 	snprintf(env_live, sizeof(env_live), "PNES_TAS_LIVE_STATS=%s", app->stats.live_path);
 	snprintf(env_save, sizeof(env_save), "PNES_TAS_SAVE=%s", app->save_dir);
 	snprintf(env_act, sizeof(env_act), "PNES_TAS_ACTIVITY_FILE=%s", app->activity.data.activity_path);
 	snprintf(env_find, sizeof(env_find), "PNES_TAS_FINDINGS_FILE=%s", app->activity.data.findings_path);
 	snprintf(env_media, sizeof(env_media), "PNES_TAS_MEDIA_DIR=%s", app->activity.data.media_dir);
+	snprintf(env_session, sizeof(env_session), "PNES_TAS_SESSION_DIR=%s", app->sess.dir);
 	const char *env_kv[] = {
-		env_stats, env_live, env_save, env_act, env_find, env_media,
+		env_stats, env_live, env_save, env_act, env_find, env_media, env_session,
 		"PNES_STUDIO_PLAYGROUND=1",
 		"CLAUDE_CODE_DISABLE_AUTO_MEMORY=1",
 		NULL
@@ -433,21 +497,169 @@ static bool start_workspace(app_state_t *app)
 	app->pty = plat_pty_spawn(argv, app->repo_root, env_kv, cols, rows);
 	if(!app->pty)
 	{
-		snprintf(app->banner_err, sizeof(app->banner_err), "Failed to launch %s (%s).",
-			app->agents[app->selected_agent].display_name, app->agents[app->selected_agent].exe_name);
+		snprintf(app->banner_err, sizeof(app->banner_err), "Failed to launch %s (%s).", agent->display_name, agent->exe_name);
 		stop_workspace(app);
 		return false;
 	}
 
+	if(resume && !app->resumed)
+	{
+		ws_notice(app, "No saved conversation for this session: started a new one.");
+	}
+	app->launch_ms = plat_get_ms();
+	app->typed_to = false;
+	app->sess_open = true;
 	app->pty_alive = true;
 	app->pty_exit_code = 0;
 	app->tab = TAB_RESEARCH;
-	app->confirm_new_session = false;
+	app->confirm_close = false;
 	app->screen = SCREEN_WORKSPACE;
 
 	// Without a game the Playground says why: the session is still worth having.
 	ensure_game(app, !app->cfg.keep_game_running);
 	return true;
+}
+
+static void refresh_sessions(app_state_t *app)
+{
+	free(app->sessions);
+	app->num_sessions = studio_session_list(app->sessions_root, &app->sessions);
+	if(app->sess_cursor > app->num_sessions)
+	{
+		app->sess_cursor = app->num_sessions;
+	}
+}
+
+static void goto_sessions(app_state_t *app)
+{
+	refresh_sessions(app);
+	app->confirm_delete = false;
+	app->screen = SCREEN_SESSIONS;
+}
+
+// Ends the agent, and with it everything it had running. The session stays as it is in its directory.
+static void close_session(app_state_t *app)
+{
+	stop_workspace(app);
+	if(app->sess_open)
+	{
+		studio_session_save(&app->sess);
+		app->sess_open = false;
+	}
+}
+
+// Back to the list from the workspace, with the session that was open as the one to open again: it is the most
+// recently used, which is the first.
+static void close_to_sessions(app_state_t *app)
+{
+	close_session(app);
+	stop_emu(app);
+	app->banner_err[0] = 0;
+	goto_sessions(app);
+	app->sess_cursor = (app->num_sessions > 0) ? 1 : 0;
+}
+
+// A session for what the screens up to here chose, and its agent started on it.
+static bool launch_new_session(app_state_t *app)
+{
+	studio_session_t *s = &app->sess;
+	memset(s, 0, sizeof(*s));
+	snprintf(s->agent, sizeof(s->agent), "%s", app->agents[app->selected_agent].id);
+	snprintf(s->model, sizeof(s->model), "%s", app->launch_model);
+	s->workflow = app->workflow;
+	snprintf(s->rom_path, sizeof(s->rom_path), "%s", app->rom_path);
+	snprintf(s->rom_rel, sizeof(s->rom_rel), "%s", app->rom_rel);
+	if(WORKFLOW_IMPROVE == app->workflow)
+	{
+		snprintf(s->replay_path, sizeof(s->replay_path), "%s", app->replay_path);
+		snprintf(s->replay_rel, sizeof(s->replay_rel), "%s", app->replay_rel);
+	}
+	else
+	{
+		snprintf(s->rom_id, sizeof(s->rom_id), "%s", app->rom_id);
+		snprintf(s->goal, sizeof(s->goal), "%s", app->goal);
+	}
+	if(!studio_session_create(app->sessions_root, s))
+	{
+		snprintf(app->banner_err, sizeof(app->banner_err), "Unable to create a session in %.180s", app->sessions_root);
+		return false;
+	}
+	if(!start_workspace(app, false))
+	{
+		char err[sizeof(app->banner_err)];
+		snprintf(err, sizeof(err), "%s", app->banner_err);
+		studio_session_delete(s); // nothing ever ran in it
+		snprintf(app->banner_err, sizeof(app->banner_err), "%s", err);
+		return false;
+	}
+	return true;
+}
+
+// Puts the agent's configuration in place and makes it the one to launch. False, with the reason in
+// banner_err, for one that is not installed.
+static bool install_agent(app_state_t *app, int idx)
+{
+	if(!app->agents[idx].found)
+	{
+		snprintf(app->banner_err, sizeof(app->banner_err), "%s (%s) is not installed or not on PATH.",
+			app->agents[idx].display_name, app->agents[idx].exe_name);
+		return false;
+	}
+	char err[200] = { 0 };
+	if(!agent_install(app->repo_root, app->agents[idx].kind, err, sizeof(err)))
+	{
+		snprintf(app->banner_err, sizeof(app->banner_err), "Install failed: %s", err);
+		return false;
+	}
+	app->selected_agent = app->agents[idx].kind;
+	app->agent_installed = true;
+	app->banner_err[0] = 0;
+	return true;
+}
+
+// Opens a saved session: its agent with its conversation, and its activity, findings and statistics.
+static bool resume_session(app_state_t *app, const studio_session_t *picked)
+{
+	agent_kind_t kind;
+	if(!agent_parse_id(picked->agent, &kind))
+	{
+		snprintf(app->banner_err, sizeof(app->banner_err), "This session is for an agent studio does not know: '%.32s'.", picked->agent);
+		return false;
+	}
+	if(!plat_file_exists(picked->rom_path))
+	{
+		snprintf(app->banner_err, sizeof(app->banner_err), "The session's ROM is gone: %.200s", picked->rom_path);
+		return false;
+	}
+	if(picked->replay_path[0] && !plat_file_exists(picked->replay_path))
+	{
+		snprintf(app->banner_err, sizeof(app->banner_err), "The session's movie is gone: %.200s", picked->replay_path);
+		return false;
+	}
+	if(!install_agent(app, (int)kind))
+	{
+		return false;
+	}
+
+	app->sess = *picked;
+	app->workflow = picked->workflow;
+	snprintf(app->launch_model, sizeof(app->launch_model), "%s", picked->model);
+	app->launch_effort[0] = 0;
+	app->launch_effort_name[0] = 0;
+	snprintf(app->rom_path, sizeof(app->rom_path), "%s", picked->rom_path);
+	snprintf(app->rom_rel, sizeof(app->rom_rel), "%s", picked->rom_rel);
+	snprintf(app->rom_id, sizeof(app->rom_id), "%s", picked->rom_id);
+	snprintf(app->replay_path, sizeof(app->replay_path), "%s", picked->replay_path);
+	snprintf(app->replay_rel, sizeof(app->replay_rel), "%s", picked->replay_rel);
+	snprintf(app->goal, sizeof(app->goal), "%s", picked->goal);
+	app->goal_len = (int)strlen(app->goal);
+	// For the prompt, should the agent have to start over.
+	app->bookmarks.count = 0;
+	if(app->rom_id[0])
+	{
+		bookmarks_load(&app->bookmarks, app->save_dir, app->rom_id);
+	}
+	return start_workspace(app, true);
 }
 
 static void draw_tui_topbar(const app_state_t *app, const char *crumb)
@@ -540,30 +752,213 @@ static void enter_model_screen(app_state_t *app, bool force_reload)
 
 static void select_agent_now(app_state_t *app, int idx)
 {
-	if((idx < 0) || (idx >= AGENT_COUNT))
+	if((idx < 0) || (idx >= AGENT_COUNT) || !install_agent(app, idx))
 	{
 		return;
 	}
-	if(!app->agents[idx].found)
+	snprintf(app->cfg.default_agent, sizeof(app->cfg.default_agent), "%s", app->agents[idx].id);
+	config_save(&app->cfg);
+	app->mode_cursor = 0;
+	enter_model_screen(app, false);
+}
+
+// One line of a session's goal: its line breaks as spaces.
+static void one_line(const char *src, char *out, size_t cap)
+{
+	size_t n = 0;
+	for(const char *p = src; *p && ((n + 1) < cap); ++p)
 	{
-		snprintf(app->banner_err, sizeof(app->banner_err), "%s (%s) is not installed or not on PATH.",
-			app->agents[idx].display_name, app->agents[idx].exe_name);
-		return;
+		out[n++] = (('\n' == *p) || ('\t' == *p)) ? ' ' : *p;
 	}
-	char err[256] = { 0 };
-	if(agent_install(app->repo_root, app->agents[idx].kind, err, sizeof(err)))
+	out[n] = 0;
+}
+
+static void screen_sessions(app_state_t *app)
+{
+	draw_tui_topbar(app, "/ sessions");
+	float y = draw_ascii_banner(app, 44.0f);
+	y = draw_error_box(app, y);
+
+	const float w = (float)GetScreenWidth();
+	const float h = (float)GetScreenHeight();
+	const int rows = app->num_sessions + 1;
+	int open_row = -1;
+	int delete_row = -1;
+
+	if(!app->confirm_delete)
 	{
-		app->selected_agent = app->agents[idx].kind;
-		app->agent_installed = true;
-		snprintf(app->cfg.default_agent, sizeof(app->cfg.default_agent), "%s", app->agents[idx].id);
-		config_save(&app->cfg);
-		app->banner_err[0] = 0;
-		app->mode_cursor = 0;
-		enter_model_screen(app, false);
+		if(tui_key_repeat(KEY_DOWN, &app->nav_repeat_ms) && ((app->sess_cursor + 1) < rows))
+		{
+			++app->sess_cursor;
+		}
+		else if(tui_key_repeat(KEY_UP, &app->nav_repeat_ms) && (app->sess_cursor > 0))
+		{
+			--app->sess_cursor;
+		}
+		if(IsKeyPressed(KEY_ENTER))
+		{
+			open_row = app->sess_cursor;
+		}
+		else if(IsKeyPressed(KEY_N))
+		{
+			open_row = 0;
+		}
+		else if((IsKeyPressed(KEY_D) || IsKeyPressed(KEY_DELETE)) && (app->sess_cursor > 0))
+		{
+			delete_row = app->sess_cursor;
+		}
+	}
+
+	const Rectangle panel = { 20.0f, y, w - 40.0f, h - y - TUI_FOOTER_H - 14.0f };
+	char right_t[64];
+	snprintf(right_t, sizeof(right_t), "%d saved session%s", app->num_sessions, (1 == app->num_sessions) ? "" : "s");
+	tui_box(panel, "SESSIONS", right_t, TUI_BORDER_HI, TUI_CYAN, TUI_PANEL, app->tr.font_bold);
+
+	const Rectangle list_r = { panel.x + 12.0f, panel.y + 22.0f, panel.width - 24.0f, panel.height - 34.0f };
+	DrawRectangleRec(list_r, TUI_BG);
+	DrawRectangleLines((int)list_r.x, (int)list_r.y, (int)list_r.width, (int)list_r.height, TUI_BORDER);
+
+	const float row_h = 46.0f;
+	int vis = (int)(list_r.height / row_h);
+	if(vis < 1) vis = 1;
+	if(!app->confirm_delete && CheckCollisionPointRec(GetMousePosition(), list_r))
+	{
+		const float wh = GetMouseWheelMove();
+		if(0.0f != wh) app->sess_scroll -= (wh > 0.0f) ? 2 : -2;
 	}
 	else
 	{
-		snprintf(app->banner_err, sizeof(app->banner_err), "Install failed: %s", err);
+		if(app->sess_cursor < app->sess_scroll) app->sess_scroll = app->sess_cursor;
+		if(app->sess_cursor >= (app->sess_scroll + vis)) app->sess_scroll = app->sess_cursor - vis + 1;
+	}
+	const int max_sc = (rows > vis) ? (rows - vis) : 0;
+	if(app->sess_scroll > max_sc) app->sess_scroll = max_sc;
+	if(app->sess_scroll < 0) app->sess_scroll = 0;
+
+	BeginScissorMode((int)list_r.x + 1, (int)list_r.y + 1, (int)list_r.width - 2, (int)list_r.height - 2);
+	const Vector2 mp = GetMousePosition();
+	const bool mmoved = tui_mouse_moved();
+	for(int i = app->sess_scroll; (i < rows) && ((i - app->sess_scroll) < vis); ++i)
+	{
+		const Rectangle row = { list_r.x + 2.0f, list_r.y + 2.0f + ((float)(i - app->sess_scroll) * row_h), list_r.width - 4.0f, row_h - 2.0f };
+		const bool hov = !app->confirm_delete && CheckCollisionPointRec(mp, row);
+		if(hov && (mmoved || IsMouseButtonPressed(MOUSE_BUTTON_LEFT)))
+		{
+			app->sess_cursor = i;
+		}
+		const bool sel = (i == app->sess_cursor);
+		DrawRectangleRec(row, sel ? TUI_SEL_BG : ((0 == (i & 1)) ? TUI_PANEL : TUI_BG));
+
+		if(0 == i)
+		{
+			DrawTextEx(app->tr.font_bold, sel ? "> + New Session" : "  + New Session", (Vector2){ row.x + 6.0f, row.y + 5.0f }, 14.5f, 0.0f, sel ? TUI_GREEN : TUI_TEXT);
+			DrawTextEx(app->tr.font_reg, "    choose an agent, a workflow and a ROM", (Vector2){ row.x + 6.0f, row.y + 24.0f }, 12.5f, 0.0f, TUI_MUTED);
+			if(hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
+			{
+				open_row = 0;
+			}
+			continue;
+		}
+
+		const studio_session_t *ss = app->sessions + (i - 1);
+		agent_kind_t kind;
+		const agent_info_t *agent = agent_parse_id(ss->agent, &kind) ? (app->agents + kind) : NULL;
+		const bool usable = agent && agent->found;
+
+		char head[420];
+		snprintf(head, sizeof(head), "%s %-16.16s  %-13.13s %-8s %.200s", sel ? ">" : " ", ss->updated[0] ? ss->updated : ss->created,
+			agent ? agent->display_name : ss->agent, (WORKFLOW_IMPROVE == ss->workflow) ? "IMPROVE" : "SEARCH", path_basename(ss->rom_path));
+		DrawTextEx(sel ? app->tr.font_bold : app->tr.font_reg, head, (Vector2){ row.x + 6.0f, row.y + 5.0f }, 13.5f, 0.0f, usable ? (sel ? TUI_BRIGHT : TUI_TEXT) : TUI_MUTED);
+
+		char what[300], sub[340];
+		if(WORKFLOW_IMPROVE == ss->workflow)
+		{
+			snprintf(what, sizeof(what), "movie %.200s", path_basename(ss->replay_path));
+		}
+		else
+		{
+			one_line(ss->goal[0] ? ss->goal : "(no goal given)", what, sizeof(what));
+		}
+		snprintf(sub, sizeof(sub), "                    %s", what);
+		DrawTextEx(app->tr.font_reg, sub, (Vector2){ row.x + 6.0f, row.y + 24.0f }, 12.5f, 0.0f, (usable && (ss->goal[0] || ss->replay_path[0])) ? TUI_TEAL : TUI_MUTED);
+
+		const Rectangle xbtn = { row.x + row.width - 80.0f, row.y + 9.0f, 72.0f, 26.0f };
+		DrawRectangle((int)(xbtn.x - 110.0f), (int)row.y, (int)(row.width - (xbtn.x - 110.0f - row.x)), (int)row.height, sel ? TUI_SEL_BG : ((0 == (i & 1)) ? TUI_PANEL : TUI_BG));
+		if(ss->has_findings)
+		{
+			tui_badge(xbtn.x - 100.0f, row.y + 12.0f, "FINDINGS", (Color){ 18, 62, 46, 255 }, TUI_GREEN, app->tr.font_bold);
+		}
+		if(tui_action(xbtn, "D", "Del", app->tr.font_reg, app->tr.font_bold, TUI_RED, false, !app->confirm_delete))
+		{
+			delete_row = i;
+		}
+		else if(hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
+		{
+			open_row = i;
+		}
+	}
+	EndScissorMode();
+
+	if(delete_row > 0)
+	{
+		app->sess_cursor = delete_row;
+		app->confirm_delete = true;
+	}
+	else if(0 == open_row)
+	{
+		app->banner_err[0] = 0;
+		app->screen = SCREEN_AGENT;
+		return;
+	}
+	else if(open_row > 0)
+	{
+		resume_session(app, app->sessions + (open_row - 1));
+		return;
+	}
+
+	static const tui_hint_t hints[] = {
+		{ "Up/Down", "Navigate" },
+		{ "Enter", "Open / Resume" },
+		{ "N", "New Session" },
+		{ "D", "Delete" }
+	};
+	tui_footer(hints, 4, app->tr.font_reg, app->tr.font_bold);
+
+	if(app->confirm_delete && (app->sess_cursor > 0) && (app->sess_cursor <= app->num_sessions))
+	{
+		const studio_session_t *ss = app->sessions + (app->sess_cursor - 1);
+		DrawRectangle(0, 0, (int)w, (int)h, (Color){ 6, 8, 12, 190 });
+		const float mw = 580.0f, mh = 166.0f;
+		const Rectangle mr = { (w - mw) * 0.5f, (h - mh) * 0.5f, mw, mh };
+		tui_box(mr, "DELETE SESSION?", "confirm", TUI_RED, TUI_RED, TUI_PANEL, app->tr.font_bold);
+
+		char line[200];
+		snprintf(line, sizeof(line), "%.19s  %.60s", ss->created, path_basename(ss->rom_path));
+		DrawTextEx(app->tr.font_bold, line, (Vector2){ mr.x + 20.0f, mr.y + 30.0f }, 14.5f, 0.0f, TUI_BRIGHT);
+		DrawTextEx(app->tr.font_reg, "Its activity, findings, movies, statistics and chat logs are removed.", (Vector2){ mr.x + 20.0f, mr.y + 56.0f }, 13.5f, 0.0f, TUI_MUTED);
+		DrawTextEx(app->tr.font_reg, "Results saved to results/ and the agent's own history are kept.", (Vector2){ mr.x + 20.0f, mr.y + 76.0f }, 13.5f, 0.0f, TUI_MUTED);
+
+		const bool do_delete = IsKeyPressed(KEY_Y) || IsKeyPressed(KEY_ENTER)
+			|| tui_action((Rectangle){ mr.x + 20.0f, mr.y + mh - 52.0f, 236.0f, 36.0f }, "Y/Enter", "Delete Session", app->tr.font_reg, app->tr.font_bold, TUI_RED, true, true);
+		const bool do_cancel = !do_delete && (IsKeyPressed(KEY_N) || IsKeyPressed(KEY_ESCAPE)
+			|| tui_action((Rectangle){ mr.x + mw - 236.0f, mr.y + mh - 52.0f, 216.0f, 36.0f }, "N/Esc", "Keep It", app->tr.font_reg, app->tr.font_bold, TUI_CYAN, false, true));
+		if(do_delete)
+		{
+			if(!studio_session_delete(ss))
+			{
+				snprintf(app->banner_err, sizeof(app->banner_err), "Unable to delete %.200s", ss->dir);
+			}
+			refresh_sessions(app);
+			app->confirm_delete = false;
+		}
+		else if(do_cancel)
+		{
+			app->confirm_delete = false;
+		}
+	}
+	else
+	{
+		app->confirm_delete = false;
 	}
 }
 
@@ -586,6 +981,7 @@ static void screen_agent(app_state_t *app)
 	else if(IsKeyPressed(KEY_THREE)) { app->agent_cursor = 2; select_agent_now(app, 2); return; }
 	else if(IsKeyPressed(KEY_R)) { agent_detect_all(app->agents); }
 	else if(IsKeyPressed(KEY_ENTER)) { select_agent_now(app, app->agent_cursor); return; }
+	else if(IsKeyPressed(KEY_ESCAPE)) { app->banner_err[0] = 0; goto_sessions(app); return; }
 
 	const float w = (float)GetScreenWidth() - 48.0f;
 	const Rectangle list_box = { 24.0f, y, w, 178.0f };
@@ -676,9 +1072,10 @@ static void screen_agent(app_state_t *app)
 		{ "Up/Down", "Navigate" },
 		{ "Enter", "Install & Continue" },
 		{ "1-3", "Quick Pick" },
-		{ "R", "Rescan PATH" }
+		{ "R", "Rescan PATH" },
+		{ "Esc", "Sessions" }
 	};
-	tui_footer(hints, 4, app->tr.font_reg, app->tr.font_bold);
+	tui_footer(hints, 5, app->tr.font_reg, app->tr.font_bold);
 }
 
 static void screen_model(app_state_t *app)
@@ -1860,12 +2257,12 @@ static void screen_confirm_launch(app_state_t *app)
 		app->banner_err[0] = 0;
 		app->goal[0] = 0;
 		app->goal_len = 0;
-		app->screen = SCREEN_MODE;
+		goto_sessions(app);
 		return;
 	}
 	if(do_yes)
 	{
-		start_workspace(app);
+		launch_new_session(app);
 		return;
 	}
 
@@ -1902,7 +2299,7 @@ static float ws_tab(const app_state_t *app, const ws_tab_desc_t *d, float x, boo
 	}
 
 	const Rectangle tr = { x, 3.0f, tw, bar_h - 4.0f };
-	const bool hov = !app->confirm_new_session && CheckCollisionPointRec(GetMousePosition(), tr);
+	const bool hov = !app->confirm_close && CheckCollisionPointRec(GetMousePosition(), tr);
 	DrawRectangleRec(tr, active ? TUI_SEL_BG : (hov ? TUI_HOV_BG : TUI_BAR_BG));
 	if(active)
 	{
@@ -1947,6 +2344,24 @@ static void screen_workspace(app_state_t *app)
 			}
 		}
 		app->pty_alive = plat_pty_alive(app->pty, &app->pty_exit_code);
+
+		// An agent told to carry on a conversation it does not have says so and ends at once (Claude Code,
+		// Codex). The session then gets a new conversation, started on the prompt it began with. One that
+		// was typed to ended because of that, whatever it was.
+		if(!app->pty_alive && app->resumed && !app->typed_to && (0 != app->pty_exit_code) && ((plat_get_ms() - app->launch_ms) < RESUME_FAIL_MS))
+		{
+			studio_session_forget_native_id(&app->sess);
+			if(start_workspace(app, false))
+			{
+				ws_notice(app, "The saved conversation could not be resumed: started a new one.");
+			}
+			else
+			{
+				app->sess_open = false;
+				goto_sessions(app);
+			}
+			return;
+		}
 	}
 
 	if(app->term_ready)
@@ -1970,7 +2385,7 @@ static void screen_workspace(app_state_t *app)
 	// Non-conflicting tab shortcuts: Alt+1 .. Alt+4
 	const bool alt = IsKeyDown(KEY_LEFT_ALT) || IsKeyDown(KEY_RIGHT_ALT);
 	bool switched_tab = false;
-	for(int i = 0; alt && !app->confirm_new_session && (i < TAB_COUNT); ++i)
+	for(int i = 0; alt && !app->confirm_close && (i < TAB_COUNT); ++i)
 	{
 		if(IsKeyPressed(KEY_ONE + i))
 		{
@@ -2008,7 +2423,7 @@ static void screen_workspace(app_state_t *app)
 	{
 		need += ws_tab(app, tabs + i, 0.0f, true, false, NULL) + 6.0f;
 	}
-	const bool hints = (need <= (w - 140.0f));
+	const bool hints = (need <= (w - 160.0f));
 	for(int i = 0; i < TAB_COUNT; ++i)
 	{
 		bool clicked = false;
@@ -2020,21 +2435,39 @@ static void screen_workspace(app_state_t *app)
 		}
 	}
 
-	// Right side: Agent | ROM | [New Session]
-	if(tui_action((Rectangle){ w - 134.0f, 3.0f, 128.0f, bar_h - 6.0f }, NULL, "New Session", app->tr.font_reg, app->tr.font_bold, TUI_AMBER, false, !app->confirm_new_session))
+	// Right side: Agent | ROM | [Close Session]
+	if(tui_action((Rectangle){ w - 152.0f, 3.0f, 146.0f, bar_h - 6.0f }, NULL, "Close Session", app->tr.font_reg, app->tr.font_bold, TUI_AMBER, false, !app->confirm_close))
 	{
-		app->confirm_new_session = true;
+		if(!app->pty_alive)
+		{
+			// Nothing is running that closing would stop.
+			close_to_sessions(app);
+			return;
+		}
+		app->confirm_close = true;
 		while(GetCharPressed())
 		{
 		}
 	}
 	{
+		const bool notice = app->ws_notice[0] && (plat_get_ms() < app->ws_notice_until_ms);
 		char meta[256];
-		snprintf(meta, sizeof(meta), "%.48s  |  %.140s", app->agents[app->selected_agent].display_name, path_basename(app->rom_path));
-		const Vector2 sz = MeasureTextEx(app->tr.font_reg, meta, 13.0f, 0.0f);
-		if((w - 148.0f - sz.x) > (tx + 12.0f))
+		if(notice)
 		{
-			DrawTextEx(app->tr.font_reg, meta, (Vector2){ w - 148.0f - sz.x, 8.0f }, 13.0f, 0.0f, TUI_MUTED);
+			snprintf(meta, sizeof(meta), "%s", app->ws_notice);
+		}
+		else
+		{
+			snprintf(meta, sizeof(meta), "%.48s  |  %.140s", app->agents[app->selected_agent].display_name, path_basename(app->rom_path));
+		}
+		const Vector2 sz = MeasureTextEx(app->tr.font_reg, meta, 13.0f, 0.0f);
+		if(notice || ((w - 166.0f - sz.x) > (tx + 12.0f)))
+		{
+			if(notice)
+			{
+				DrawRectangle((int)(w - 174.0f - sz.x), 1, (int)(sz.x + 16.0f), (int)bar_h - 2, TUI_BAR_BG);
+			}
+			DrawTextEx(app->tr.font_reg, meta, (Vector2){ w - 166.0f - sz.x, 8.0f }, 13.0f, 0.0f, notice ? TUI_AMBER : TUI_MUTED);
 		}
 	}
 
@@ -2044,11 +2477,11 @@ static void screen_workspace(app_state_t *app)
 		while(GetCharPressed())
 		{
 		}
-		activity_view_draw(&app->activity, body_r, app->rom_path, app->chat_log_path, app->stats.stats_path, app->tr.font_reg, app->tr.font_bold, !app->confirm_new_session);
+		activity_view_draw(&app->activity, body_r, app->rom_path, app->chat_log_path, app->stats.stats_path, app->tr.font_reg, app->tr.font_bold, !app->confirm_close);
 	}
 	else if(TAB_RESEARCH == app->tab)
 	{
-		if(!switched_tab && !app->confirm_new_session)
+		if(!switched_tab && !app->confirm_close)
 		{
 			term_renderer_input(&app->tr, &app->term, app->pty_alive ? pty_write_logged : NULL, app, body_r, true);
 		}
@@ -2058,7 +2491,7 @@ static void screen_workspace(app_state_t *app)
 			{
 			}
 		}
-		term_renderer_draw(&app->tr, &app->term, body_r, !app->confirm_new_session, app->pty_alive, app->pty_exit_code);
+		term_renderer_draw(&app->tr, &app->term, body_r, !app->confirm_close, app->pty_alive, app->pty_exit_code);
 	}
 	else if(TAB_STATS == app->tab)
 	{
@@ -2069,7 +2502,7 @@ static void screen_workspace(app_state_t *app)
 	}
 	else if(app->emu_active)
 	{
-		draw_game(app, body_r, true, !switched_tab && !app->confirm_new_session);
+		draw_game(app, body_r, true, !switched_tab && !app->confirm_close);
 	}
 	else
 	{
@@ -2081,34 +2514,32 @@ static void screen_workspace(app_state_t *app)
 		DrawTextEx(app->tr.font_bold, app->game_err[0] ? app->game_err : "No game is loaded.", (Vector2){ er.x + 14.0f, er.y + 24.0f }, 13.5f, 0.0f, TUI_RED);
 	}
 
-	// Confirmation modal before killing the running session
-	if(app->confirm_new_session)
+	// Confirmation modal before ending the running agent
+	if(app->confirm_close)
 	{
 		DrawRectangle(0, 0, (int)w, (int)h, (Color){ 6, 8, 12, 190 });
-		const float mw = 540.0f, mh = 166.0f;
+		const float mw = 580.0f, mh = 166.0f;
 		const Rectangle mr = { (w - mw) * 0.5f, (h - mh) * 0.5f, mw, mh };
-		tui_box(mr, "QUIT CURRENT SESSION?", "confirm", TUI_RED, TUI_RED, TUI_PANEL, app->tr.font_bold);
+		tui_box(mr, "CLOSE SESSION?", "confirm", TUI_RED, TUI_RED, TUI_PANEL, app->tr.font_bold);
 
-		DrawTextEx(app->tr.font_bold, "Terminate the active AI session and start a new one?", (Vector2){ mr.x + 20.0f, mr.y + 30.0f }, 14.5f, 0.0f, TUI_BRIGHT);
-		DrawTextEx(app->tr.font_reg, "The agent in this terminal and the Playground game will be closed.", (Vector2){ mr.x + 20.0f, mr.y + 56.0f }, 13.5f, 0.0f, TUI_MUTED);
+		DrawTextEx(app->tr.font_bold, "Stop the agent and go back to the sessions?", (Vector2){ mr.x + 20.0f, mr.y + 30.0f }, 14.5f, 0.0f, TUI_BRIGHT);
+		DrawTextEx(app->tr.font_reg, "What it is doing right now, searches and Playground included, is stopped.", (Vector2){ mr.x + 20.0f, mr.y + 56.0f }, 13.5f, 0.0f, TUI_MUTED);
+		DrawTextEx(app->tr.font_reg, "The session is kept, and can be resumed from the list.", (Vector2){ mr.x + 20.0f, mr.y + 76.0f }, 13.5f, 0.0f, TUI_MUTED);
 
 		const bool do_quit = IsKeyPressed(KEY_Y) || IsKeyPressed(KEY_ENTER)
-			|| tui_action((Rectangle){ mr.x + 20.0f, mr.y + mh - 52.0f, 236.0f, 36.0f }, "Y/Enter", "Quit Session", app->tr.font_reg, app->tr.font_bold, TUI_RED, true, true);
+			|| tui_action((Rectangle){ mr.x + 20.0f, mr.y + mh - 52.0f, 236.0f, 36.0f }, "Y/Enter", "Close Session", app->tr.font_reg, app->tr.font_bold, TUI_RED, true, true);
 		const bool do_cancel = !do_quit && (IsKeyPressed(KEY_N) || IsKeyPressed(KEY_ESCAPE)
 			|| tui_action((Rectangle){ mr.x + mw - 236.0f, mr.y + mh - 52.0f, 216.0f, 36.0f }, "N/Esc", "Keep Running", app->tr.font_reg, app->tr.font_bold, TUI_CYAN, false, true));
 
 		if(do_quit)
 		{
-			app->confirm_new_session = false;
-			stop_workspace(app);
-			stop_emu(app);
-			app->banner_err[0] = 0;
-			app->screen = SCREEN_MODE;
+			app->confirm_close = false;
+			close_to_sessions(app);
 			return;
 		}
 		if(do_cancel)
 		{
-			app->confirm_new_session = false;
+			app->confirm_close = false;
 			while(GetCharPressed())
 			{
 			}
@@ -2123,6 +2554,33 @@ int main(int argc, const char *argv[])
 	resolve_repo_root(app.repo_root);
 	snprintf(app.save_dir, sizeof(app.save_dir), "%s/save", app.repo_root);
 	snprintf(app.assets_dir, sizeof(app.assets_dir), "%s/studio/assets", app.repo_root);
+	studio_sessions_root(app.save_dir, app.sessions_root, sizeof(app.sessions_root));
+
+	// One studio at a time for a checkout: two would write the one agent configuration there under each other,
+	// and could open the same session. Asking how to use it is the one thing that needs no lock.
+	bool wants_help = false;
+	for(int i = 1; i < argc; ++i)
+	{
+		wants_help = wants_help || (0 == strcmp(argv[i], "--help")) || (0 == strcmp(argv[i], "-h"));
+	}
+	if(!wants_help)
+	{
+		char lock_path[1152];
+		snprintf(lock_path, sizeof(lock_path), "%s/studio.lock", app.save_dir);
+		plat_mkdir_p(app.save_dir);
+		if(!plat_instance_lock(lock_path))
+		{
+			if(plat_file_exists(lock_path))
+			{
+				fprintf(stderr, "pnes-studio is already running in %s: only one at a time.\n", app.repo_root);
+			}
+			else
+			{
+				fprintf(stderr, "Unable to create %s\n", lock_path);
+			}
+			return 1;
+		}
+	}
 
 	for(int i = 1; i < argc; ++i)
 	{
@@ -2170,9 +2628,6 @@ int main(int argc, const char *argv[])
 	config_load(&app.cfg);
 	agent_detect_all(app.agents);
 	models_init(&app.models);
-	stats_view_init(&app.stats, app.save_dir);
-	activity_view_init(&app.activity, app.repo_root, app.save_dir);
-	app.screen = SCREEN_AGENT;
 	{
 		agent_kind_t saved_kind;
 		if(app.cfg.default_agent[0] && agent_parse_id(app.cfg.default_agent, &saved_kind))
@@ -2180,6 +2635,9 @@ int main(int argc, const char *argv[])
 			app.agent_cursor = (int)saved_kind;
 		}
 	}
+	stats_view_init(&app.stats, app.save_dir);
+	activity_view_init(&app.activity, app.repo_root, app.save_dir);
+	goto_sessions(&app);
 
 	SetConfigFlags(FLAG_WINDOW_RESIZABLE);
 	InitWindow(1280, 800, "pnes-studio");
@@ -2204,6 +2662,7 @@ int main(int argc, const char *argv[])
 		tick_game(&app);
 		switch(app.screen)
 		{
+			case SCREEN_SESSIONS:		screen_sessions(&app); break;
 			case SCREEN_AGENT:			screen_agent(&app); break;
 			case SCREEN_MODEL:			screen_model(&app); break;
 			case SCREEN_MODE:			screen_mode(&app); break;
@@ -2230,7 +2689,8 @@ int main(int argc, const char *argv[])
 	models_shutdown(&app.models);
 	ui_picker_free(&app.picker);
 	stop_emu(&app);
-	stop_workspace(&app);
+	close_session(&app);
+	free(app.sessions);
 	term_renderer_free(&app.tr);
 	CloseWindow();
 	return 0;

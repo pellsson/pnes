@@ -7,10 +7,12 @@ import os
 import itertools
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 import zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -569,6 +571,172 @@ def test_stats(data):
           and server.fmt_span(2 * 86400 + 3600) == "2 days 1 h", "time spans")
 
 
+def read_json(*path):
+    with open(os.path.join(*path)) as f:
+        return json.load(f)
+
+
+def children_of(pid):
+    """The processes a process started (Linux)."""
+    found = []
+    for name in os.listdir("/proc"):
+        if name.isdigit():
+            try:
+                with open("/proc/%s/stat" % name) as f:
+                    if int(f.read().rsplit(")", 1)[1].split()[1]) == pid:
+                        found.append(int(name))
+            except (OSError, ValueError, IndexError):
+                pass
+    return found
+
+
+def gone_within(pid, seconds):
+    """Whether a process (Linux) is no more, or only waits to be reaped, within that long."""
+    end = time.time() + seconds
+    while True:
+        try:
+            with open("/proc/%d/stat" % pid) as f:
+                if f.read().rsplit(")", 1)[1].split()[0] == "Z":
+                    return True
+        except OSError:
+            return True
+        if time.time() >= end:
+            return False
+        time.sleep(0.05)
+
+
+def test_studio_session(tmp):
+    print("=== A studio session: closed, opened again, and cut off ===")
+    codex_id = "01a2860b-afac-7742-9296-e556008819b4"
+    agy_id = "6f1c0a52-3d0e-4b7e-9a41-0c5b7d2e8f11"
+    turn = {"session_id": codex_id, "thread_id": codex_id, "turn_id": "t1", "codex_version": "0.177.1"}
+    check(server.agent_session_id({"callId": "c1", "x-codex-turn-metadata": turn}) == codex_id, "the id Codex sends with a tool call")
+    check(server.agent_session_id({"x-codex-turn-metadata": json.dumps(turn)}) == codex_id, "the same as text")
+    check(server.agent_session_id({"x-codex-turn-metadata": dict(turn, thread_id="01a2860b-ffff-7742-9296-e556008819b4", parent_thread_id=codex_id)}) is None,
+          "a sub-agent's thread is not the conversation")
+    check(server.agent_session_id({"x-codex-turn-metadata": {"session_id": codex_id}}) == codex_id, "the session id where there is no thread id")
+    check(server.agent_session_id({"antigravity.google/root_conversation_id": agy_id}) == agy_id, "the id Antigravity sends with a tool call")
+    check(all(server.agent_session_id(m) is None for m in (None, "x", {}, {"progressToken": 1}, {"x-codex-turn-metadata": "{not json"}, {"x-codex-turn-metadata": 7},
+                                                         {"antigravity.google/root_conversation_id": "a b"}, {"antigravity.google/root_conversation_id": "-rf"},
+                                                         {"antigravity.google/root_conversation_id": "x" * 200})), "no id, and nothing that is not one")
+
+    sd = os.path.join(tmp, "studio-session")
+    env = {"PNES_TAS_SESSION_DIR": sd,
+           "PNES_TAS_STATS_FILE": os.path.join(sd, "studio-stats.json"), "PNES_TAS_LIVE_STATS": os.path.join(sd, "studio-live.json"),
+           "PNES_TAS_ACTIVITY_FILE": os.path.join(sd, "studio-activity.json"), "PNES_TAS_FINDINGS_FILE": os.path.join(sd, "studio-findings.json"),
+           "PNES_TAS_MEDIA_DIR": os.path.join(sd, "studio-media")}
+    data = os.path.join(tmp, "datasession")
+
+    def with_meta(c, meta, tool_, **args):
+        r = c.rpc("tools/call", {"name": tool_, "arguments": args, "_meta": meta})["result"]
+        return "\n".join(x["text"] for x in r["content"] if x["type"] == "text")
+
+    def tool_calls(rows):
+        return int(re.search(r"inside (\d+) tool calls", rows["Here"]).group(1))
+
+    c = Client(data, env)
+    text = with_meta(c, {"callId": "c1", "x-codex-turn-metadata": turn}, "status")
+    check("No ROM loaded" in text and "Note:" not in text, "a new session has nothing to load again: %s" % text)
+    check(read_json(sd, "studio-agent.json")["session_id"] == codex_id, "the agent's id for the conversation is written down")
+    c.call("load", rom=ROM, fm2=MOVIE)
+    check(read_json(sd, "studio-mcp-state.json") == {"rom": ROM, "fm2": MOVIE, "threads": None}, "what was loaded is written down")
+    c.call("seek", frame=330)
+    check("#1" in c.call("report_progress", kind="searching", message="first", frame=330), "the first of the activity")
+    before = stat_rows(c.call("stats"))
+    c.close()
+
+    # What a server killed in the middle of a search leaves behind.
+    stats = read_json(sd, "studio-stats.json")
+    stats.update(active_tool="search_status", active_since=time.time())
+    with open(os.path.join(sd, "studio-stats.json"), "w") as f:
+        json.dump(stats, f)
+    with open(os.path.join(sd, "studio-live.json"), "w") as f:
+        json.dump({"active": True, "kind": "search_start"}, f)
+
+    c = Client(data, env)
+    check(c.rpc("ping")["result"] == {}, "the server of a session opened again")
+    stats = read_json(sd, "studio-stats.json")
+    check(stats["active_tool"] == "" and read_json(sd, "studio-live.json")["active"] is False, "a tool that was cut off is not shown as running")
+    check(stats["session_frames"] == before["session"] and stats["rom"] == ROM, "the count is as it was left: %s" % stats)
+    text = with_meta(c, {"antigravity.google/root_conversation_id": agy_id}, "status")
+    check(text.startswith("Note: the pnes engine was restarted") and "%s with %s was loaded again" % (ROM, MOVIE) in text and "No ROM loaded" not in text,
+          "the ROM is loaded again, and the agent told: %s" % text[:300])
+    check(read_json(sd, "studio-agent.json")["session_id"] == agy_id, "the id of the conversation that goes on with it")
+    check("Note:" not in c.call("status"), "told once")
+    check("#2" in c.call("report_progress", kind="progress", message="second", screenshot=False), "the activity goes on")
+    check([e["message"] for e in read_json(sd, "studio-activity.json")["items"]] == ["first", "second"], "with what was there before")
+    after = stat_rows(c.call("stats"))
+    check(after["session"] >= before["session"] >= 330 and tool_calls(after) > tool_calls(before), "the count goes on: %s after %s" % (after, before))
+    check("1 item" in c.call("report_findings", summary="Nothing there.", findings=[{"type": "dead_end", "title": "Wall", "description": "Solid."}]), "findings")
+    c.close()
+
+    c = Client(data, env)
+    text = c.err("report_findings", summary="again", findings=[])
+    check(text.startswith("Note:") and "already been called" in text, "findings reported before count after: %s" % text[:200])
+    c.close()
+
+    c = Client(data, env)
+    check(c.call("load", rom=ROM).startswith("Loaded"), "an agent that loads by itself is told nothing")
+    check(read_json(sd, "studio-mcp-state.json") == {"rom": ROM, "fm2": "", "threads": None}, "and that is what was loaded last")
+    check("Note:" not in c.call("status"), "nor told later")
+    c.close()
+
+    with open(os.path.join(sd, "studio-mcp-state.json"), "w") as f:
+        json.dump({"rom": "gone.nes", "fm2": ""}, f)
+    c = Client(data, env)
+    text = c.call("status")
+    check("gone.nes could not be loaded again" in text and "No ROM loaded" in text, "a ROM that is gone: %s" % text[:300])
+    c.close()
+
+    # Without a studio session a server starts from nothing and leaves nothing of this behind.
+    plain = os.path.join(tmp, "dataplain")
+    c = Client(plain)
+    with_meta(c, {"x-codex-turn-metadata": turn}, "load", rom=ROM)
+    check("#1" in c.call("report_progress", kind="progress", message="one", screenshot=False), "activity without a session")
+    c.close()
+    c = Client(plain)
+    check("No ROM loaded" in c.call("status") and "#1" in c.call("report_progress", kind="progress", message="one again", screenshot=False),
+          "no session, nothing carried on")
+    c.close()
+    check(not any(n in ("studio-agent.json", "studio-mcp-state.json") for _, _, names in os.walk(plain) for n in names), "nor written down")
+
+    # Requests sent down a pipe that is then closed, as a script would: all are answered, the slow first one too.
+    c = Client(data, env)
+    for i, (tool_, args) in enumerate((("load", {"rom": ROM, "fm2": MOVIE}), ("status", {}))):
+        c.raw(json.dumps({"jsonrpc": "2.0", "id": 500 + i, "method": "tools/call", "params": {"name": tool_, "arguments": args}}))
+    c.p.stdin.close()
+    replies = [json.loads(line) for line in c.p.stdout.read().decode().splitlines()]
+    check([r.get("id") for r in replies] == [500, 501] and "Loaded" in replies[0]["result"]["content"][0]["text"]
+          and "No ROM loaded" not in replies[1]["result"]["content"][0]["text"], "requests down a pipe are answered after it is closed: %s" % str(replies)[:300])
+    check(c.p.wait(timeout=20) == 0, "and the server ends when it has")
+
+    if not sys.platform.startswith("linux"):
+        return
+    for how, want in (("its client gone", 0), ("SIGTERM", 128 + signal.SIGTERM), ("SIGHUP", 128 + signal.SIGHUP), ("SIGKILL", -signal.SIGKILL)):
+        c = Client(data, env)
+        c.call("load", rom=ROM, fm2=MOVIE)
+        c.call("search_start", frame=330, segments=[{"frames": 8, "buttons": "<>ab"}], tail_frames=6, tail_input="RB", cond="0")
+        engines = children_of(c.p.pid)
+        check(len(engines) == 1, "one engine: %s" % engines)
+        c.raw(json.dumps({"jsonrpc": "2.0", "id": 999, "method": "tools/call", "params": {"name": "search_status", "arguments": {"wait_seconds": 60}}}))
+        time.sleep(0.5)  # the server waits for the engine now, and the engine for its search
+        if want == 0:
+            c.p.stdin.close()
+            c.p.stdout.close()
+        else:
+            c.p.send_signal(getattr(signal, how))
+        try:
+            code = c.p.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            code = None
+            c.p.kill()
+        check(code == want, "a server waiting on a search ends on %s: %s" % (how, code))
+        check(all(gone_within(e, 3) for e in engines), "and the search with it (%s)" % how)
+        if want != 0:
+            c.p.stdin.close()
+            c.p.stdout.close()
+
+
 def test_glitch(c, h330):
     print("=== Glitch hunting ===")
     c.call("branch_select", branch=0, frame=330)
@@ -966,6 +1134,7 @@ def main():
         c = test_protocol(os.path.join(tmp, "data"))
         test_session(c, os.path.join(tmp, "data"), tmp)
         test_stats(os.path.join(tmp, "datastats"))
+        test_studio_session(tmp)
         test_gui(os.path.join(tmp, "datagui"), tmp)
         test_bookmarks(os.path.join(tmp, "datamarks"), tmp)
         test_banked(os.path.join(tmp, "data2"), tmp, 2, "uxrom")

@@ -478,8 +478,29 @@ static bool write_mcp_json(const char *dst_path, const mcp_server_t *servers, in
 	return ok;
 }
 
+// What studio puts in the agent's environment for the MCP server (main.c, start_workspace): where the session
+// that is open keeps its files. Claude Code and Antigravity start a server with all of their own environment.
+// Codex starts it with a handful of variables of its choosing, and of the rest only those it is told to pass on.
+static const char *const k_mcp_env_vars[] = {
+	"PNES_TAS_SESSION_DIR", "PNES_TAS_SAVE", "PNES_TAS_STATS_FILE", "PNES_TAS_LIVE_STATS",
+	"PNES_TAS_ACTIVITY_FILE", "PNES_TAS_FINDINGS_FILE", "PNES_TAS_MEDIA_DIR", "PNES_STUDIO_PLAYGROUND"
+};
+
+// The names above as a TOML array, which is how a JSON one is written too.
+static void mcp_env_vars_list(char *out, size_t cap)
+{
+	size_t pos = (size_t)snprintf(out, cap, "[");
+	for(size_t i = 0; (i < (sizeof(k_mcp_env_vars) / sizeof(k_mcp_env_vars[0]))) && ((pos + 40) < cap); ++i)
+	{
+		pos += (size_t)snprintf(out + pos, cap - pos, "%s\"%s\"", i ? ", " : "", k_mcp_env_vars[i]);
+	}
+	snprintf(out + pos, cap - pos, "]");
+}
+
 static bool write_codex_toml(const char *dst_path, const mcp_server_t *servers, int count)
 {
+	char env_vars[400];
+	mcp_env_vars_list(env_vars, sizeof(env_vars));
 	sbuf_t b = { 0 };
 	for(int i = 0; i < count; ++i)
 	{
@@ -493,7 +514,9 @@ static bool write_codex_toml(const char *dst_path, const mcp_server_t *servers, 
 			if(j > 0) sb_str(&b, ", ");
 			sb_json_str(&b, servers[i].args[j]);
 		}
-		sb_str(&b, "]\n\n");
+		sb_str(&b, "]\nenv_vars = ");
+		sb_str(&b, env_vars);
+		sb_str(&b, "\n\n");
 	}
 	const bool ok = b.data && plat_write_file_atomic(dst_path, b.data, b.len);
 	free(b.data);
@@ -758,8 +781,11 @@ static void push_arg(int *argc, const char *argv_out[32], char storage[32][512],
 	++(*argc);
 }
 
-int agent_build_argv(const agent_info_t *info, const char *repo_root, const char *model, const char *effort, const char *prompt, const char *argv_out[32], char storage[32][512])
+int agent_build_argv(const agent_info_t *info, const char *repo_root, const char *model, const char *effort, const char *prompt, const agent_launch_t *launch, const char *argv_out[32], char storage[32][512])
 {
+	const char *resume_id = (launch && launch->resume_id && *launch->resume_id) ? launch->resume_id : NULL;
+	const char *session_uuid = (launch && launch->session_uuid && *launch->session_uuid) ? launch->session_uuid : NULL;
+
 	int argc = 0;
 	push_arg(&argc, argv_out, storage, info->exe_path[0] ? info->exe_path : info->exe_name);
 
@@ -776,6 +802,17 @@ int agent_build_argv(const agent_info_t *info, const char *repo_root, const char
 		push_arg(&argc, argv_out, storage, "--no-chrome");
 		push_arg(&argc, argv_out, storage, "--settings");
 		push_arg(&argc, argv_out, storage, "{\"autoMemoryEnabled\":false}");
+		if(resume_id)
+		{
+			push_arg(&argc, argv_out, storage, "--resume");
+			push_arg(&argc, argv_out, storage, resume_id);
+		}
+		else if(session_uuid)
+		{
+			// Not with --resume: on an id that already has a conversation, Claude Code refuses it as in use.
+			push_arg(&argc, argv_out, storage, "--session-id");
+			push_arg(&argc, argv_out, storage, session_uuid);
+		}
 		if(model && *model)
 		{
 			push_arg(&argc, argv_out, storage, "--model");
@@ -795,6 +832,11 @@ int agent_build_argv(const agent_info_t *info, const char *repo_root, const char
 	{
 		// Isolated embedded language server (no shared global daemon)
 		push_arg(&argc, argv_out, storage, "--no-server");
+		if(resume_id)
+		{
+			push_arg(&argc, argv_out, storage, "--conversation");
+			push_arg(&argc, argv_out, storage, resume_id);
+		}
 		if(model && *model)
 		{
 			push_arg(&argc, argv_out, storage, "--model");
@@ -813,6 +855,16 @@ int agent_build_argv(const agent_info_t *info, const char *repo_root, const char
 	}
 	else if(AGENT_CODEX == info->kind)
 	{
+		// `codex resume <options> <id> [prompt]`. Every option goes after the subcommand: Codex has dropped
+		// the -c overrides in front of one when there were more behind it.
+		if(resume_id)
+		{
+			push_arg(&argc, argv_out, storage, "resume");
+			// Its "update available" picker would sit in front of the conversation.
+			push_arg(&argc, argv_out, storage, "-c");
+			push_arg(&argc, argv_out, storage, "check_for_update_on_startup=false");
+		}
+
 		// Clean inline TUI (preserves native scrollback), no daemon, memories disabled
 		push_arg(&argc, argv_out, storage, "--no-daemon");
 		push_arg(&argc, argv_out, storage, "--no-alt-screen");
@@ -842,7 +894,9 @@ int agent_build_argv(const agent_info_t *info, const char *repo_root, const char
 			mcp_server_t servers[MAX_MCP_SERVERS];
 			const int ns = parse_mcp_servers(mcp_txt, servers);
 			free(mcp_txt);
-			for(int i = 0; (i < ns) && ((argc + 4) < 30); ++i)
+			char env_vars[400];
+			mcp_env_vars_list(env_vars, sizeof(env_vars));
+			for(int i = 0; (i < ns) && ((argc + 6) < 30); ++i)
 			{
 				char kv[512];
 				push_arg(&argc, argv_out, storage, "-c");
@@ -857,9 +911,17 @@ int agent_build_argv(const agent_info_t *info, const char *repo_root, const char
 				}
 				snprintf(kv + pos, sizeof(kv) - pos, "]");
 				push_arg(&argc, argv_out, storage, kv);
+
+				push_arg(&argc, argv_out, storage, "-c");
+				snprintf(kv, sizeof(kv), "mcp_servers.%.63s.env_vars=%s", servers[i].name, env_vars);
+				push_arg(&argc, argv_out, storage, kv);
 			}
 		}
 
+		if(resume_id)
+		{
+			push_arg(&argc, argv_out, storage, resume_id);
+		}
 		if(prompt && *prompt)
 		{
 			argv_out[argc++] = prompt;

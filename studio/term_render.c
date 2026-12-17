@@ -685,7 +685,7 @@ void term_renderer_draw(const term_renderer_t *tr, const term_state_t *t, Rectan
 	if(!alive)
 	{
 		char msg[128];
-		snprintf(msg, sizeof(msg), "Agent process exited (code %d). Use 'New Session' in the top bar to start again.", exit_code);
+		snprintf(msg, sizeof(msg), "Agent process exited (code %d). Use 'Close Session' in the top bar: the session can be resumed from the list.", exit_code);
 		const float bh = 34.0f;
 		DrawRectangle((int)rect.x, (int)(rect.y + rect.height - bh), (int)rect.width, (int)bh, (Color){ 30, 41, 59, 240 });
 		DrawTextEx(tr->font_bold, msg, (Vector2){ rect.x + 14.0f, rect.y + rect.height - bh + 8.0f }, 15.0f, 0.0f, (Color){ 249, 226, 175, 255 });

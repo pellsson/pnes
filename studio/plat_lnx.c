@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -291,6 +292,33 @@ u64 plat_file_mtime_ms(const char *path)
 	return ((u64)st.st_mtim.tv_sec * 1000) + ((u64)st.st_mtim.tv_nsec / 1000000);
 }
 
+bool plat_random_bytes(u8 *buf, size_t len)
+{
+	FILE *fp = fopen("/dev/urandom", "rb");
+	if(!fp)
+	{
+		return false;
+	}
+	const bool ok = (0 == len) || (1 == fread(buf, len, 1, fp));
+	fclose(fp);
+	return ok;
+}
+
+bool plat_instance_lock(const char *path)
+{
+	const int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+	if(fd < 0)
+	{
+		return false;
+	}
+	if(0 != flock(fd, LOCK_EX | LOCK_NB))
+	{
+		close(fd);
+		return false;
+	}
+	return true; // fd stays open on purpose: the lock is held for as long as it is
+}
+
 struct plat_pty
 {
 	int master_fd;
@@ -462,6 +490,14 @@ bool plat_pty_alive(plat_pty_t *p, int *exit_code)
 	return !p->exited;
 }
 
+// Whether the child is done, without reaping it: its pid, which is its group's id too, stays taken.
+static bool pty_child_done(pid_t pid)
+{
+	siginfo_t info;
+	memset(&info, 0, sizeof(info));
+	return (0 == waitid(P_PID, (id_t)pid, &info, WEXITED | WNOHANG | WNOWAIT)) && (0 != info.si_pid);
+}
+
 void plat_pty_close(plat_pty_t *p)
 {
 	if(!p)
@@ -475,23 +511,16 @@ void plat_pty_close(plat_pty_t *p)
 	}
 	if(!p->exited && (p->child > 0))
 	{
-		kill(p->child, SIGHUP);
-		for(int i = 0; i < 20; ++i)
+		// The child leads its own process group (setsid at spawn), so the group is it and what it started:
+		// an agent's MCP servers, and the engine of one in the middle of a search.
+		kill(-p->child, SIGTERM);
+		for(int i = 0; (i < (PLAT_PTY_CLOSE_GRACE_MS / 10)) && !pty_child_done(p->child); ++i)
 		{
-			int status = 0;
-			if(waitpid(p->child, &status, WNOHANG) == p->child)
-			{
-				p->exited = true;
-				break;
-			}
 			usleep(10000);
 		}
-		if(!p->exited)
-		{
-			kill(p->child, SIGKILL);
-			int status = 0;
-			waitpid(p->child, &status, 0);
-		}
+		kill(-p->child, SIGKILL);
+		int status = 0;
+		waitpid(p->child, &status, 0);
 	}
 	free(p);
 }

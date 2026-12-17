@@ -1,7 +1,7 @@
 OUTDIR=../bin
 OBJDIR=obj
 
-STUDIO_CORE=agent.c bookmarks.c config.c models.c activity_data.c term.c
+STUDIO_CORE=agent.c bookmarks.c config.c models.c activity_data.c session_store.c term.c
 STUDIO_UI=crt_intro.c term_render.c stats_view.c activity_view.c ui.c main.c
 EMU_SHARED=../pnesemu/emu_view.c ../pnesemu/session.c
 

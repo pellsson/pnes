@@ -7,7 +7,9 @@ import hashlib
 import json
 import os
 import re
+import select
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -21,11 +23,16 @@ EXE = ".exe" if os.name == "nt" else ""
 ENGINE = os.environ.get("PNES_TAS_ENGINE", os.path.join(ROOT, "bin", "pnes-tas" + EXE))
 DATA = os.environ.get("PNES_TAS_DATA", os.path.join(ROOT, "mcp", "data"))
 SAVE = os.environ.get("PNES_TAS_SAVE", os.path.join(ROOT, "save"))
-STATS_FILE = os.environ.get("PNES_TAS_STATS_FILE", os.path.join(SAVE, "studio-stats.json"))
-LIVE_STATS_FILE = os.environ.get("PNES_TAS_LIVE_STATS", os.path.join(SAVE, "studio-live.json"))
-ACTIVITY_FILE = os.environ.get("PNES_TAS_ACTIVITY_FILE", os.path.join(SAVE, "studio-activity.json"))
-FINDINGS_FILE = os.environ.get("PNES_TAS_FINDINGS_FILE", os.path.join(SAVE, "studio-findings.json"))
-MEDIA_DIR = os.environ.get("PNES_TAS_MEDIA_DIR", os.path.join(SAVE, "studio-media"))
+# The directory of a pnes-studio session, which can be closed and opened again. With it set, what a session shows is
+# kept there, and a server carries on from what the one before it left. Without it nothing is read back.
+SESSION_DIR = os.environ.get("PNES_TAS_SESSION_DIR", "")
+STATS_FILE = os.environ.get("PNES_TAS_STATS_FILE", os.path.join(SESSION_DIR or SAVE, "studio-stats.json"))
+LIVE_STATS_FILE = os.environ.get("PNES_TAS_LIVE_STATS", os.path.join(SESSION_DIR or SAVE, "studio-live.json"))
+ACTIVITY_FILE = os.environ.get("PNES_TAS_ACTIVITY_FILE", os.path.join(SESSION_DIR or SAVE, "studio-activity.json"))
+FINDINGS_FILE = os.environ.get("PNES_TAS_FINDINGS_FILE", os.path.join(SESSION_DIR or SAVE, "studio-findings.json"))
+MEDIA_DIR = os.environ.get("PNES_TAS_MEDIA_DIR", os.path.join(SESSION_DIR or SAVE, "studio-media"))
+AGENT_FILE = os.path.join(SESSION_DIR, "studio-agent.json") if SESSION_DIR else ""
+STATE_FILE = os.path.join(SESSION_DIR, "studio-mcp-state.json") if SESSION_DIR else ""
 STUDIO_PLAYGROUND = bool(os.environ.get("PNES_STUDIO_PLAYGROUND"))  # pnes-studio has the game in a tab of its own
 
 PROGRESS_KINDS = ("research", "searching", "progress", "dead_end", "verifying")
@@ -141,6 +148,26 @@ def png_from_rgba(raw, width, height, scale=1):
             + chunk(b"IEND", b""))
 
 
+def die_with_server():
+    """On Linux, what the engine is to run before it starts: the kernel then kills it when this server goes, however
+    it goes. A search runs for minutes without reading its input, so nothing else would end one. None elsewhere."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        import ctypes
+        prctl = ctypes.CDLL(None).prctl
+    except (ImportError, OSError, AttributeError):
+        return None
+    server = os.getpid()
+
+    def before_exec():
+        prctl(1, int(signal.SIGKILL), 0, 0, 0)  # PR_SET_PDEATHSIG
+        if os.getppid() != server:  # it went in between
+            os._exit(1)
+
+    return before_exec
+
+
 class Engine:
     def __init__(self):
         self.proc = None
@@ -153,7 +180,30 @@ class Engine:
         env = dict(os.environ)
         if LIVE_STATS_FILE:
             env["PNES_TAS_LIVE_STATS"] = LIVE_STATS_FILE
-        self.proc = subprocess.Popen([ENGINE], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr, cwd=ROOT, env=env)
+        self.proc = subprocess.Popen([ENGINE], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr, cwd=ROOT, env=env,
+                                     preexec_fn=die_with_server())
+
+    def read_reply(self):
+        """The engine's one line of reply. It can be minutes away, and the client can be gone before it comes: then
+        nobody is there to read this server's output, which is the sign of it, and nothing else would end the search.
+        Its input at an end is no such sign: requests sent down a pipe are all in before the first is answered."""
+        out = self.proc.stdout
+        if hasattr(select, "poll"):
+            poller = select.poll()
+            poller.register(out.fileno(), select.POLLIN)
+            try:
+                client = sys.stdout.fileno()
+                poller.register(client, 0)  # an end that is closed is reported whatever is asked for
+            except (OSError, ValueError):
+                client = -1
+            while True:
+                events = dict(poller.poll())
+                if out.fileno() in events:
+                    break
+                if events.get(client, 0) & (select.POLLHUP | select.POLLERR | select.POLLNVAL):
+                    self.kill()
+                    os._exit(0)
+        return out.readline()
 
     def call(self, command, **args):
         self.start()
@@ -167,7 +217,7 @@ class Engine:
         try:
             self.proc.stdin.write((" ".join(parts) + "\n").encode())
             self.proc.stdin.flush()
-            line = self.proc.stdout.readline()
+            line = self.read_reply()
         except (BrokenPipeError, OSError):
             line = b""
         if not line:
@@ -194,6 +244,10 @@ class Engine:
                 self.proc.kill()
         self.proc = None
 
+    def kill(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.kill()
+
 
 class Session:
     def __init__(self):
@@ -219,6 +273,8 @@ class Session:
         self.history = []
         self.activity = []
         self.findings_reported = False
+        self.agent_session = None  # the agent CLI's id for its conversation, as last written to AGENT_FILE
+        self.reload = None  # the arguments of the last load of the server before this one: see restore_session
 
     def read_stats(self):
         if self.engine.proc and self.engine.proc.poll() is None:
@@ -411,6 +467,8 @@ def t_load(a):
         S.sha1 = hashlib.sha1(f.read()).hexdigest()
     S.search = None
     S.load_labels()
+    S.reload = None
+    atomic_write_json(STATE_FILE, {"rom": a["rom"], "fm2": a.get("fm2") or "", "threads": a.get("threads")})
     return "Loaded %s (md5 %s%s), %d frames of movie, %d search threads, %d labels.\n%s" % (
         a["rom"], r["md5"], ", mapper %d" % r["mapper"] if r.get("mapper") else "", r["frames"], r["threads"], len(S.labels), S.where(r))
 
@@ -1310,7 +1368,7 @@ def t_report_progress(a):
     msg = " ".join(a["message"].strip().split())
     if not msg:
         raise ToolError("message is empty")
-    idx = len(S.activity) + 1
+    idx = S.activity[-1]["id"] + 1 if S.activity else 1
     frame = a.get("frame")
     branch = a.get("branch")
     shot_path = ""
@@ -1609,6 +1667,106 @@ def check_args(name, args):
                 raise ToolError("%s: %s must be %s" % (name, key, " or ".join(want)))
 
 
+def agent_session_id(meta):
+    """The agent CLI's own id for the conversation a tool call is part of, from the _meta sent with the call: what
+    its resume option takes. None if it sent none."""
+    if not isinstance(meta, dict):
+        return None
+    found = meta.get("antigravity.google/root_conversation_id")  # Antigravity
+    if not found:
+        turn = meta.get("x-codex-turn-metadata")  # Codex: an object, or the text of one as its HTTP header has it
+        if isinstance(turn, str):
+            try:
+                turn = json.loads(turn)
+            except ValueError:
+                turn = None
+        # A sub-agent's thread is not the conversation: the one that started it is.
+        if isinstance(turn, dict) and not turn.get("parent_thread_id"):
+            found = turn.get("thread_id") or turn.get("session_id")
+    if isinstance(found, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", found):
+        return found
+    return None
+
+
+def note_agent_session(meta):
+    found = agent_session_id(meta)
+    if AGENT_FILE and found and found != S.agent_session:
+        S.agent_session = found
+        atomic_write_json(AGENT_FILE, {"session_id": found, "updated_at": time.time()})
+
+
+def read_json(path):
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def restore_session():
+    """Carries on from the server that had this studio session before: its activity log, whether it reported
+    findings, its count of what was emulated, and the ROM it had loaded (see reload_rom). The engine's own state,
+    branches and watches and search results, went with that engine."""
+    if not SESSION_DIR:
+        return
+    items = read_json(ACTIVITY_FILE).get("items")
+    if isinstance(items, list):
+        S.activity = [e for e in items if isinstance(e, dict) and isinstance(e.get("id"), int)][-200:]
+    S.findings_reported = os.path.exists(FINDINGS_FILE)
+
+    old = read_json(STATS_FILE)
+    if old:
+        def num(key, kind=float):
+            value = old.get(key)
+            return kind(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else kind(0)
+
+        for k in STAT_KEYS:
+            S.stats_gone[k] = num(k, float if k.endswith("_seconds") else int)
+        S.frame_clocks = num("frame_clocks", int)
+        S.threads = num("threads", int)
+        S.tool_calls = num("tool_calls", int)
+        S.tool_seconds = num("tool_seconds")
+        S.last_tool = old.get("last_tool") if isinstance(old.get("last_tool"), str) else ""
+        S.history = [h for h in old.get("history") or [] if isinstance(h, dict)][-64:]
+        # The count runs for as long as the session was open: not for the time it was closed.
+        S.stats_since = time.time() - max(0.0, num("updated_at") - num("stats_since"))
+        # A server that was killed in the middle of a tool left it written down as still running.
+        old.update(active_tool="", active_since=0.0, stats_since=S.stats_since, updated_at=time.time())
+        atomic_write_json(STATS_FILE, old)
+    if LIVE_STATS_FILE and os.path.exists(LIVE_STATS_FILE):
+        atomic_write_json(LIVE_STATS_FILE, {"active": False})  # and so did an engine killed in the middle of a search
+
+    state = read_json(STATE_FILE)
+    if isinstance(state.get("rom"), str) and state["rom"]:
+        S.reload = {"rom": state["rom"]}
+        if isinstance(state.get("fm2"), str) and state["fm2"]:
+            S.reload["fm2"] = state["fm2"]
+        if isinstance(state.get("threads"), int) and not isinstance(state.get("threads"), bool):
+            S.reload["threads"] = state["threads"]
+
+
+def reload_rom():
+    """Before the first tool of a server that took over a session: loads what the one before it had loaded, so
+    that the agent, which knows nothing of the restart, is not told there is no ROM. Returns what to tell it."""
+    if not S.reload:
+        return ""
+    args, S.reload = S.reload, None
+    what = args["rom"] + (" with %s" % args["fm2"] if args.get("fm2") else "")
+    try:
+        t_load(args)
+    except (ToolError, OSError, KeyError) as e:
+        return ("Note: the pnes engine was restarted since this session was last used, and %s could not be loaded again (%s). "
+                "Call load. Branches, watches and search results from before are gone." % (what, e))
+    return ("Note: the pnes engine was restarted since this session was last used. %s was loaded again, at its first frame: "
+            "branches, watches and search results from before are gone. Labels and bookmarks are kept." % what)
+
+
+def stop_on_signal(signum, frame):
+    S.engine.kill()
+    os._exit(128 + signum)
+
+
 def handle(msg):
     method = msg.get("method")
     if method == "initialize":
@@ -1626,6 +1784,8 @@ def handle(msg):
         args = params.get("arguments") or {}
         if name not in HANDLERS:
             raise RpcError("unknown tool %r" % (name,))
+        note_agent_session(params.get("_meta"))
+        note = ""
         began = time.time()
         prev_now = S.stats_now()
         prev_frames = prev_now["search_frames"] + prev_now["session_frames"]
@@ -1635,9 +1795,12 @@ def handle(msg):
             if not isinstance(args, dict):
                 raise ToolError("arguments must be an object")
             check_args(name, args)
+            if name == "load":
+                S.reload = None  # the agent is seeing to it
+            note = reload_rom()
             out = HANDLERS[name](args)
         except ToolError as e:
-            return {"content": [{"type": "text", "text": "Error: %s" % e}], "isError": True}
+            return {"content": [{"type": "text", "text": "%sError: %s" % (note + "\n\n" if note else "", e)}], "isError": True}
         finally:
             if name != "stats":
                 elapsed = time.time() - began
@@ -1652,11 +1815,18 @@ def handle(msg):
                 S.write_stats(active_tool=None, last_tool=name, delta_frames=max(0, cur_frames - prev_frames), delta_seconds=elapsed)
         if isinstance(out, str):
             out = [{"type": "text", "text": out}]
+        if note:
+            out = [{"type": "text", "text": note}] + list(out)
         return {"content": out}
     raise RpcError("unknown method %r" % (method,))
 
 
 def main():
+    # Told to stop, as a client does on its way out: the engine goes first. Left alone it would finish its search.
+    for name in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), stop_on_signal)
+    restore_session()
     out = sys.stdout
     for line in sys.stdin:
         line = line.strip()

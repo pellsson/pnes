@@ -111,6 +111,7 @@ void stats_view_init(stats_view_t *sv, const char *save_dir)
 	memset(sv, 0, sizeof(*sv));
 	snprintf(sv->stats_path, sizeof(sv->stats_path), "%s/studio-stats.json", save_dir);
 	snprintf(sv->live_path, sizeof(sv->live_path), "%s/studio-live.json", save_dir);
+	sv->opened_at = (double)time(NULL);
 }
 
 void stats_view_reset_files(stats_view_t *sv)
@@ -163,6 +164,11 @@ void stats_view_poll(stats_view_t *sv)
 			sv->active_tool[0] = 0;
 			jfind_str(buf, "active_tool", sv->active_tool, sizeof(sv->active_tool));
 			jfind_dbl(buf, "active_since", &sv->active_since);
+			if(sv->updated_at < sv->opened_at)
+			{
+				// A session opened again: the tool its last server was cut off in is not running.
+				sv->active_tool[0] = 0;
+			}
 			jfind_str(buf, "last_tool", sv->last_tool, sizeof(sv->last_tool));
 			parse_history(sv, buf);
 			free(buf);

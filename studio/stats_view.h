@@ -43,6 +43,7 @@ typedef struct stats_view
 	double tool_seconds;
 	double stats_since;
 	double updated_at;
+	double opened_at; // when the view was pointed at its files: what was written before says nothing of what runs now
 	char active_tool[64];
 	double active_since;
 	char last_tool[64];

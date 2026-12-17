@@ -7,7 +7,7 @@
 #include <string.h>
 #include <time.h>
 
-static bool jfind_int_in(const char *s, const char *end, const char *key, s64 *out)
+bool jfind_int_in(const char *s, const char *end, const char *key, s64 *out)
 {
 	char pat[64];
 	snprintf(pat, sizeof(pat), "\"%s\":", key);
@@ -35,7 +35,7 @@ static bool jfind_bool_in(const char *s, const char *end, const char *key, bool 
 	return false;
 }
 
-static bool jfind_str_in(const char *s, const char *end, const char *key, char *out, size_t cap)
+bool jfind_str_in(const char *s, const char *end, const char *key, char *out, size_t cap)
 {
 	char pat[64];
 	snprintf(pat, sizeof(pat), "\"%s\":", key);
@@ -248,7 +248,7 @@ void activity_data_badge(const activity_data_t *ad, char *out, size_t out_size, 
 	}
 }
 
-static void make_slug(const char *src, char *out, size_t cap)
+void studio_make_slug(const char *src, char *out, size_t cap)
 {
 	size_t n = 0;
 	bool prev_dash = true;
@@ -298,7 +298,7 @@ bool activity_save_result(const activity_data_t *ad, const char *rom_path, const
 	snprintf(rb_copy, sizeof(rb_copy), "%.255s", rb);
 	char *dot = strrchr(rb_copy, '.');
 	if(dot) *dot = 0;
-	make_slug(rb_copy[0] ? rb_copy : "pnes-run", rom_stem, sizeof(rom_stem));
+	studio_make_slug(rb_copy[0] ? rb_copy : "pnes-run", rom_stem, sizeof(rom_stem));
 
 	char stamp[32];
 	const time_t now = time(NULL);
@@ -360,7 +360,7 @@ bool activity_save_result(const activity_data_t *ad, const char *rom_path, const
 		{
 			const finding_item_t *f = ad->findings + i;
 			char slug[64];
-			make_slug(f->title, slug, sizeof(slug));
+			studio_make_slug(f->title, slug, sizeof(slug));
 
 			MD_FMT("### %d. [%s] %s\n\n", i + 1, f->type, f->title);
 			if(f->start_frame >= 0) MD_FMT("- **Start frame:** %d\n", f->start_frame);

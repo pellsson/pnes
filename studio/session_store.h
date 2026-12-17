@@ -1,0 +1,51 @@
+#ifndef __STUDIO_SESSION_STORE_H_DEF__
+#define __STUDIO_SESSION_STORE_H_DEF__
+
+#include "agent.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+
+// A studio session is a directory. session.json in it is studio's: what was asked of which agent. Everything
+// else there is written by the agent's MCP server as the session runs (activity, findings, media, stats, and
+// the agent CLI's own id for the conversation), so nothing has to be copied to keep a session or to open one.
+typedef struct studio_session
+{
+	char id[128];			// the directory's name: <YYYYMMDD-HHMMSS>-<rom>
+	char dir[1280];
+	char created[24];		// YYYY-MM-DD HH:MM:SS
+	char updated[24];
+	char agent[16];			// agent_info_t.id
+	char model[128];
+	studio_workflow_t workflow;
+	char rom_path[1024];
+	char rom_rel[1024];
+	char rom_id[41];
+	char replay_path[1024];
+	char replay_rel[1024];
+	char goal[1024];
+	char native_id[128];	// the agent CLI's id for the conversation, where studio chose it (Claude)
+	bool has_findings;		// not in session.json: whether findings were reported
+}
+studio_session_t;
+
+// Where sessions are kept. The one place that decides it.
+void studio_sessions_root(const char *save_dir, char *out, size_t out_size);
+
+// Makes the directory and its session.json. Everything but id, dir, created and updated is the caller's to set.
+bool studio_session_create(const char *root, studio_session_t *s);
+// Writes session.json, with `updated` set to now.
+bool studio_session_save(studio_session_t *s);
+bool studio_session_load(const char *dir, studio_session_t *out);
+// Every session there is, most recently used first. Returns how many, in *out, which is the caller's to free
+// (NULL when there are none).
+int studio_session_list(const char *root, studio_session_t **out);
+bool studio_session_delete(const studio_session_t *s);
+
+// The agent CLI's id for the session's conversation: what the CLI told the MCP server, else what studio chose.
+bool studio_session_native_id(const studio_session_t *s, char *out, size_t out_size);
+// Forgets what the CLI told the MCP server: for a conversation that turned out to be gone.
+void studio_session_forget_native_id(studio_session_t *s);
+void studio_session_new_uuid(char out[37]);
+
+#endif
