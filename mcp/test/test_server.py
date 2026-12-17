@@ -842,16 +842,16 @@ def test_gui(data, tmp):
 
         for frame in (300, 520, 1500, 47200, 60000):
             want = screenshot_rgb(c, frame)
-            for engine in ([], ["--emu"]):
+            for engine in (["--jit"], ["--emu"]):
                 got = dump(engine, [movie], frame)[-256 * 240 * 3:]
-                check(got == want, "frame %d of the exported movie in bin/pnes %s is not this session's picture" % (frame, " ".join(engine) or "(JIT)"))
+                check(got == want, "frame %d of the exported movie in bin/pnes %s is not this session's picture" % (frame, " ".join(engine)))
 
         base = os.path.join(ROOT, MOVIE)
-        for engine in ([], ["--emu"]):
+        for engine in (["--jit"], ["--emu"]):
             left, right, pair = (dump(engine, m, 520)[-len(m) * 256 * 240 * 3:] for m in ([movie], [base], [movie, base]))
             halves = [b"".join(pair[y * 1536 + x:y * 1536 + x + 768] for y in range(240)) for x in (0, 768)]
             check(len(pair) == 512 * 240 * 3 and halves == [left, right] and left != right,
-                  "two movies side by side in bin/pnes %s are not the two movies alone" % (" ".join(engine) or "(JIT)"))
+                  "two movies side by side in bin/pnes %s are not the two movies alone" % (" ".join(engine)))
 
         if xvfb:
             import time

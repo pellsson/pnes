@@ -53,6 +53,11 @@ void session_run_frame(session_t *s, u8 pad);
 
 bool session_rewind(session_t *s, u32 frame);
 
+// For a movie: straight to a later frame, on the JIT, keeping nothing of the way there. The session starts
+// again at that frame, and going back ends there. session_restart is the way back to before it.
+void session_skip_to(session_t *s, u32 frame);
+bool session_restart(session_t *s);
+
 bool session_save_slot(session_t *s, int slot);
 bool session_load_slot(session_t *s, int slot);
 

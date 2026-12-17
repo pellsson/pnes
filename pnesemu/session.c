@@ -1,6 +1,7 @@
 #include "session.h"
 
 #include <recording.h>
+#include <emulator.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -313,6 +314,39 @@ bool session_rewind(session_t *s, u32 frame)
 	{
 		drop_snaps_after(s, frame);
 	}
+	return true;
+}
+
+void session_skip_to(session_t *s, u32 frame)
+{
+	if(s->live || (frame <= s->frame))
+	{
+		return;
+	}
+	while(s->frame < frame)
+	{
+		pnes_jit_run_frame();
+		++s->frame;
+	}
+	emu_sync_to_status(); // the interpreter keeps the flags packed
+
+	s->origin = s->frame;
+	s->num_snaps = 0;
+	take_snap(s);
+}
+
+bool session_restart(session_t *s)
+{
+	if(!pnes_snapshot_load(s->power_on))
+	{
+		return false;
+	}
+	pnes->lag_frames = s->power_on_lag;
+	pnes->replay_frame = 0;
+	s->frame = 0;
+	s->origin = 0;
+	s->num_snaps = 0;
+	take_snap(s);
 	return true;
 }
 

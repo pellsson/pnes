@@ -53,8 +53,16 @@ __declspec(dllimport) void Sleep(uint32_t ms);
 #define BACK_WIDTH      PNES_NES_WIDTH
 #define BACK_HEIGHT     PNES_NES_HEIGHT
 
+// A mistake on the command line: said in every build, which pnes_fatal is not.
+#define usage_fatal(...) \
+    do { \
+        fprintf(stderr, __VA_ARGS__); \
+        exit(1); \
+    } while(0)
+
 static bool gui = false;
 static bool emulate = false;
+static bool engine_given = false;
 static bool step = false;
 static bool ffwd = false;
 
@@ -81,6 +89,37 @@ console_t;
 
 static console_t *consoles = NULL;
 static int num_consoles = 0;
+
+// --diff: the places where two movies differ, played one after the other.
+typedef struct diff_hunk
+{
+    u32 from[2];    // the first frame that differs, in each movie
+    u32 to[2];      // the first frame after it
+}
+diff_hunk_t;
+
+typedef enum diff_state
+{
+    DIFF_WAIT,      // where a diff starts: waiting for Space
+    DIFF_PLAY,
+    DIFF_OVER       // the last one has played
+}
+diff_state_t;
+
+static bool diff_mode = false;
+static double diff_seconds = 2.0;
+static diff_hunk_t *diffs = NULL;
+static int num_diffs = 0;
+static u32 diff_start[2];   // where each console is when a diff starts to play,
+static u32 diff_end[2];     // and where it stops
+static u32 diff_t;          // frames into the diff: both consoles follow this one position
+
+// Where console i is `diff_t` frames into the diff. The movie whose side is shorter waits at its end.
+static u32 diff_frame(int i)
+{
+    const u32 f = diff_start[i] + diff_t;
+    return (f < diff_end[i]) ? f : diff_end[i];
+}
 
 static int grid_cols = 1;
 static int grid_rows = 1;
@@ -133,12 +172,296 @@ static void run_frame(void)
 
 static void play_frame(u8 pad)
 {
+    if(diff_mode)
+    {
+        ++diff_t;
+    }
     for(int i = 0; i < num_consoles; ++i)
     {
+        if(diff_mode && (consoles[i].session.frame >= diff_frame(i)))
+        {
+            continue;
+        }
         pnes = consoles[i].inst;
         session_run_frame(&consoles[i].session, pad);
     }
     ++nes_fps;
+}
+
+// A movie as one value per frame: both controllers and the reset / power command.
+static u32 *movie_frames(const pnes_recording_t *rec)
+{
+    u32 *out = malloc(sizeof(*out) * ((size_t)rec->num_frames + 1));
+    if(!out)
+    {
+        pnes_fatal("Out of memory\n");
+    }
+    for(u32 f = 0; f < rec->num_frames; ++f)
+    {
+        u32 v = 0;
+        for(int c = 0; c < 2; ++c)
+        {
+            const pnes_input_stream_t *st = rec->controllers[c];
+            if(st && (f < st->num_input_frames))
+            {
+                v |= (u32)st->input_frame[f] << (8 * c);
+            }
+        }
+        if(rec->commands && (f < rec->commands->num_input_frames))
+        {
+            v |= (u32)rec->commands->input_frame[f] << 16;
+        }
+        out[f] = v;
+    }
+    return out;
+}
+
+#define DIFF_MAX_EDITS 2048
+
+typedef struct diff_edit
+{
+    u32 a, b;       // where the movies are when it happens
+    bool insert;    // the second movie has a frame more here; otherwise the first has
+}
+diff_edit_t;
+
+static void diff_add(u32 a, u32 b, u32 a_end, u32 b_end, u32 merge)
+{
+    diff_hunk_t *h = num_diffs ? (diffs + num_diffs - 1) : NULL;
+    if(h && (a <= (h->to[0] + merge)))
+    {
+        h->to[0] = a_end;
+        h->to[1] = b_end;
+        return;
+    }
+    h = diffs + num_diffs++;
+    h->from[0] = a; h->from[1] = b;
+    h->to[0] = a_end; h->to[1] = b_end;
+}
+
+// The fewest frames to take out of one movie and put into the other to get the other one (Myers' diff),
+// so that a movie which only saves a frame somewhere differs there and not from there on. Differences closer
+// than `merge` frames count as one. Movies more than DIFF_MAX_EDITS frames apart: the rest is the last one.
+static void find_diffs(const u32 *a, int n, const u32 *b, int m, u32 merge)
+{
+    const int max = DIFF_MAX_EDITS;
+    const size_t width = ((size_t)max * 2) + 3;
+    int *v = malloc(sizeof(*v) * width);
+    int **rows = calloc((size_t)max + 1, sizeof(*rows));
+    diff_edit_t *edits = malloc(sizeof(*edits) * (size_t)max);
+    int x = 0, y = 0, last = -1;
+    bool done = false;
+
+    if(!v || !rows || !edits || (NULL == (diffs = calloc((size_t)max + 1, sizeof(*diffs)))))
+    {
+        pnes_fatal("Out of memory\n");
+    }
+    for(size_t i = 0; i < width; ++i)
+    {
+        v[i] = -1;
+    }
+    #define V(k) v[(k) + max + 1]
+
+    // V(k) after round d: how far into the first movie d edits get on diagonal k (x - y), -1 if not at all.
+    for(int d = 0; (d <= max) && !done; ++d)
+    {
+        for(int k = -d; (k <= d) && !done; k += 2)
+        {
+            if(d > 0)
+            {
+                const int xd = (k < d) ? V(k + 1) : -1;
+                const int xr = (k > -d) ? V(k - 1) : -1;
+                const bool down = (xd >= 0) && ((xd - k) <= m);
+                const bool right = (xr >= 0) && (xr < n);
+                if(down && (!right || (xr < xd)))
+                {
+                    x = xd;
+                }
+                else if(right)
+                {
+                    x = xr + 1;
+                }
+                else
+                {
+                    V(k) = -1;
+                    continue;
+                }
+            }
+            y = x - k;
+            while((x < n) && (y < m) && (a[x] == b[y]))
+            {
+                ++x;
+                ++y;
+            }
+            V(k) = x;
+            done = (x >= n) && (y >= m);
+        }
+
+        if(NULL == (rows[d] = malloc(sizeof(int) * (((size_t)d * 2) + 1))))
+        {
+            pnes_fatal("Out of memory\n");
+        }
+        memcpy(rows[d], &V(-d), sizeof(int) * (((size_t)d * 2) + 1));
+        last = d;
+    }
+
+    if(!done)
+    {
+        // Too far apart: go on from the furthest point reached.
+        int best = -1;
+        for(int k = -max; k <= max; k += 2)
+        {
+            const int xk = rows[max][k + max];
+            if((xk >= 0) && ((xk + (xk - k)) > best))
+            {
+                best = xk + (xk - k);
+                x = xk;
+                y = xk - k;
+            }
+        }
+    }
+    const int end_x = x, end_y = y;
+
+    // Back along the path: round d came from a neighbouring diagonal of round d - 1.
+    for(int d = last; d > 0; --d)
+    {
+        const int k = x - y;
+        const int *prev = rows[d - 1];
+        #define P(kk) ((((kk) < -(d - 1)) || ((kk) > (d - 1))) ? -1 : prev[(kk) + d - 1])
+        const int xd = (k < d) ? P(k + 1) : -1;
+        const int xr = (k > -d) ? P(k - 1) : -1;
+        const bool down = (xd >= 0) && ((xd - k) <= m);
+        const bool right = (xr >= 0) && (xr < n);
+        #undef P
+        if(down && (!right || (xr < xd)))
+        {
+            x = xd;
+            y = xd - (k + 1);
+            edits[d - 1] = (diff_edit_t){ (u32)x, (u32)y, true };
+        }
+        else
+        {
+            x = xr;
+            y = xr - (k - 1);
+            edits[d - 1] = (diff_edit_t){ (u32)x, (u32)y, false };
+        }
+    }
+    #undef V
+
+    num_diffs = 0;
+    for(int i = 0; i < last; ++i)
+    {
+        const diff_edit_t *e = edits + i;
+        diff_add(e->a, e->b, e->a + (e->insert ? 0 : 1), e->b + (e->insert ? 1 : 0), merge);
+    }
+    if(!done && ((end_x < n) || (end_y < m)))
+    {
+        diff_add((u32)end_x, (u32)end_y, (u32)n, (u32)m, merge);
+    }
+
+    for(int d = 0; d <= last; ++d)
+    {
+        free(rows[d]);
+    }
+    free(rows);
+    free(edits);
+    free(v);
+}
+
+// Where a diff starts and ends on each console: the same stretch before it on both, so they start in step.
+static void diff_window(const diff_hunk_t *h)
+{
+    const u32 around = (u32)((diff_seconds * 60.0) + 0.5);
+    u32 back = around;
+    for(int i = 0; i < 2; ++i)
+    {
+        if(h->from[i] < back)
+        {
+            back = h->from[i];
+        }
+    }
+    for(int i = 0; i < 2; ++i)
+    {
+        const u32 frames = consoles[i].rec->num_frames;
+        diff_start[i] = h->from[i] - back;
+        diff_end[i] = ((h->to[i] + around) < frames) ? (h->to[i] + around) : frames;
+    }
+    diff_t = 0;
+}
+
+// Back to an earlier frame of a movie, with the picture of that frame.
+static void diff_back(console_t *c, u32 frame)
+{
+    pnes = c->inst;
+    if(!session_rewind(&c->session, frame))
+    {
+        pnes_fatal("Unable to go back to frame %u of %s\n", frame, c->name);
+    }
+    if(0 == frame)
+    {
+        memset(c->back, 0, BACK_WIDTH * BACK_HEIGHT * sizeof(*c->back)); // nothing has been drawn yet there
+    }
+}
+
+// Both movies `frames` back, together: to the start of the diff at most.
+static void diff_rewind(u32 frames)
+{
+    diff_t = (diff_t > frames) ? (diff_t - frames) : 0;
+    for(int i = 0; i < 2; ++i)
+    {
+        if(consoles[i].session.frame > diff_frame(i))
+        {
+            diff_back(consoles + i, diff_frame(i));
+        }
+    }
+}
+
+// Brings both consoles to where diff `at` starts, and does nothing else on the way: no picture but the last
+// frame's, no snapshots. A whole movie is a fraction of a second.
+static void diff_goto(int at)
+{
+    diff_window(diffs + at);
+    for(int i = 0; i < 2; ++i)
+    {
+        console_t *c = consoles + i;
+        session_t *se = &c->session;
+        const u32 start = diff_start[i];
+        pnes = c->inst;
+
+        if((se->frame > start) && (start >= se->origin))
+        {
+            diff_back(c, start);
+            continue;
+        }
+        if((se->frame > start) && !session_restart(se))
+        {
+            pnes_fatal("Unable to start %s again\n", c->name);
+        }
+
+        pnes_set_end_of_frame_callback(NULL, NULL);
+        if(start > 0)
+        {
+            session_skip_to(se, start - 1);
+        }
+        pnes_set_end_of_frame_callback(on_frame, c->back); // the frame that will be looked at
+        session_skip_to(se, start);
+        if(0 == start)
+        {
+            memset(c->back, 0, BACK_WIDTH * BACK_HEIGHT * sizeof(*c->back)); // nothing has been drawn yet there
+        }
+    }
+}
+
+static bool diff_played(void)
+{
+    for(int i = 0; i < 2; ++i)
+    {
+        if(consoles[i].session.frame < diff_end[i])
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 static u8 read_pad(void)
@@ -190,6 +513,14 @@ static void run_pnes(void)
     char name[80] = {0};
     int name_len = 0;
 
+    diff_state_t diff_state = DIFF_WAIT;
+    int diff_at = 0;
+
+    if(diff_mode)
+    {
+        diff_goto(0);
+    }
+
     SetExitKey(KEY_NULL); // Esc clears the input, it does not close the window
 
     for(;;)
@@ -205,6 +536,24 @@ static void run_pnes(void)
         const u8 held = (live && !naming) ? read_pad() : 0;
         bool do_step = false;
         bool rewinding = false;
+        bool diff_space = false; // Space was for the diff, not for pausing
+
+        if(diff_mode && (DIFF_PLAY != diff_state) && IsKeyPressed(KEY_SPACE))
+        {
+            if(DIFF_OVER == diff_state)
+            {
+                diff_at = 0;
+                diff_goto(0);
+                diff_state = DIFF_WAIT;
+            }
+            else
+            {
+                diff_state = DIFF_PLAY;
+                paused = false;
+            }
+            diff_space = true;
+        }
+        const bool diff_hold = diff_mode && (DIFF_PLAY != diff_state); // nothing plays, nothing rewinds
 
         if(naming)
         {
@@ -244,7 +593,7 @@ static void run_pnes(void)
         }
         else
         {
-            if(IsKeyPressed(KEY_SPACE))
+            if(IsKeyPressed(KEY_SPACE) && !diff_space && !diff_hold)
             {
                 paused = !paused;
                 lock = (input_lock_t){0};
@@ -254,6 +603,13 @@ static void run_pnes(void)
             {
                 if(!IsKeyPressed(KEY_F1 + slot - 1))
                 {
+                    continue;
+                }
+                if(diff_mode)
+                {
+                    // A save state would take the movies out of step with the diff.
+                    snprintf(message, sizeof(message), "No save states in a diff");
+                    message_until = now + 2000;
                     continue;
                 }
 
@@ -267,15 +623,19 @@ static void run_pnes(void)
                 message_until = now + 2000;
             }
 
-            rewinding = consoles[0].session.can_rewind && IsKeyDown(KEY_COMMA);
-            if(key_repeats(KEY_COMMA, now, &rewind_next))
+            rewinding = !diff_hold && consoles[0].session.can_rewind && IsKeyDown(KEY_COMMA);
+            if(!diff_hold && key_repeats(KEY_COMMA, now, &rewind_next))
             {
                 const u32 back = shift ? 60 : 1;
-                for(int i = 0; i < num_consoles; ++i)
+                for(int i = 0; !diff_mode && (i < num_consoles); ++i)
                 {
                     session_t *se = &consoles[i].session;
                     pnes = consoles[i].inst;
                     session_rewind(se, (se->frame > back) ? (se->frame - back) : 0);
+                }
+                if(diff_mode)
+                {
+                    diff_rewind(back);
                 }
             }
 
@@ -305,9 +665,9 @@ static void run_pnes(void)
         }
 
         u32 frames_to_run = 0;
-        if(naming || rewinding || paused)
+        if(naming || rewinding || paused || diff_hold)
         {
-            if(do_step && !naming && !rewinding)
+            if(do_step && !naming && !rewinding && !diff_hold)
             {
                 play_frame(input_lock_take(&lock));
             }
@@ -352,6 +712,19 @@ static void run_pnes(void)
         for(u32 f = 0; f < frames_to_run; ++f)
         {
             play_frame(held);
+        }
+
+        if(diff_mode && (DIFF_PLAY == diff_state) && diff_played())
+        {
+            if(++diff_at < num_diffs)
+            {
+                diff_goto(diff_at);
+                diff_state = DIFF_WAIT;
+            }
+            else
+            {
+                diff_state = DIFF_OVER;
+            }
         }
 
         BeginDrawing();
@@ -417,6 +790,24 @@ static void run_pnes(void)
                 DrawText(lines[i], hx, hy + i * lh, fs, colors[i]);
             }
             EndScissorMode();
+        }
+
+        if(diff_hold)
+        {
+            char title[64];
+            const char *below = "Press space to play.";
+            const int width = grid_cols * win_w, top = (win_h / 2) - 44;
+
+            snprintf(title, sizeof(title), "Playing diff #%d", diff_at + 1);
+            if(DIFF_OVER == diff_state)
+            {
+                snprintf(title, sizeof(title), "That was the last diff.");
+                below = "Press space to start over.";
+            }
+            DrawRectangle(0, top, width, 88, (Color){ 0, 0, 0, 230 });
+            DrawRectangleLines(0, top, width, 88, YELLOW);
+            DrawText(title, (width - MeasureText(title, 30)) / 2, top + 12, 30, WHITE);
+            DrawText(below, (width - MeasureText(below, 20)) / 2, top + 54, 20, YELLOW);
         }
 
         if(naming)
@@ -564,8 +955,6 @@ static int run_session_test(const char *rom, const char *dir)
     return ok ? 0 : 1;
 }
 
-static bool gogo = false;
-
 #define MAX_WORKERS 1024
 
 typedef struct worker_slot
@@ -632,7 +1021,7 @@ static void run_stats(const char *rom)
     exit(0);
 }
 
-static void *gogo_worker(void *arg)
+static void *bench_worker(void *arg)
 {
     const char *rom = worker_rom;
     worker_slot_t *slot = worker_slots + (uintptr_t)arg;
@@ -702,35 +1091,9 @@ static int spawn_workers(const char *rom)
     worker_rom = rom;
     for(int i = 0; i < ncpus; ++i)
     {
-        create_thread(gogo_worker, (void *)(uintptr_t)i);
+        create_thread(bench_worker, (void *)(uintptr_t)i);
     }
     return ncpus;
-}
-
-static void run_gogo(const char *rom)
-{
-    int ncpus = spawn_workers(rom);
-
-    printf("Spawning %d worker%s...\n", ncpus, ncpus > 1 ? "s" : "");
-    fflush(stdout);
-
-    u64 last_frames = sum_worker_frames(ncpus);
-    u64 last_ms = get_ms();
-
-    for(;;)
-    {
-        sleep_ms(1000);
-
-        u64 frames = sum_worker_frames(ncpus);
-        u64 ms = get_ms();
-        u64 fps = (ms > last_ms) ? ((frames - last_frames) * 1000) / (ms - last_ms) : 0;
-
-        printf("FPS: %lld (%d cores)\n", (long long)fps, ncpus);
-        fflush(stdout);
-
-        last_frames = frames;
-        last_ms = ms;
-    }
 }
 
 static void run_bench(const char *rom)
@@ -782,9 +1145,15 @@ int main(int argc, const char *argv[])
 
     for(int i = 2; i < argc; ++i)
     {
-        if(0 == strcmp(argv[i], "--emu"))
+        if((0 == strcmp(argv[i], "--emu")) || (0 == strcmp(argv[i], "--jit")))
         {
-            emulate = true;
+            const bool want_emu = ('e' == argv[i][2]);
+            if(engine_given && (want_emu != emulate))
+            {
+                usage_fatal("--emu and --jit: one or the other\n");
+            }
+            engine_given = true;
+            emulate = want_emu;
         }
         else if(0 == strcmp(argv[i], "--step"))
         {
@@ -798,39 +1167,52 @@ int main(int argc, const char *argv[])
         {
             ffwd = true;
         }
-        else if(0 == strcmp(argv[i], "--gogo"))
+        else if(0 == strcmp(argv[i], "--diff"))
         {
-            gogo = true;
+            diff_mode = true;
+        }
+        else if(0 == strcmp(argv[i], "--diffn"))
+        {
+            if(i + 1 >= argc)
+            {
+                usage_fatal("--diffn requires a number of seconds\n");
+            }
+            diff_seconds = atof(argv[++i]);
+            if(diff_seconds < 0.0)
+            {
+                usage_fatal("--diffn requires a number of seconds, 0 or more\n");
+            }
+            diff_mode = true;
         }
         else if(0 == strcmp(argv[i], "--bench"))
         {
             if(i + 1 >= argc)
             {
-                pnes_fatal("--bench requires a number of seconds\n");
+                usage_fatal("--bench requires a number of seconds\n");
             }
             bench_seconds = atoi(argv[++i]);
             if(bench_seconds <= 0)
             {
-                pnes_fatal("--bench requires a positive number of seconds\n");
+                usage_fatal("--bench requires a positive number of seconds\n");
             }
         }
         else if(0 == strcmp(argv[i], "--stats"))
         {
             if(i + 1 >= argc)
             {
-                pnes_fatal("--stats requires a number of frames\n");
+                usage_fatal("--stats requires a number of frames\n");
             }
             stats_frames = atoi(argv[++i]);
             if(stats_frames <= 0)
             {
-                pnes_fatal("--stats requires a positive number of frames\n");
+                usage_fatal("--stats requires a positive number of frames\n");
             }
         }
         else if(0 == strcmp(argv[i], "--replay"))
         {
             if(i + 1 >= argc)
             {
-                pnes_fatal("--replay requires a movie file (FM2 or BK2)\n");
+                usage_fatal("--replay requires a movie file (FM2 or BK2)\n");
             }
             replay_paths[num_replays++] = argv[++i];
         }
@@ -842,12 +1224,12 @@ int main(int argc, const char *argv[])
         {
             if(i + 1 >= argc)
             {
-                pnes_fatal("--scale requires a factor\n");
+                usage_fatal("--scale requires a factor\n");
             }
             win_scale = (float)atof(argv[++i]);
             if(win_scale <= 0.0f)
             {
-                pnes_fatal("--scale requires a positive factor\n");
+                usage_fatal("--scale requires a positive factor\n");
             }
             win_w = (int)((float)PNES_NES_WIDTH * win_scale);
             win_h = (int)((float)PNES_NES_HEIGHT * win_scale);
@@ -856,7 +1238,7 @@ int main(int argc, const char *argv[])
         {
             if(i + 1 >= argc)
             {
-                pnes_fatal("--blockmap requires a file name\n");
+                usage_fatal("--blockmap requires a file name\n");
             }
             blockmap_path = argv[++i];
         }
@@ -864,20 +1246,20 @@ int main(int argc, const char *argv[])
         {
             if(i + 2 >= argc)
             {
-                pnes_fatal("--graphs requires a number of frames and an output directory\n");
+                usage_fatal("--graphs requires a number of frames and an output directory\n");
             }
             graphs_frames = atoi(argv[++i]);
             graphs_dir = argv[++i];
             if(graphs_frames <= 0)
             {
-                pnes_fatal("--graphs requires a positive number of frames\n");
+                usage_fatal("--graphs requires a positive number of frames\n");
             }
         }
         else if(0 == strcmp(argv[i], "--dump-frame"))
         {
             if((i + 2) >= argc)
             {
-                pnes_fatal("--dump-frame requires a frame count and a file\n");
+                usage_fatal("--dump-frame requires a frame count and a file\n");
             }
             dump_frames = atoi(argv[++i]);
             dump_path = argv[++i];
@@ -886,7 +1268,7 @@ int main(int argc, const char *argv[])
         {
             if((i + 1) >= argc)
             {
-                pnes_fatal("--resume requires a movie file (FM2 or BK2)\n");
+                usage_fatal("--resume requires a movie file (FM2 or BK2)\n");
             }
             resume_path = argv[++i];
         }
@@ -894,7 +1276,7 @@ int main(int argc, const char *argv[])
         {
             if((i + 1) >= argc)
             {
-                pnes_fatal("--at requires a frame number\n");
+                usage_fatal("--at requires a frame number\n");
             }
             resume_at = atoi(argv[++i]);
         }
@@ -902,7 +1284,7 @@ int main(int argc, const char *argv[])
         {
             if((i + 1) >= argc)
             {
-                pnes_fatal("--session-test requires a directory for its files\n");
+                usage_fatal("--session-test requires a directory for its files\n");
             }
             session_test_dir = argv[++i];
         }
@@ -910,26 +1292,41 @@ int main(int argc, const char *argv[])
         {
             if((i + 1) >= argc)
             {
-                pnes_fatal("--start requires a frame number\n");
+                usage_fatal("--start requires a frame number\n");
             }
             start_frame = atoi(argv[++i]);
         }
         else
         {
-            pnes_fatal("No idea what '%s' does...?\n", argv[i]);
+            usage_fatal("No idea what '%s' does...?\n", argv[i]);
         }
     }
 
     const char *rom = argv[1];
 
-    if((num_replays > 1) && ((stats_frames > 0) || (bench_seconds > 0) || gogo || blockmap_path || graphs_dir))
+    // No engine named: the interpreter, the exact one. What measures the JIT runs the JIT.
+    if(!engine_given)
     {
-        pnes_fatal("Several --replay run side by side: not with --stats, --bench, --gogo, --blockmap or --graphs\n");
+        emulate = !((bench_seconds > 0) || (stats_frames > 0) || blockmap_path || graphs_dir);
+    }
+
+    if((num_replays > 1) && ((stats_frames > 0) || (bench_seconds > 0) || blockmap_path || graphs_dir))
+    {
+        usage_fatal("Several --replay run side by side: not with --stats, --bench, --blockmap or --graphs\n");
+    }
+
+    if(diff_mode)
+    {
+        if((2 != num_replays) || replay_repeat || dump_path || session_test_dir || step)
+        {
+            usage_fatal("--diff plays the differences of exactly two --replay in the window: not with --repeat, --dump-frame, --step or --session-test\n");
+        }
+        gui = true;
     }
 
     if(resume_path && (!gui || num_replays))
     {
-        pnes_fatal("--resume is for the keyboard console: with --gui, without --replay\n");
+        usage_fatal("--resume is for the keyboard console: with --gui, without --replay\n");
     }
 
     if(session_test_dir)
@@ -945,12 +1342,6 @@ int main(int argc, const char *argv[])
     if(bench_seconds > 0)
     {
         run_bench(rom);
-        // return 0;
-    }
-
-    if(gogo)
-    {
-        run_gogo(rom);
         // return 0;
     }
 
@@ -1042,6 +1433,33 @@ int main(int argc, const char *argv[])
             consoles[i].rec->num_frames = longest;
             consoles[i].rec->repeat = true;
         }
+    }
+
+    if(diff_mode)
+    {
+        const pnes_recording_t *ra = consoles[0].rec, *rb = consoles[1].rec;
+        const u32 around = (u32)((diff_seconds * 60.0) + 0.5);
+        u32 *a = movie_frames(ra), *b = movie_frames(rb);
+
+        // Differences that would show in each other's stretch are one difference.
+        find_diffs(a, (int)ra->num_frames, b, (int)rb->num_frames, (around > 30) ? around : 30);
+        free(a);
+        free(b);
+
+        if(0 == num_diffs)
+        {
+            printf("%s and %s are the same: %u frames\n", consoles[0].name, consoles[1].name, ra->num_frames);
+            return 0;
+        }
+        printf("%d difference%s between %s (%u frames) and %s (%u frames):\n", num_diffs, (1 == num_diffs) ? "" : "s",
+               consoles[0].name, ra->num_frames, consoles[1].name, rb->num_frames);
+        for(int i = 0; i < num_diffs; ++i)
+        {
+            const diff_hunk_t *h = diffs + i;
+            printf("  #%d: frames %u-%u (%u) against frames %u-%u (%u)\n", i + 1, h->from[0], h->to[0], h->to[0] - h->from[0],
+                   h->from[1], h->to[1], h->to[1] - h->from[1]);
+        }
+        fflush(stdout);
     }
 
     if(graphs_dir)

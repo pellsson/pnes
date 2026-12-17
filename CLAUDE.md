@@ -27,7 +27,7 @@ which is the fast one. Anything found on the JIT is confirmed on the interpreter
 | `libpnes/gen/` | Python generators that turn the opcode table into C headers at build time. |
 | `libpnes/mappers/` | One cartridge mapper each. |
 | `libpnes/pheap/` | The heap allocator the library uses, including executable memory. |
-| `pnesemu/` | The `pnes` program: headless benchmark modes and the window you play in (rewind, save states, frame advance, bookmarks). |
+| `pnesemu/` | The `pnes` program: headless benchmark modes and the window you play in (rewind, save states, frame advance, bookmarks), which also shows movies side by side and steps through their differences (`--diff`). |
 | `mcp/` | The TAS tooling: the MCP server an assistant talks to, the native engine behind it (branches, expressions, searches), and their tests. Per-ROM labels and notes are kept here too. |
 | `test/` | The CPU test harness: interpreter and JIT against 6502 test programs and against each other. |
 | `build/` | Platform configuration for make, and the Windows build tools. |
