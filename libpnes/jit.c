@@ -240,6 +240,83 @@ static bool is_rmw(mnem_t m)
 	return (mnem_inc == m) || (mnem_dec == m) || (mnem_asl == m) || (mnem_lsr == m) || (mnem_rol == m) || (mnem_ror == m);
 }
 
+static bool reads_plain_memory(const decode_t *d)
+{
+	const u32 last = (u32)d->operand.as_u16 + 0xFF;
+	switch(d->op->oper)
+	{
+		case oper_imm:
+		case oper_zpg:
+		case oper_zpg_x:
+		case oper_zpg_y:
+			return true;
+		case oper_abs:
+			return 0 == (pnes_page(d->operand.as_u16).flags & PAGE_FLAG_IO_READ);
+		case oper_abs_x:
+		case oper_abs_y:
+			return (0 == (pnes_page(d->operand.as_u16).flags & PAGE_FLAG_IO_READ))
+				&& (0 == (pnes_page(last & 0xFFFF).flags & PAGE_FLAG_IO_READ));
+		default:
+			return false;
+	}
+}
+
+// The code from head to the jump back at last only loads, compares and branches ahead: it changes
+// A, X, Y and the flags, and nothing else. Once a turn leaves those as they were, only an interrupt ends it.
+bool jit_is_wait_loop(u16 head, u16 last)
+{
+	u64 starts = 0;
+	u64 targets = 0;
+
+	if((head >= last) || ((last - head) > JIT_WAIT_LOOP_MAX) || !pnes_addr_is_jit_rom(head)
+	|| ((pnes_page_idx(head) != pnes_page_idx(last)) && (pnes_addr_is_banked(head) || pnes_addr_is_banked(last))))
+	{
+		return false;
+	}
+
+	u16 addr = head;
+	while(addr < last)
+	{
+		decode_t d;
+		if(!decode_at(&d, addr))
+		{
+			return false;
+		}
+		switch(d.op->mnem)
+		{
+			case mnem_lda: case mnem_ldx: case mnem_ldy:
+			case mnem_cmp: case mnem_cpx: case mnem_cpy:
+			case mnem_bit: case mnem_and: case mnem_ora:
+				if(!reads_plain_memory(&d))
+				{
+					return false;
+				}
+				break;
+			case mnem_tax: case mnem_tay: case mnem_txa: case mnem_tya: case mnem_tsx:
+			case mnem_clc: case mnem_sec: case mnem_clv: case mnem_nop:
+				break;
+			case mnem_bcc: case mnem_bcs: case mnem_beq: case mnem_bne:
+			case mnem_bmi: case mnem_bpl: case mnem_bvc: case mnem_bvs:
+				if(d.operand.as_u16 <= addr)
+				{
+					return false;
+				}
+				if(d.operand.as_u16 <= last)
+				{
+					targets |= 1ULL << (d.operand.as_u16 - head);
+				}
+				break;
+			default:
+				return false;
+		}
+		starts |= 1ULL << (addr - head);
+		addr += (u16)d.size;
+	}
+	starts |= 1ULL << (last - head);
+
+	return (addr == last) && (0 == (targets & ~starts));
+}
+
 static void add_unchained_end(block_t **b, u16 target, u16 org_addr, const il_cpustate_t *cs)
 {
 	insert_instruction(b, (*b)->num_instr, op_jmpend, il_oper_jmp, target, il_oper_none, 0, org_addr, cs);
@@ -2830,7 +2907,11 @@ restart:
 			{
 				if(oper_jmp == d.op->oper)
 				{
-					if(get_instruction_from_addr(b, d.operand.as_u16, b->cur_ctx))
+					if(jit_is_wait_loop(d.operand.as_u16, d.addr.addr))
+					{
+						add_instruction(&b, op_inf, il_oper_jmp, d.operand.as_u16, il_oper_none, 0, &d, &cs);
+					}
+					else if(get_instruction_from_addr(b, d.operand.as_u16, b->cur_ctx))
 					{
 						add_instruction(&b, op_jmpend, il_oper_jmp, d.operand.as_u16, il_oper_none, 0, &d, &cs);
 					}
@@ -2944,6 +3025,11 @@ restart:
 			case mnem_bvs:
 			{
 				u16 target = d.operand.as_u16;
+				if(jit_is_wait_loop(target, d.addr.addr))
+				{
+					add_instruction(&b, op_ccend, il_oper_jmp, target, il_oper_jmp, d.addr.addr + d.size, &d, &cs);
+					goto end_of_block;
+				}
 				instruction_t *to = get_instruction_from_addr(b, target, b->cur_ctx);
 				//
 				// If this branches to an already seen instruction in this block, inline
@@ -3278,6 +3364,39 @@ void jit_clear_all(void)
 	reset_exec_heap();
 }
 
+static u32 cpu_registers(void)
+{
+	return ((u32)pnes->a) | (((u32)pnes->x) << 8) | (((u32)pnes->y) << 16) | (((u32)pnes->status) << 24);
+}
+
+// The JIT took the jump back of a wait loop (jit_is_wait_loop) that ends at last. Turns on the interpreter
+// until one leaves the registers as they were: from there every turn is the same, and only an interrupt ends it.
+static bool wait_loop_is_idle(u16 last)
+{
+	const u16 head = pnes->pc;
+	bool idle = false;
+
+	emu_sync_to_status();
+	for(u32 turn = 0; (turn < 3) && !idle && (pnes->intclk > 0); ++turn)
+	{
+		const u32 before = cpu_registers();
+		do
+		{
+			emu_step();
+			PNES_STAT(pnes_stats->interp_steps++);
+		}
+		while((pnes->pc > head) && (pnes->pc <= last) && (pnes->intclk > 0));
+
+		if((pnes->pc != head) || (pnes->intclk <= 0))
+		{
+			break;
+		}
+		idle = (before == cpu_registers());
+	}
+	emu_sync_from_status();
+	return idle;
+}
+
 u32 jit_exec(void)
 {
 	u32 reason;
@@ -3319,6 +3438,18 @@ u32 jit_exec(void)
 		}
 		PNES_STAT(pnes_stats->exits[reason & 7]++);
 		// pnes_logf("Exit reason: %d (0x%04X)\n", reason, pnes->pc);
+		if(JIT_EXIT_WAIT_LOOP == (reason & 0xFF))
+		{
+			if(wait_loop_is_idle((u16)(reason >> 8)))
+			{
+				return JIT_EXIT_INFINITE_LOOP;
+			}
+			if(pnes->intclk <= 0)
+			{
+				return JIT_EXIT_INTERRUPT;
+			}
+			reason = JIT_EXIT_NOT_TRANSLATED; // on from where the interpreter stopped
+		}
 		if(JIT_EXIT_NOT_TRANSLATED == reason)
 		{
 			jit_page_t *jit_page;

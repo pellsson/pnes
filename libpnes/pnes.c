@@ -564,12 +564,18 @@ static void jit_exact_frame_end(bool idle_loop)
 	{
 		const u16 pc = pnes->pc;
 		const s32 before = pnes->intclk;
-		emu_step();
+		u32 steps = 0;
+		do
+		{
+			emu_step();
+		}
+		while((pc != pnes->pc) && (pnes->intclk > 0) && (++steps < JIT_WAIT_LOOP_MAX));
 		const s32 turn = before - pnes->intclk;
 
+		// Whole turns, as long as one more instruction is left for the loop below: the frame ends inside a turn.
 		if((pc == pnes->pc) && (turn > 0) && (pnes->intclk > 0))
 		{
-			const s64 clocks = (((s64)pnes->intclk + turn - 1) / turn) * turn;
+			const s64 clocks = (((s64)pnes->intclk - 1) / turn) * turn;
 			pnes->cpuclk += clocks;
 			pnes->emuclk += clocks;
 			pnes->intclk -= (s32)clocks;

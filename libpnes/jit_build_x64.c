@@ -2976,10 +2976,11 @@ static bool write_cc_end(const instruction_t *p, jit_chain_ctx_t *ctx)
 		}
 	}
 
-	if(p->operand->addr == p->org_addr)
+	const bool wait_loop = jit_is_wait_loop((u16)p->operand->addr, p->org_addr);
+	if((p->operand->addr == p->org_addr) || wait_loop)
 	{
 		//
-		// Conditional branch to self — emit a conditional infinite loop exit.
+		// Conditional branch to self, or back to the head of a wait loop: taken, it leaves the JIT.
 		//
 		create_rm_bd(rm_fb, pnes_reg, pnes_off(jit_find_branch));
 		u8 skip = 5 + (u8)len_jmp_m64(&rm_fb);
@@ -2990,8 +2991,8 @@ static bool write_cc_end(const instruction_t *p, jit_chain_ctx_t *ctx)
 		emit_mov_r32_i32(transfer_reg, p->org_addr + 2);
 		emit_jmp_m64(&rm_fb);
 
-		emit_mov_r32_i32(rax, JIT_EXIT_INFINITE_LOOP);
-		emit_mov_r32_i32(transfer_reg, p->org_addr);
+		emit_mov_r32_i32(rax, wait_loop ? (JIT_EXIT_WAIT_LOOP | (((u32)p->org_addr) << 8)) : JIT_EXIT_INFINITE_LOOP);
+		emit_mov_r32_i32(transfer_reg, p->operand->addr);
 		create_rm_bd(rm_exit, pnes_reg, pnes_off(jit_exit));
 		emit_jmp_m64(&rm_exit);
 
@@ -3381,7 +3382,9 @@ static bool write_op_inf(const instruction_t *p)
 {
 	pnes_trap_assert(p->operand[0].type == il_oper_jmp, "Next exit method???");
 
-	emit_mov_r32_i32(rax, JIT_EXIT_INFINITE_LOOP);
+	// JMP to itself, or back to the head of a wait loop.
+	const bool wait_loop = (p->operand[0].addr != p->org_addr);
+	emit_mov_r32_i32(rax, wait_loop ? (JIT_EXIT_WAIT_LOOP | (((u32)p->org_addr) << 8)) : JIT_EXIT_INFINITE_LOOP);
 	emit_mov_r32_i32(transfer_reg, p->operand[0].addr);
 	create_rm_bd(rm, pnes_reg, pnes_off(jit_exit));
 	emit_jmp_m64(&rm);

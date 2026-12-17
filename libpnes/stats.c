@@ -257,6 +257,7 @@ void pnes_stats_dump(FILE *fp)
 	fprintf(fp, "  after-loop segments    %12.1f\n", (double)entries_by_kind[2] / frames);
 	fprintf(fp, "  exits: interrupt       %12.1f\n", (double)s->exits[JIT_EXIT_INTERRUPT] / frames);
 	fprintf(fp, "  exits: infinite loop   %12.1f\n", (double)s->exits[JIT_EXIT_INFINITE_LOOP] / frames);
+	fprintf(fp, "  exits: wait loop       %12.1f\n", (double)s->exits[JIT_EXIT_WAIT_LOOP] / frames);
 	fprintf(fp, "  exits: not translated  %12.1f\n", (double)s->exits[JIT_EXIT_NOT_TRANSLATED] / frames);
 	fprintf(fp, "  exits: other           %12.1f\n", (double)(s->exits[JIT_EXIT_NONE] + s->exits[JIT_EXIT_REQUESTED] + s->exits[JIT_EXIT_FATAL]) / frames);
 	fprintf(fp, "  interpreter steps      %12.1f\n", (double)s->interp_steps / frames);

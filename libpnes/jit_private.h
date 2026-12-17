@@ -125,6 +125,8 @@ il_operand_t;
 
 #define JIT_MAX_FWD_BRANCHES 8
 
+bool jit_is_wait_loop(u16 head, u16 last);
+
 #define JIT_MAX_INLINE_DEPTH 8
 #define JIT_MAX_INLINE_INSTRS 1024
 

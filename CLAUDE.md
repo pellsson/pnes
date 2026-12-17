@@ -105,7 +105,10 @@ Time is skipped in three places:
 - **Waiting for the flags to clear.** The same detection for a loop that waits for the
   pre-render line: the clock jumps to the start of the next frame's rendering.
 - **Waiting for vblank.** The JIT recognizes a block that only loops back on itself. Entering
-  it ends the frame at once: the clock jumps to the vblank and the NMI is raised.
+  it ends the frame at once: the clock jumps to the vblank and the NMI is raised. The same
+  goes for a wait loop, a few instructions that only load, compare and branch (`LDA $1F` /
+  `BEQ`): when the JIT takes its jump back, the interpreter runs it until a turn leaves the
+  registers as they were. From there only an interrupt can end it, and the frame ends.
 
 Any other PPU register access between two `$2002` reads means it was not a poll loop, and
 nothing is skipped.
