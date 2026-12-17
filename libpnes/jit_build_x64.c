@@ -1622,7 +1622,8 @@ static bool try_inline_io_abs(const instruction_t *p, u16 addr, u8 offset_reg, e
 			}
 			else if(5 == reg)
 			{
-				pnes_trap_assert(16 == sizeof(t_update_t), "t_update_t size mismatch");
+				const u32 t_update_size = sizeof(t_update_t);
+				pnes_trap_assert(16 == t_update_size, "t_update_t size mismatch");
 				const u32 latch_off = ppu_base + pnes_offsetof(ppu_t, latch);
 				const u32 t_off = ppu_base + pnes_offsetof(ppu_t, t);
 				const u32 x_off = ppu_base + pnes_offsetof(ppu_t, x);

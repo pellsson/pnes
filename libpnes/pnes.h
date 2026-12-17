@@ -13,7 +13,7 @@
 #if defined(PNES_WIN)
 	#define pnes_tls			__declspec(thread)
 	#define pnes_inline 		__forceinline
-	#define pnes_no_inline 		__noinline
+	#define pnes_no_inline 		__declspec(noinline)
 	#define pnes_likely(x)		(x)
 	#define pnes_unlikely(x)	(x)
 	#define pnes_trap()			__debugbreak()
