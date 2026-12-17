@@ -442,7 +442,7 @@ bool tas_load(tas_t *t, const char *rom, const char *fm2)
 	}
 
 	pnes_jit_set_exact_timing(true);
-
+	pnes_set_fceux_quirks(true); // what is made here is exported as FM2; a BK2 loaded below says otherwise
 
 	tas_branch_t *b = &t->br[0];
 
@@ -453,6 +453,7 @@ bool tas_load(tas_t *t, const char *rom, const char *fm2)
 		{
 			return false;
 		}
+		pnes_set_fceux_quirks(rec->fceux);
 		if(!branch_reserve(b, rec->num_frames))
 		{
 			pnes_recording_free(rec);

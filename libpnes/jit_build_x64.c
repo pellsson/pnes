@@ -1490,6 +1490,7 @@ static bool try_inline_io_abs(const instruction_t *p, u16 addr, u8 offset_reg, e
 			emit_xor_r32_r32(rax, rax);
 			emit_shr_m8_i8(&rm, 1);
 			emit_setc_r8(rax);
+			emit_or_r8_i8(rax, PNES_PAD_OPEN_BUS);
 
 			cold_begin(to_strobe);
 			if(emit_no_reg == offset_reg)
@@ -1502,6 +1503,7 @@ static bool try_inline_io_abs(const instruction_t *p, u16 addr, u8 offset_reg, e
 			}
 			emit_movzx_r32_m8(rax, &rm);
 			emit_and_r8_i8(rax, 1);
+			emit_or_r8_i8(rax, PNES_PAD_OPEN_BUS);
 			cold_end();
 
 			if(emit_no_reg != offset_reg)

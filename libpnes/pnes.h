@@ -52,7 +52,10 @@
 #define PNES_NES_WIDTH 256
 #define PNES_NES_HEIGHT 240
 
-#define PNES_OAM_DMA_STALL 513
+#define PNES_OAM_DMA_STALL 512
+
+// A controller port drives one bit. Bits 6 and 7 are what was last on the bus: the high byte of the address read.
+#define PNES_PAD_OPEN_BUS 0x40
 
 #define PNES_CPU_CLK_MULT 12
 #define PNES_PPU_CLK_MULT 4
@@ -221,6 +224,10 @@ bool pnes_jit_run_frame(void);
 
 u32 jit_exec(void);
 void pnes_jit_set_exact_timing(bool on);
+
+// Where FCEUX and the hardware differ, be FCEUX: its movies are recorded against that. Off by default.
+void pnes_set_fceux_quirks(bool on);
+bool pnes_fceux_quirks(void);
 
 void jit_clear_all(void);
 void jit_sync_entries(void);

@@ -37,7 +37,7 @@ which is the fast one. Anything found on the JIT is confirmed on the interpreter
 | `save/` | Written by the window at run time: save states and bookmarks. Not tracked. |
 
 The movies in the repository root are references and work in progress for the TAS tooling.
-ROMs are not tracked.
+ROMs are not tracked. What is known not to play, and why, is in `KNOWNISSUES.md`.
 
 ## Build and test
 

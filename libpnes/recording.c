@@ -86,6 +86,7 @@ pnes_recording_t *recording_build(const u8 *pad0, const u8 *pad1, const u8 *cmd,
 	rec->num_frames = num_frames;
 	rec->start_command = src[2] ? (cmd[0] & 0x03) : 0;
 	rec->repeat = false;
+	rec->fceux = false;
 	return rec;
 }
 
@@ -114,6 +115,10 @@ pnes_recording_t *pnes_recording_load(const char *path)
 	else
 	{
 		rec = recording_parse_fm2((const char *)data);
+		if(rec)
+		{
+			rec->fceux = true;
+		}
 	}
 
 	free(data);
@@ -172,6 +177,7 @@ bool pnes_play_recording(const pnes_recording_t *rec)
 		return false;
 	}
 	pnes->replay_frame = 0;
+	pnes_set_fceux_quirks(rec->fceux);
 	pnes_set_start_of_frame_callback(replay_start_of_frame, (void *)rec);
 	return true;
 }

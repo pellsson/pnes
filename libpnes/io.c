@@ -7,12 +7,12 @@ static u8 io_read_4016(pnes_state_t *s)
 	s->pad_polled = 1;
 	if(s->pad_strobe)
 	{
-		return s->pad_input_0 & 1;
+		return (s->pad_input_0 & 1) | PNES_PAD_OPEN_BUS;
 	}
 
 	u8 v = s->pad_shift_0 & 1;
 	s->pad_shift_0 >>= 1;
-	return v;
+	return v | PNES_PAD_OPEN_BUS;
 }
 
 static u8 io_read_4017(pnes_state_t *s)
@@ -21,12 +21,12 @@ static u8 io_read_4017(pnes_state_t *s)
 	s->pad_polled = 1;
 	if(s->pad_strobe)
 	{
-		return s->pad_input_1 & 1;
+		return (s->pad_input_1 & 1) | PNES_PAD_OPEN_BUS;
 	}
 
 	u8 v = s->pad_shift_1 & 1;
 	s->pad_shift_1 >>= 1;
-	return v;
+	return v | PNES_PAD_OPEN_BUS;
 }
 
 static void io_write_4014(pnes_state_t *s, u8 v)
@@ -47,7 +47,7 @@ static void io_write_4014(pnes_state_t *s, u8 v)
 		memset(s->ppu.oam, 0, 0x100);
 	}
 
-	// The DMA halts the CPU for ~513 cycles.
+	// As FCEUX: a cycle to read and a cycle to write each of the 256 bytes.
 	const u64 cost = PNES_CPU_TO_MASTER(PNES_OAM_DMA_STALL);
 	s->cpuclk += cost;
 	s->emuclk += cost;

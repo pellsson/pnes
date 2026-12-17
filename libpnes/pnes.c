@@ -630,6 +630,16 @@ bool pnes_jit_run_frame(void)
 	return true;
 }
 
+void pnes_set_fceux_quirks(bool on)
+{
+	pnes->fceux_quirks = on ? 1 : 0;
+}
+
+bool pnes_fceux_quirks(void)
+{
+	return 0 != pnes->fceux_quirks;
+}
+
 void pnes_jit_set_exact_timing(bool on)
 {
 	if((0 != pnes->jit_exact_timing) != on)

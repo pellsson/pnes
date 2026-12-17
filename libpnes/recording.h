@@ -19,6 +19,7 @@ typedef struct pnes_recording
 	u32 num_frames;
 	u8 start_command;
 	bool repeat;
+	bool fceux;	// an FM2: recorded on FCEUX
 }
 pnes_recording_t;
 

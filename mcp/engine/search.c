@@ -41,6 +41,7 @@ static struct
 	worker_t *workers;
 	u32 num_workers;
 	char rom[1024];
+	bool fceux;
 	bool stopping;
 
 	search_spec_t spec;
@@ -554,6 +555,7 @@ static void *worker_main(void *arg)
 	if(ok)
 	{
 		pnes_jit_set_exact_timing(true);
+		pnes_set_fceux_quirks(g.fceux);
 	}
 
 	if(ok)
@@ -642,6 +644,7 @@ bool search_pool_start(const char *rom, u32 threads)
 	}
 
 	snprintf(g.rom, sizeof(g.rom), "%s", rom);
+	g.fceux = pnes_fceux_quirks(); // the workers behave as the session's console does
 	g.stopping = false;
 
 	g.used_threads = 0;

@@ -19,6 +19,7 @@
 #define PPU_FRAME_CLKS			(PPU_SCANLINE_CLKS * 262)
 #define PPU_START_TO_POST_CLKS	(PPU_SCANLINE_CLKS * 240)
 #define PPU_START_TO_NMI_CLKS	(PPU_SCANLINE_CLKS * 241)
+#define PPU_VBL_LEAD_CLKS		PNES_PPU_TO_MASTER(12)
 
 //
 // Internal Flags
@@ -29,6 +30,7 @@
 #define FLAG_IS_WAIT_PRE		0x10
 #define FLAG_PRE_SKIP			0x20
 #define FLAG_IS_WAIT_HIT		0x40
+#define FLAG_VBL_READ			0x80	// the vblank flag of the coming NMI was read, and so cleared, before it
 
 //
 // Regs
@@ -671,8 +673,16 @@ static u8 ppu_read_2002(pnes_state_t *s)
 		update_2002(s, clks_in_frame(s));
 	}
 	u8 ret = (PPU.last & 0x1F) | (PPU.status & 0xE0);
+
+	// As FCEUX: the flag is there 12 dots before the NMI, for an instruction that starts that late.
+	if(pnes_unlikely((s->intclk <= (s32)PPU_VBL_LEAD_CLKS) && (PPU.dead_frames <= 1) && (0 == (PPU.flags & FLAG_VBL_READ))))
+	{
+		ret |= NMI_BIT;
+		PPU.flags |= FLAG_VBL_READ;
+	}
 	PPU.status &= 0x7F;
 	PPU.latch = 0;
+	PPU.last = ret; // what is read stays on the PPU's bus, like what is written
 	return ret;
 }
 
@@ -680,6 +690,11 @@ static u8 ppu_read_2004(pnes_state_t *s)
 {
 	end_wait(s);
 	PNES_STAT(pnes_stats->io_read[0x2004]++);
+	// FCEUX's old PPU, which FM2 movies are recorded on, gives what is on the PPU's bus and not the sprite memory.
+	if(s->fceux_quirks)
+	{
+		return PPU.last;
+	}
 	return *(((uint8_t *)PPU.oam) + PPU.oam_addr);
 }
 
@@ -697,6 +712,7 @@ static u8 ppu_read_2007(pnes_state_t *s)
 	{
 		ret = PPU.readbuf;
 		PPU.readbuf = read_u8(s, PPU.v.addr);
+		PPU.last = ret; // stays on the PPU's bus
 	}
 	PPU.v.addr += (PPU.ctrl & CTRL_INCR) ? 32 : 1;
 	return ret;
@@ -886,7 +902,10 @@ void ppu_raise_nmi(void)
 
 	if(live)
 	{
-		PPU.status |= NMI_BIT;
+		if(0 == (PPU.flags & FLAG_VBL_READ))
+		{
+			PPU.status |= NMI_BIT;
+		}
 
 		if((PPU.ctrl & NMI_BIT) && !s->jammed)
 		{
@@ -900,7 +919,13 @@ void ppu_raise_nmi(void)
 	}
 
 	PPU.flags = FLAG_RESET_AT_PRE;
-	s->frame_start_clk += PPU_FRAME_CLKS;
+
+	// As FCEUX: every other frame is one dot shorter, whether anything is drawn or not.
+	s->frame_start_clk += PPU_FRAME_CLKS - (PPU.short_frame ? PNES_PPU_TO_MASTER(1) : 0);
+	if(live)
+	{
+		PPU.short_frame ^= 1;
+	}
 	s->intclk = (u32)((s->frame_start_clk + PPU_START_TO_NMI_CLKS) - s->cpuclk);
 	// With rendering off, v is the game's $2007 address and must stay.
 	if(is_rendering(s))
@@ -926,6 +951,10 @@ void ppu_ffwd_nmi(void)
 // FCEUX runs two frames without vblank flag or NMI after power-on and reset. Its movies need the same.
 #define PPU_DEAD_FRAMES			2
 
+// FCEUX's frames start with line 240. The vblank flag comes a line later and the NMI 12 dots after that,
+// which is where a frame ends here: the same NMI, on the same CPU cycle.
+#define PPU_FRAME_TO_NMI_CLKS	PNES_PPU_TO_MASTER(PPU_W + 12)
+
 void ppu_reset(void)
 {
 	pnes_state_t *s = pnes;
@@ -937,8 +966,9 @@ void ppu_reset(void)
 	PPU.flags = 0;
 	PPU.num_t_updates = 0;
 	PPU.dead_frames = PPU_DEAD_FRAMES;
+	PPU.short_frame = 0;
 
-	s->frame_start_clk = s->cpuclk + (PPU_FRAME_CLKS - PPU_START_TO_NMI_CLKS);
+	s->frame_start_clk = s->cpuclk + (PPU_FRAME_CLKS - PPU_START_TO_NMI_CLKS) + PPU_FRAME_TO_NMI_CLKS;
 	s->intclk = (u32)((s->frame_start_clk + PPU_START_TO_NMI_CLKS) - s->cpuclk);
 }
 
