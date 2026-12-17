@@ -1,14 +1,16 @@
 # Know the game before searching it
 
-Read by `/search` and `/improve` before anything else. A search is only as good as the
-condition it is given, and the condition comes from knowing where the game keeps its state
-and which tricks are already known. Most of this work revolves around speedrunning, so the
-game's glitches and TAS strategies matter as much as its addresses.
+Read by `/pnes-search` and `/pnes-improve-tas` before anything else. A search is only as good
+as the condition it is given, and the condition comes from knowing where the game keeps its
+state and which tricks are already known. Most of this work revolves around speedrunning, so
+the game's glitches and TAS strategies matter as much as its addresses.
 
 Scale the effort to the task: enough to state the goal as an expression and to know which
 known tricks apply. Come back and go deeper when a search finds nothing.
 
 ## 1. What is already known
+
+`stats(reset=true)` first: the count for the closing table (section 7) starts here.
 
 `load` the ROM, then `label_list` and `note_list(contains="[map]")`. Labels and notes are kept
 per ROM on disk. If a map is there, read it, fill only the gaps this task needs, and go on.
@@ -33,6 +35,9 @@ Collect:
 - addresses: position and subpixel, speed, player state, game mode, timers, RNG, frame
   counter, level/room id, object slots, scroll, what tells a lag frame;
 - timing gates: frame rules, door and transition timers, anything that rounds time up;
+- limits a lower bound can be worked out from: top speed and acceleration in every state
+  (ground, air, water, ladders), and the length of timers, animations and transitions that no
+  input shortens;
 - known glitches and their preconditions: clips, zips, wrong warps, overflow and underflow,
   out of bounds, lag reduction, RNG manipulation, input tricks (left+right, pause, reset);
 - the standard TAS techniques for this game and the category rules of its movies.
@@ -95,3 +100,18 @@ So the next session starts at step 1 and stops there:
 - `note_add` lines that start with `[map]`: mechanics, frame rules, each known glitch with
   its preconditions, the URLs worth reading again, and claims that turned out false.
 - The measured speed is not written down: it belongs to the machine, not to the game.
+
+## 7. Close with the numbers
+
+When the work is done, call `stats` and put the table it returns at the very bottom of the
+final reply, below everything else, as it is: the frames played on all threads, the master
+clocks, how long that is on a real NES, and what it took here. Rows may be left out to keep
+it small; the first three stay.
+
+Under the table goes one line of your own that puts the NES time in human terms, and it may
+be funny: how many times the fastest run of this game fits in it, how far someone would have
+walked, how old a child born on the first frame would be. Work it out from the seconds in the
+table, do not guess, and make a new one each time.
+
+The table is about the machine, not about the game: no finding goes in it, and nothing in it
+is a reason to search more or less.

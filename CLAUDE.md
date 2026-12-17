@@ -33,7 +33,7 @@ which is the fast one. Anything found on the JIT is confirmed on the interpreter
 | `build/` | Platform configuration for make, and the Windows build tools. |
 | `tools/`, `exp/` | Viewers, profiling helpers and experiments. Not part of the product. |
 | `thirdparty/` | Raylib, for the window. |
-| `.claude/skills/` | Workflows for the assistant: `/search` and `/improve`, and what both read first about getting to know a game. |
+| `.claude/skills/` | Workflows for the assistant: `/pnes-search` and `/pnes-improve-tas`, and what both read first about getting to know a game. |
 | `save/` | Written by the window at run time: save states and bookmarks. Not tracked. |
 
 The movies in the repository root are references and work in progress for the TAS tooling.

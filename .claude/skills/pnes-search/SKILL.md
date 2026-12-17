@@ -1,14 +1,14 @@
 ---
-name: search
-description: The user bookmarks one or more places in a game where they suspect something can be improved, glitched or otherwise found; Claude then searches every one of those bookmarks for what the user asked, with the pnes-tas tools. Use when the user types /search, or asks to look for a clip, glitch, skip or faster input at places they marked or want to mark.
+name: pnes-search
+description: The user bookmarks one or more places in a game where they suspect something can be improved, glitched or otherwise found; Claude then searches every one of those bookmarks for what the user asked, with the pnes-tas tools. Use when the user types /pnes-search, or asks to look for a clip, glitch, skip or faster input at places they marked or want to mark.
 ---
 
-# /search: the user marks the places, Claude searches each of them
+# /pnes-search: the user marks the places, Claude searches each of them
 
-Arguments: `/search [rom] [what to look for]`. Without a ROM, use the one loaded in pnes-tas
-(`status`); if none is loaded, list the `*.nes` files in the repo root and ask which. The
-rest of the line is the goal, and any ideas or constraints the user has; it may also come
-later, or be in the bookmark notes.
+Arguments: `/pnes-search [rom] [what to look for]`. Without a ROM, use the one loaded in
+pnes-tas (`status`); if none is loaded, list the `*.nes` files in the repo root and ask
+which. The rest of the line is the goal, and any ideas or constraints the user has; it may
+also come later, or be in the bookmark notes.
 
 ## 0. Know the game
 
@@ -63,3 +63,6 @@ One row per bookmark: its note, the condition, what was tried, found or not, and
 the branch and frame. Offer `play(branch, frame)` or `open_gui(branch)` so the user can watch
 a find, and `export_fm2` to keep it. Add a `note_add` line per bookmark for finds and for
 dead ends.
+
+Last of all, at the very bottom of the reply: the table of `stats` and the line under it
+(`know-the-game.md`, section 7).
