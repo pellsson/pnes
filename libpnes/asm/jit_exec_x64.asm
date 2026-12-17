@@ -79,7 +79,8 @@ jit_exit_int_reason:
 
 jit_find_branch:
 		movzx transfer_reg32, transfer_reg16
-		jmp [pnes_reg + transfer_reg*8 + pnes_field(jit_entry)]
+		mov rax, [pnes_reg + pnes_field(jit_entry_cur)]
+		jmp [rax + transfer_reg*8]
 
 jit_not_translated:
 		mov eax, JIT_EXIT_NOT_TRANSLATED

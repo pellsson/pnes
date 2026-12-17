@@ -96,6 +96,7 @@ bool pnes_initialize(const pheap_alloc_config_t *mem_alloc, const pheap_alloc_co
 	{
 		pnes->jit_entry[i] = (void *)jit_not_translated;
 	}
+	pnes->jit_entry_cur = pnes->jit_entry;
 	pnes->jit_entry_bank = 0xFF;
 
 	for(u32 addr = 0x0000; addr < 0x2000; addr += PAGE_SIZE)

@@ -205,17 +205,10 @@ jit_page_t *jit_assemble_block(block_t *b);
 #define JIT_INDEX(bank, addr) \
 	((ROM_SIZE * (u64)(bank)) + ((addr) - ROM_BASE))
 
-typedef struct jit_bank_list
-{
-	u16 *addrs;
-	u32 count;
-	u32 capacity;
-}
-jit_bank_list_t;
-
+// An entry table for each bank that has been mapped: switching banks is switching tables.
 typedef struct jit_bank_table
 {
-	jit_bank_list_t banks[MAX_BANKS];
+	void **entries[MAX_BANKS];
 }
 jit_bank_table_t;
 
@@ -239,7 +232,7 @@ jit_patch_list_t;
 u8 jit_cur_bank(void);
 jit_page_t *jit_slot(u8 bank, u16 addr);	// may be empty (allocation NULL)
 jit_page_t *jit_find_block(u16 addr);
-void jit_note_bank_block(u8 bank, u16 addr);
+void jit_set_entry(u8 bank, u16 addr, void *ep);
 
 #endif // __JIT_PRIVATE_H_DEF__
 

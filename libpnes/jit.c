@@ -3220,19 +3220,41 @@ static jit_bank_table_t *get_bank_table(void)
 	return (jit_bank_table_t *)pnes->jit_bank_table;
 }
 
-void jit_note_bank_block(u8 bank, u16 addr)
+// A bank's table starts as the fixed code's; the bank's own variants go on top.
+static void **bank_entries(u8 bank)
 {
-	jit_bank_list_t *l = get_bank_table()->banks + bank;
-	if(l->count == l->capacity)
+	jit_bank_table_t *t = get_bank_table();
+	if(pnes_unlikely(!t->entries[bank]))
 	{
-		l->capacity = l->capacity ? l->capacity * 2 : 256;
-		l->addrs = realloc(l->addrs, l->capacity * sizeof(*l->addrs));
-		if(!l->addrs)
+		if(NULL == (t->entries[bank] = malloc(sizeof(pnes->jit_entry))))
 		{
-			pnes_fatal("Out of mem (bank list)\n");
+			pnes_fatal("Out of mem (bank entries)\n");
+		}
+		memcpy(t->entries[bank], pnes->jit_entry, sizeof(pnes->jit_entry));
+	}
+	return t->entries[bank];
+}
+
+void jit_set_entry(u8 bank, u16 addr, void *ep)
+{
+	if(JIT_FIXED_BANK != bank)
+	{
+		bank_entries(bank)[addr] = ep;
+		return;
+	}
+
+	pnes->jit_entry[addr] = ep;
+	if(pnes->jit_bank_table)
+	{
+		jit_bank_table_t *t = pnes->jit_bank_table;
+		for(u32 i = 0; i < pnes_countof(t->entries); ++i)
+		{
+			if(t->entries[i] && !jit_slot((u8)i, addr)->allocation)
+			{
+				t->entries[i][addr] = ep;
+			}
 		}
 	}
-	l->addrs[l->count++] = addr;
 }
 
 extern void jit_not_translated(void);
@@ -3240,33 +3262,12 @@ extern void jit_not_translated(void);
 void jit_sync_entries(void)
 {
 	const u8 cur = jit_cur_bank();
-	const u8 old = pnes->jit_entry_bank;
 
-	if(cur == old)
+	if(cur == pnes->jit_entry_bank)
 	{
 		return;
 	}
-
-	jit_bank_table_t *t = get_bank_table();
-	if(old < MAX_BANKS)
-	{
-		const jit_bank_list_t *l = t->banks + old;
-		for(u32 i = 0; i < l->count; ++i)
-		{
-			const u16 a = l->addrs[i];
-			const jit_page_t *p = jit_slot(JIT_FIXED_BANK, a);
-			pnes->jit_entry[a] = p->allocation ? (void *)p->entrypoint : (void *)jit_not_translated;
-		}
-	}
-	if(JIT_FIXED_BANK != cur)
-	{
-		const jit_bank_list_t *l = t->banks + cur;
-		for(u32 i = 0; i < l->count; ++i)
-		{
-			const u16 a = l->addrs[i];
-			pnes->jit_entry[a] = jit_slot(cur, a)->entrypoint;
-		}
-	}
+	pnes->jit_entry_cur = (JIT_FIXED_BANK == cur) ? (void *)pnes->jit_entry : (void *)bank_entries(cur);
 	pnes->jit_entry_bank = cur;
 }
 
@@ -3336,6 +3337,7 @@ void jit_clear_all(void)
 	{
 		pnes->jit_entry[i] = (void *)jit_not_translated;
 	}
+	pnes->jit_entry_cur = pnes->jit_entry;
 	pnes->jit_entry_bank = 0xFF;
 
 	if(pnes->jit_patch_table)
@@ -3348,9 +3350,9 @@ void jit_clear_all(void)
 	if(pnes->jit_bank_table)
 	{
 		jit_bank_table_t *t = pnes->jit_bank_table;
-		for(u32 i = 0; i < pnes_countof(t->banks); ++i)
+		for(u32 i = 0; i < pnes_countof(t->entries); ++i)
 		{
-			free(t->banks[i].addrs);
+			free(t->entries[i]);
 		}
 		free(t);
 		pnes->jit_bank_table = NULL;
@@ -3400,7 +3402,7 @@ static bool wait_loop_is_idle(u16 last)
 u32 jit_exec(void)
 {
 	u32 reason;
-	void *ep = pnes->jit_entry[pnes->pc];
+	void *ep = ((void **)pnes->jit_entry_cur)[pnes->pc];
 
 	if(pnes_unlikely(pnes->jammed || (ep == (void *)jit_not_translated)))
 	{

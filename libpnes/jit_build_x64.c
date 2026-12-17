@@ -811,18 +811,22 @@ static void emit_cmp_r32_i32(u8 dst, u32 imm)
 	emit_enc_op(0x81, 7, &rm, imm, EMIT_USE_GROUP | EMIT_IMM32);
 }
 
-static void set_rm_dispatch(rm_operand_t *rm)
-{
-	rm->base = pnes_reg;
-	rm->index = transfer_reg;
-	rm->scale = 8;
-	rm->disp = pnes_off(jit_entry);
-}
-
+// Through the entry table of the bank that is mapped. Without a bank to switch there is only the one in the console.
 static void emit_dispatch_jmp(void)
 {
 	rm_operand_t rm;
-	set_rm_dispatch(&rm);
+	rm.base = pnes_reg;
+	rm.index = transfer_reg;
+	rm.scale = 8;
+	rm.disp = pnes_off(jit_entry);
+
+	if(pnes->prg_switch_page)
+	{
+		create_rm_bd(rm_table, pnes_reg, pnes_off(jit_entry_cur));
+		emit_mov_r64_m64(clobber0_reg, &rm_table);
+		rm.base = clobber0_reg;
+		rm.disp = 0;
+	}
 	emit_jmp_m64(&rm);
 }
 
@@ -4456,17 +4460,8 @@ static jit_page_t *insert_jit_block(const block_t *b, u8 *alloc, u8 *ep)
 	if(JIT_FIXED_BANK != b->bank_id)
 	{
 		pnes_trap_assert(b->bank_id == pnes->jit_entry_bank, "Variant for a bank that is not mapped\n");
-		jit_note_bank_block(b->bank_id, b->addr);
-		pnes->jit_entry[b->addr] = ep;
 	}
-	else
-	{
-		const u8 cur = jit_cur_bank();
-		if((JIT_FIXED_BANK == cur) || !jit_slot(cur, b->addr)->allocation)
-		{
-			pnes->jit_entry[b->addr] = ep;
-		}
-	}
+	jit_set_entry(b->bank_id, b->addr, ep);
 
 	return page;
 }
