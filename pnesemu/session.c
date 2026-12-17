@@ -335,16 +335,29 @@ void session_skip_to(session_t *s, u32 frame)
 	take_snap(s);
 }
 
-bool session_restart(session_t *s)
+bool session_mark(const session_t *s, session_mark_t *m)
 {
-	if(!pnes_snapshot_load(s->power_on))
+	if(NULL == (m->snap = pnes_snapshot_create()))
 	{
 		return false;
 	}
-	pnes->lag_frames = s->power_on_lag;
-	pnes->replay_frame = 0;
-	s->frame = 0;
-	s->origin = 0;
+	pnes_snapshot_save(m->snap);
+	m->frame = s->frame;
+	m->lag = pnes->lag_frames;
+	m->replay_frame = pnes->replay_frame;
+	return true;
+}
+
+bool session_goto_mark(session_t *s, const session_mark_t *m)
+{
+	if(s->live || !m->snap || !pnes_snapshot_load(m->snap))
+	{
+		return false;
+	}
+	pnes->lag_frames = m->lag;
+	pnes->replay_frame = m->replay_frame;
+	s->frame = m->frame;
+	s->origin = m->frame;
 	s->num_snaps = 0;
 	take_snap(s);
 	return true;

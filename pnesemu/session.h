@@ -54,9 +54,22 @@ void session_run_frame(session_t *s, u8 pad);
 bool session_rewind(session_t *s, u32 frame);
 
 // For a movie: straight to a later frame, on the JIT, keeping nothing of the way there. The session starts
-// again at that frame, and going back ends there. session_restart is the way back to before it.
+// again at that frame, and going back ends there.
 void session_skip_to(session_t *s, u32 frame);
-bool session_restart(session_t *s);
+
+// A place in a movie to be at again at once: its state, kept in memory. Going there starts the session again
+// at that frame, as session_skip_to does.
+typedef struct session_mark
+{
+	u32 frame;
+	u32 lag;
+	u32 replay_frame;
+	pnes_snapshot_t *snap;
+}
+session_mark_t;
+
+bool session_mark(const session_t *s, session_mark_t *m);
+bool session_goto_mark(session_t *s, const session_mark_t *m);
 
 bool session_save_slot(session_t *s, int slot);
 bool session_load_slot(session_t *s, int slot);

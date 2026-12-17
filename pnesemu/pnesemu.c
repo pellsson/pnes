@@ -106,19 +106,29 @@ typedef enum diff_state
 }
 diff_state_t;
 
+// What plays for a diff, and for the ending after the last one. All of them are found and reached once,
+// before the window opens: going to one is loading its two states.
+typedef struct diff_view
+{
+    u32 start[2];           // where each movie is when it starts to play,
+    u32 end[2];             // and where it stops
+    session_mark_t mark[2]; // the frame before the start, kept to be there at once
+}
+diff_view_t;
+
 static bool diff_mode = false;
 static double diff_seconds = 2.0;
 static diff_hunk_t *diffs = NULL;
 static int num_diffs = 0;
-static u32 diff_start[2];   // where each console is when a diff starts to play,
-static u32 diff_end[2];     // and where it stops
-static u32 diff_t;          // frames into the diff: both consoles follow this one position
+static diff_view_t *diff_views = NULL;      // one per diff, then the ending
+static const diff_view_t *diff_now = NULL;  // the one on screen
+static u32 diff_t;                          // frames into it: both consoles follow this one position
 
-// Where console i is `diff_t` frames into the diff. The movie whose side is shorter waits at its end.
+// Where console i is `diff_t` frames into what plays. The movie whose side is shorter waits at its end.
 static u32 diff_frame(int i)
 {
-    const u32 f = diff_start[i] + diff_t;
-    return (f < diff_end[i]) ? f : diff_end[i];
+    const u32 f = diff_now->start[i] + diff_t;
+    return (f < diff_now->end[i]) ? f : diff_now->end[i];
 }
 
 static int grid_cols = 1;
@@ -368,8 +378,8 @@ static void find_diffs(const u32 *a, int n, const u32 *b, int m, u32 merge)
     free(v);
 }
 
-// Where a diff starts and ends on each console: the same stretch before it on both, so they start in step.
-static void diff_window(const diff_hunk_t *h)
+// A diff: the same stretch before it on both movies, so they start in step, and as long after it.
+static void diff_window(const diff_hunk_t *h, diff_view_t *v)
 {
     const u32 around = (u32)((diff_seconds * 60.0) + 0.5);
     u32 back = around;
@@ -383,10 +393,71 @@ static void diff_window(const diff_hunk_t *h)
     for(int i = 0; i < 2; ++i)
     {
         const u32 frames = consoles[i].rec->num_frames;
-        diff_start[i] = h->from[i] - back;
-        diff_end[i] = ((h->to[i] + around) < frames) ? (h->to[i] + around) : frames;
+        v->start[i] = h->from[i] - back;
+        v->end[i] = ((h->to[i] + around) < frames) ? (h->to[i] + around) : frames;
     }
-    diff_t = 0;
+}
+
+// The ending: both movies from the same frame, twice the time before the shorter one ends, and not in step:
+// the faster movie is ahead and gets there first. They stop a while after the longer one has ended.
+static void diff_ending(diff_view_t *v)
+{
+    const u32 around = (u32)((diff_seconds * 60.0) + 0.5);
+    const u32 a = consoles[0].rec->num_frames, b = consoles[1].rec->num_frames;
+    const u32 first = (a < b) ? a : b, last = (a < b) ? b : a;
+    for(int i = 0; i < 2; ++i)
+    {
+        v->start[i] = (first > (2 * around)) ? (first - (2 * around)) : 0;
+        v->end[i] = last + around;
+    }
+}
+
+// Runs both movies once, on the JIT and without drawing, and keeps the state in front of every diff and of
+// the ending. A whole movie is a fraction of a second.
+static void diff_prepare(void)
+{
+    const int count = num_diffs + 1;
+    int *order = malloc(sizeof(*order) * (size_t)count);
+
+    if(!order || (NULL == (diff_views = calloc((size_t)count, sizeof(*diff_views)))))
+    {
+        pnes_fatal("Out of memory\n");
+    }
+    for(int k = 0; k < num_diffs; ++k)
+    {
+        diff_window(diffs + k, diff_views + k);
+    }
+    diff_ending(diff_views + num_diffs);
+
+    for(int i = 0; i < 2; ++i)
+    {
+        console_t *c = consoles + i;
+        pnes = c->inst;
+
+        // In the order this movie comes to them: the ending may start before the last diffs.
+        for(int k = 0; k < count; ++k)
+        {
+            int at = k;
+            for(; (at > 0) && (diff_views[order[at - 1]].start[i] > diff_views[k].start[i]); --at)
+            {
+                order[at] = order[at - 1];
+            }
+            order[at] = k;
+        }
+
+        pnes_set_end_of_frame_callback(NULL, NULL);
+        for(int k = 0; k < count; ++k)
+        {
+            diff_view_t *v = diff_views + order[k];
+            session_skip_to(&c->session, v->start[i] ? (v->start[i] - 1) : 0);
+            if(!session_mark(&c->session, v->mark + i))
+            {
+                pnes_fatal("Out of memory for the state of diff %d\n", order[k] + 1);
+            }
+        }
+        pnes_set_end_of_frame_callback(on_frame, c->back);
+    }
+    free(order);
 }
 
 // Back to an earlier frame of a movie, with the picture of that frame.
@@ -416,39 +487,22 @@ static void diff_rewind(u32 frames)
     }
 }
 
-// Brings both consoles to where diff `at` starts, and does nothing else on the way: no picture but the last
-// frame's, no snapshots. A whole movie is a fraction of a second.
+// To diff `at`, or with num_diffs to the ending: the two kept states, and the one frame up to the start for
+// its picture.
 static void diff_goto(int at)
 {
-    diff_window(diffs + at);
+    diff_now = diff_views + at;
+    diff_t = 0;
     for(int i = 0; i < 2; ++i)
     {
         console_t *c = consoles + i;
-        session_t *se = &c->session;
-        const u32 start = diff_start[i];
         pnes = c->inst;
-
-        if((se->frame > start) && (start >= se->origin))
+        if(!session_goto_mark(&c->session, diff_now->mark + i))
         {
-            diff_back(c, start);
-            continue;
+            pnes_fatal("Unable to go to frame %u of %s\n", diff_now->start[i], c->name);
         }
-        if((se->frame > start) && !session_restart(se))
-        {
-            pnes_fatal("Unable to start %s again\n", c->name);
-        }
-
-        pnes_set_end_of_frame_callback(NULL, NULL);
-        if(start > 0)
-        {
-            session_skip_to(se, start - 1);
-        }
-        pnes_set_end_of_frame_callback(on_frame, c->back); // the frame that will be looked at
-        session_skip_to(se, start);
-        if(0 == start)
-        {
-            memset(c->back, 0, BACK_WIDTH * BACK_HEIGHT * sizeof(*c->back)); // nothing has been drawn yet there
-        }
+        memset(c->back, 0, BACK_WIDTH * BACK_HEIGHT * sizeof(*c->back)); // at frame 0 nothing has been drawn
+        session_skip_to(&c->session, diff_now->start[i]);
     }
 }
 
@@ -456,7 +510,7 @@ static bool diff_played(void)
 {
     for(int i = 0; i < 2; ++i)
     {
-        if(consoles[i].session.frame < diff_end[i])
+        if(consoles[i].session.frame < diff_now->end[i])
         {
             return false;
         }
@@ -537,6 +591,23 @@ static void run_pnes(void)
         bool do_step = false;
         bool rewinding = false;
         bool diff_space = false; // Space was for the diff, not for pausing
+
+        if(diff_mode && (IsKeyPressed(KEY_N) || IsKeyPressed(KEY_B)))
+        {
+            // To the next or the previous one, around the ring of the diffs and the end.
+            const int count = num_diffs + 1;
+            if(IsKeyPressed(KEY_N))
+            {
+                diff_at = (diff_at >= count) ? 0 : ((diff_at + 1) % count);
+            }
+            else
+            {
+                diff_at = (diff_at >= count) ? (count - 1) : ((diff_at + count - 1) % count);
+            }
+            diff_goto(diff_at);
+            diff_state = DIFF_WAIT;
+            paused = false;
+        }
 
         if(diff_mode && (DIFF_PLAY != diff_state) && IsKeyPressed(KEY_SPACE))
         {
@@ -716,7 +787,7 @@ static void run_pnes(void)
 
         if(diff_mode && (DIFF_PLAY == diff_state) && diff_played())
         {
-            if(++diff_at < num_diffs)
+            if(++diff_at <= num_diffs)
             {
                 diff_goto(diff_at);
                 diff_state = DIFF_WAIT;
@@ -796,18 +867,29 @@ static void run_pnes(void)
         {
             char title[64];
             const char *below = "Press space to play.";
-            const int width = grid_cols * win_w, top = (win_h / 2) - 44;
+            const int width = grid_cols * win_w, height = 88, top = (win_h - height) / 2, edge = 16;
+            Color tint = YELLOW;
 
             snprintf(title, sizeof(title), "Playing diff #%d", diff_at + 1);
             if(DIFF_OVER == diff_state)
             {
-                snprintf(title, sizeof(title), "That was the last diff.");
+                snprintf(title, sizeof(title), "That was all.");
                 below = "Press space to start over.";
             }
-            DrawRectangle(0, top, width, 88, (Color){ 0, 0, 0, 230 });
-            DrawRectangleLines(0, top, width, 88, YELLOW);
+            else if(diff_at >= num_diffs)
+            {
+                snprintf(title, sizeof(title), "Playing the end");
+                below = "Unsynchronized ending. Press space to play.";
+                tint = GREEN;
+            }
+            DrawRectangle(0, top, width, height, (Color){ 0, 0, 0, 230 });
+            DrawRectangleLines(0, top, width, height, tint);
             DrawText(title, (width - MeasureText(title, 30)) / 2, top + 12, 30, WHITE);
-            DrawText(below, (width - MeasureText(below, 20)) / 2, top + 54, 20, YELLOW);
+            DrawText(below, (width - MeasureText(below, 20)) / 2, top + 54, 20, tint);
+
+            // Previous on the left, next on the right, half way up.
+            DrawText("B: previous", edge, top + ((height - 16) / 2), 16, GRAY);
+            DrawText("N: next", width - edge - MeasureText("N: next", 16), top + ((height - 16) / 2), 16, GRAY);
         }
 
         if(naming)
@@ -1459,6 +1541,10 @@ int main(int argc, const char *argv[])
             printf("  #%d: frames %u-%u (%u) against frames %u-%u (%u)\n", i + 1, h->from[0], h->to[0], h->to[0] - h->from[0],
                    h->from[1], h->to[1], h->to[1] - h->from[1]);
         }
+        {
+            const u32 first = (ra->num_frames < rb->num_frames) ? ra->num_frames : rb->num_frames;
+            printf("  end: both from frame %u, not in step\n", (first > (2 * around)) ? (first - (2 * around)) : 0);
+        }
         fflush(stdout);
     }
 
@@ -1546,6 +1632,11 @@ int main(int argc, const char *argv[])
                 pnes_fatal("Out of memory for the session of console %d\n", i);
             }
             consoles[i].session.can_rewind = !replay_repeat;
+        }
+
+        if(diff_mode)
+        {
+            diff_prepare();
         }
 
         if(resume_path && !session_resume(&consoles[0].session, resume_path, resume_at))
