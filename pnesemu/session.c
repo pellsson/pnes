@@ -18,7 +18,7 @@
 #endif
 
 #define SAVE_MAGIC	"PNESSAVE"
-#define SAVE_VERSION 1
+#define SAVE_VERSION 2 // 1 had no commands after the inputs
 
 const char *session_dir = "save";
 
@@ -89,8 +89,30 @@ static bool log_reserve(session_t *s, u32 frames)
 		return false;
 	}
 	s->log = n;
+
+	if(NULL == (n = realloc(s->cmd, cap)))
+	{
+		return false;
+	}
+	s->cmd = n;
+	memset(s->cmd + s->log_cap, 0, cap - s->log_cap);
+
 	s->log_cap = cap;
 	return true;
+}
+
+// What the TAS engine does at the start of a frame: it is where the movie of a bookmark is played.
+static void apply_cmd(u8 cmd)
+{
+	if(cmd & SESSION_CMD_POWER)
+	{
+		pnes_power_on();
+		pnes->lag_frames = 0;
+	}
+	else if(cmd & SESSION_CMD_RESET)
+	{
+		pnes_reset();
+	}
 }
 
 static void run(session_t *s)
@@ -113,6 +135,7 @@ static void run_to(session_t *s, u32 frame)
 	{
 		if(s->live)
 		{
+			apply_cmd(s->cmd[s->frame]);
 			pnes_set_input(0, s->log[s->frame]);
 		}
 		run(s);
@@ -171,7 +194,7 @@ static bool slot_write(const session_t *s, int slot)
 	}
 
 	bool ok = (1 == fwrite(&h, sizeof(h), 1, fp)) && (1 == fwrite(sl->snap->data, sl->snap->size, 1, fp));
-	ok = ok && ((0 == sl->frame) || (1 == fwrite(sl->log, sl->frame, 1, fp)));
+	ok = ok && ((0 == sl->frame) || ((1 == fwrite(sl->log, sl->frame, 1, fp)) && (1 == fwrite(sl->cmd, sl->frame, 1, fp))));
 	ok = (0 == fclose(fp)) && ok;
 
 	if(!ok)
@@ -198,9 +221,9 @@ static void slot_read(session_t *s, int slot)
 	}
 
 	pnes_snapshot_t *snap = pnes_snapshot_create();
-	u8 *log = NULL;
+	u8 *log = NULL, *cmd = NULL;
 	bool ok = snap && (1 == fread(&h, sizeof(h), 1, fp)) && (0 == memcmp(h.magic, SAVE_MAGIC, sizeof(h.magic)))
-		&& (SAVE_VERSION == h.version) && (h.snap_size <= (64u << 20)) && (h.frame <= 100000000);
+		&& ((1 == h.version) || (SAVE_VERSION == h.version)) && (h.snap_size <= (64u << 20)) && (h.frame <= 100000000);
 
 	if(ok)
 	{
@@ -214,7 +237,9 @@ static void slot_read(session_t *s, int slot)
 			ok = (1 == fread(snap->data, snap->size, 1, fp));
 		}
 
-		ok = ok && (NULL != (log = malloc(h.frame ? h.frame : 1))) && ((0 == h.frame) || (1 == fread(log, h.frame, 1, fp)));
+		ok = ok && (NULL != (log = malloc(h.frame ? h.frame : 1))) && (NULL != (cmd = calloc(h.frame ? h.frame : 1, 1)))
+			&& ((0 == h.frame) || (1 == fread(log, h.frame, 1, fp)))
+			&& ((0 == h.frame) || (1 == h.version) || (1 == fread(cmd, h.frame, 1, fp)));
 		if(ok)
 		{
 			sl->used = true;
@@ -224,6 +249,7 @@ static void slot_read(session_t *s, int slot)
 			sl->replay_frame = 0;
 			sl->snap = snap;
 			sl->log = log;
+			sl->cmd = cmd;
 		}
 	}
 	fclose(fp);
@@ -232,6 +258,7 @@ static void slot_read(session_t *s, int slot)
 	{
 		free(snap);
 		free(log);
+		free(cmd);
 	}
 }
 
@@ -286,6 +313,7 @@ void session_free(session_t *s)
 		return;
 	}
 	free(s->log);
+	free(s->cmd);
 	free(s->power_on);
 	for(u32 i = 0; i < SESSION_MAX_CHUNKS; ++i)
 	{
@@ -295,6 +323,7 @@ void session_free(session_t *s)
 	{
 		free(s->slots[i].snap);
 		free(s->slots[i].log);
+		free(s->slots[i].cmd);
 	}
 	memset(s, 0, sizeof(*s));
 }
@@ -354,9 +383,20 @@ void session_run_frame(session_t *s, u8 pad)
 			pnes_fatal("Out of memory for the input log\n");
 		}
 		s->log[s->frame] = pad;
+		s->cmd[s->frame] = s->pending_cmd;
+		s->pending_cmd = 0;
+		apply_cmd(s->cmd[s->frame]);
 		pnes_set_input(0, pad);
 	}
 	run(s);
+}
+
+void session_command(session_t *s, u8 cmd)
+{
+	if(s->live)
+	{
+		s->pending_cmd = cmd & (SESSION_CMD_RESET | SESSION_CMD_POWER);
+	}
 }
 
 bool session_rewind(session_t *s, u32 frame)
@@ -369,6 +409,7 @@ bool session_rewind(session_t *s, u32 frame)
 	{
 		return false;
 	}
+	s->pending_cmd = 0;
 
 	// The snapshot before the frame: a frame has to run for a picture.
 	if(!load_snap(s, (frame > s->origin) ? (frame - 1) : frame))
@@ -438,7 +479,7 @@ bool session_save_slot(session_t *s, int slot)
 	}
 
 	session_slot_t *sl = &s->slots[slot - 1];
-	u8 *log = NULL;
+	u8 *log = NULL, *cmd = NULL;
 
 	if(!sl->snap && (NULL == (sl->snap = pnes_snapshot_create())))
 	{
@@ -446,15 +487,22 @@ bool session_save_slot(session_t *s, int slot)
 	}
 	if(s->live)
 	{
-		if(NULL == (log = malloc(s->frame ? s->frame : 1)))
+		log = malloc(s->frame ? s->frame : 1);
+		cmd = malloc(s->frame ? s->frame : 1);
+		if(!log || !cmd)
 		{
+			free(log);
+			free(cmd);
 			return false;
 		}
 		memcpy(log, s->log, s->frame);
+		memcpy(cmd, s->cmd, s->frame);
 	}
 
 	free(sl->log);
+	free(sl->cmd);
 	sl->log = log;
+	sl->cmd = cmd;
 	sl->used = true;
 	sl->stale = false;
 	sl->frame = s->frame;
@@ -483,12 +531,14 @@ bool session_load_slot(session_t *s, int slot)
 
 		u32 same = 0;
 		const u32 n = (sl->frame < s->frame) ? sl->frame : s->frame;
-		while((same < n) && (s->log[same] == sl->log[same]))
+		while((same < n) && (s->log[same] == sl->log[same]) && (s->cmd[same] == sl->cmd[same]))
 		{
 			++same;
 		}
 		drop_snaps_after(s, same);
 		memcpy(s->log, sl->log, sl->frame);
+		memcpy(s->cmd, sl->cmd, sl->frame);
+		s->pending_cmd = 0;
 	}
 
 	if(sl->stale)
@@ -567,7 +617,7 @@ int session_bookmark_note(session_t *s, const char *title, const char *note)
 	}
 
 	snprintf(movie, sizeof(movie), "%s/%s-bm-%d.fm2", session_dir, s->rom_id, id);
-	if(!pnes_recording_save_fm2(movie, s->log, NULL, NULL, s->frame))
+	if(!pnes_recording_save_fm2(movie, s->log, NULL, s->cmd, s->frame))
 	{
 		return -1;
 	}
@@ -616,7 +666,7 @@ bool session_resume(session_t *s, const char *movie, s64 frames)
 	for(u32 f = 0; ok && (f < n); ++f)
 	{
 		const u8 cmd = rec->commands ? rec->commands->input_frame[f] : 0;
-		ok = ((0 == cmd) || ((0 == f) && (0x02 == cmd))) && !(rec->controllers[1] && rec->controllers[1]->input_frame[f]);
+		ok = (0 == (cmd & ~(SESSION_CMD_RESET | SESSION_CMD_POWER))) && !(rec->controllers[1] && rec->controllers[1]->input_frame[f]);
 	}
 
 	if(ok)
@@ -628,6 +678,19 @@ bool session_resume(session_t *s, const char *movie, s64 frames)
 		else
 		{
 			memset(s->log, 0, n);
+		}
+		if(rec->commands)
+		{
+			memcpy(s->cmd, rec->commands->input_frame, n);
+		}
+		else
+		{
+			memset(s->cmd, 0, n);
+		}
+		// The session is at power-on already.
+		if(n && (s->cmd[0] & SESSION_CMD_POWER))
+		{
+			s->cmd[0] = 0;
 		}
 		run_to(s, n);
 	}

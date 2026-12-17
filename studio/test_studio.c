@@ -327,11 +327,14 @@ static void test_bookmarks_and_agent(void)
 	{
 		studio_config_t wcfg, rcfg;
 		memset(&wcfg, 0, sizeof(wcfg));
-		snprintf(wcfg.config_path, sizeof(wcfg.config_path), "%s/cfg/config", root);
+		char cfg_home[600];
+		snprintf(cfg_home, sizeof(cfg_home), "%s/cfg", root);
+		snprintf(wcfg.config_path, sizeof(wcfg.config_path), "%s/pnes-studio/config", cfg_home);
 		snprintf(wcfg.last_dir, sizeof(wcfg.last_dir), "/tmp/roms");
 		snprintf(wcfg.default_agent, sizeof(wcfg.default_agent), "claude");
 		snprintf(wcfg.agent_model[AGENT_CLAUDE], sizeof(wcfg.agent_model[AGENT_CLAUDE]), "opus");
 		snprintf(wcfg.agent_effort[AGENT_CLAUDE], sizeof(wcfg.agent_effort[AGENT_CLAUDE]), "max");
+		wcfg.keep_game_running = true;
 		check(config_save(&wcfg), "config_save");
 		// Read back via direct parse check
 		char *raw = NULL;
@@ -339,9 +342,26 @@ static void test_bookmarks_and_agent(void)
 			&& (NULL != strstr(raw, "last_dir=/tmp/roms"))
 			&& (NULL != strstr(raw, "default_agent=claude"))
 			&& (NULL != strstr(raw, "model_claude=opus"))
-			&& (NULL != strstr(raw, "effort_claude=max")), "config file contents");
+			&& (NULL != strstr(raw, "effort_claude=max"))
+			&& (NULL != strstr(raw, "keep_game_running=1")), "config file contents");
 		free(raw);
-		(void)rcfg;
+
+		// And through config_load, which looks the file up in the user's configuration directory
+#ifdef PNES_WIN
+		_putenv_s("APPDATA", cfg_home);
+#else
+		setenv("XDG_CONFIG_HOME", cfg_home, 1);
+#endif
+		config_load(&rcfg);
+		check((0 == strcmp(rcfg.config_path, wcfg.config_path))
+			&& (0 == strcmp(rcfg.agent_model[AGENT_CLAUDE], "opus"))
+			&& (0 == strcmp(rcfg.agent_effort[AGENT_CLAUDE], "max"))
+			&& rcfg.keep_game_running,
+			"config_load reads the model, effort and keep_game_running");
+		wcfg.keep_game_running = false;
+		check(config_save(&wcfg), "config_save again");
+		config_load(&rcfg);
+		check(!rcfg.keep_game_running && (0 == strcmp(rcfg.last_dir, "/tmp/roms")), "keep_game_running is off again");
 	}
 
 	// Activity & Findings JSON polling + Save Result bundle export

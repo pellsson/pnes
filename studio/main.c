@@ -39,7 +39,9 @@ typedef enum ws_tab
 {
 	TAB_ACTIVITY = 0,
 	TAB_RESEARCH,
-	TAB_STATS
+	TAB_STATS,
+	TAB_PLAYGROUND,
+	TAB_COUNT
 }
 ws_tab_t;
 
@@ -89,8 +91,11 @@ typedef struct app_state
 	float prompt_scroll;
 	u64 prompt_key_ms;
 
+	// The game of the session: started in the play setup or with the workspace, gone with the session.
 	emu_view_t emu;
 	bool emu_active;
+	bool game_shown;
+	char game_err[256];
 
 	ws_tab_t tab;
 	bool confirm_new_session;
@@ -325,6 +330,61 @@ static void stop_emu(app_state_t *app)
 		emu_view_shutdown(&app->emu);
 		app->emu_active = false;
 	}
+	app->game_shown = false;
+}
+
+// Kept while it is of the selected ROM: the play setup and the Playground are the same console.
+static bool ensure_game(app_state_t *app, bool start_paused)
+{
+	if(app->emu_active && (0 == strcmp(app->emu.consoles[0].session.rom_id, app->rom_id)))
+	{
+		return true;
+	}
+
+	stop_emu(app);
+	session_dir = app->save_dir;
+	char err[160] = { 0 };
+	if(!emu_view_init_live(&app->emu, app->rom_path, true, NULL, -1, err, sizeof(err)))
+	{
+		snprintf(app->game_err, sizeof(app->game_err), "Emulator failed to load ROM: %s", err);
+		return false;
+	}
+	emu_view_set_fonts(&app->emu, app->tr.font_reg, app->tr.font_bold);
+	emu_view_init_textures(&app->emu);
+	app->emu_active = true;
+	app->game_err[0] = 0;
+	if(start_paused)
+	{
+		emu_view_pause(&app->emu);
+	}
+	return true;
+}
+
+static bool game_on_screen(const app_state_t *app)
+{
+	return app->emu_active && ((SCREEN_PLAY == app->screen) || ((SCREEN_WORKSPACE == app->screen) && (TAB_PLAYGROUND == app->tab)));
+}
+
+// Off screen the game is paused, and stays paused until space, unless it is to keep running.
+static void tick_game(app_state_t *app)
+{
+	const bool shown = game_on_screen(app);
+	if(app->emu_active && !shown)
+	{
+		if(app->cfg.keep_game_running)
+		{
+			emu_view_update(&app->emu, false, false);
+		}
+		else if(app->game_shown)
+		{
+			emu_view_pause(&app->emu);
+		}
+	}
+	if(shown && !app->game_shown)
+	{
+		bookmarks_load(&app->bookmarks, app->save_dir, app->rom_id);
+	}
+	app->game_shown = shown;
 }
 
 static bool start_workspace(app_state_t *app)
@@ -365,6 +425,7 @@ static bool start_workspace(app_state_t *app)
 	snprintf(env_media, sizeof(env_media), "PNES_TAS_MEDIA_DIR=%s", app->activity.data.media_dir);
 	const char *env_kv[] = {
 		env_stats, env_live, env_save, env_act, env_find, env_media,
+		"PNES_STUDIO_PLAYGROUND=1",
 		"CLAUDE_CODE_DISABLE_AUTO_MEMORY=1",
 		NULL
 	};
@@ -383,6 +444,9 @@ static bool start_workspace(app_state_t *app)
 	app->tab = TAB_RESEARCH;
 	app->confirm_new_session = false;
 	app->screen = SCREEN_WORKSPACE;
+
+	// Without a game the Playground says why: the session is still worth having.
+	ensure_game(app, !app->cfg.keep_game_running);
 	return true;
 }
 
@@ -919,6 +983,7 @@ static void screen_model(app_state_t *app)
 
 static void launch_mode(app_state_t *app, int idx)
 {
+	stop_emu(app);
 	app->workflow = (0 == idx) ? WORKFLOW_SEARCH : WORKFLOW_IMPROVE;
 	app->goal[0] = 0;
 	app->goal_len = 0;
@@ -1035,16 +1100,16 @@ static void screen_pick_rom(app_state_t *app)
 		make_rel_path(app->repo_root, app->rom_path, app->rom_rel, sizeof(app->rom_rel));
 		save_parent_as_last_dir(app, app->rom_path);
 		app->banner_err[0] = 0;
+		if(!session_rom_id(app->rom_path, app->rom_id))
+		{
+			snprintf(app->banner_err, sizeof(app->banner_err), "Unable to read ROM file: %.200s", app->rom_path);
+			return;
+		}
+		bookmarks_load(&app->bookmarks, app->save_dir, app->rom_id);
+		app->bm_cursor = 0;
+		app->bm_scroll = 0;
 		if(WORKFLOW_SEARCH == app->workflow)
 		{
-			if(!session_rom_id(app->rom_path, app->rom_id))
-			{
-				snprintf(app->banner_err, sizeof(app->banner_err), "Unable to read ROM file: %.200s", app->rom_path);
-				return;
-			}
-			bookmarks_load(&app->bookmarks, app->save_dir, app->rom_id);
-			app->bm_cursor = 0;
-			app->bm_scroll = 0;
 			app->screen = SCREEN_BOOKMARKS;
 		}
 		else
@@ -1110,17 +1175,11 @@ static void screen_pick_replay(app_state_t *app)
 
 static bool enter_play_mode(app_state_t *app)
 {
-	stop_emu(app);
-	session_dir = app->save_dir;
-	char err[256] = { 0 };
-	if(!emu_view_init_live(&app->emu, app->rom_path, true, NULL, -1, err, sizeof(err)))
+	if(!ensure_game(app, false))
 	{
-		snprintf(app->banner_err, sizeof(app->banner_err), "Emulator failed to load ROM: %s", err);
+		snprintf(app->banner_err, sizeof(app->banner_err), "%s", app->game_err);
 		return false;
 	}
-	emu_view_set_fonts(&app->emu, app->tr.font_reg, app->tr.font_bold);
-	emu_view_init_textures(&app->emu);
-	app->emu_active = true;
 	app->banner_err[0] = 0;
 	app->screen = SCREEN_PLAY;
 	return true;
@@ -1300,15 +1359,30 @@ static void screen_bookmarks(app_state_t *app)
 	tui_footer(hints, 5, app->tr.font_reg, app->tr.font_bold);
 }
 
-static void screen_play(app_state_t *app)
+typedef enum game_action
 {
-	const float w = (float)GetScreenWidth();
-	const float h = (float)GetScreenHeight();
-	const float side_w = (w * 0.31f > 356.0f) ? 356.0f : (w * 0.31f);
-	const Rectangle emu_r = { 0.0f, 0.0f, w - side_w, h };
-	const Rectangle side_r = { w - side_w, 0.0f, side_w, h };
+	GAME_NONE = 0,
+	GAME_DONE,
+	GAME_BACK
+}
+game_action_t;
 
-	emu_view_update(&app->emu, true, false);
+// The game and its side panel: the play setup before a session, the Playground tab during one.
+static game_action_t draw_game(app_state_t *app, Rectangle r, bool in_workspace, bool accept_input)
+{
+	const float side_w = ((r.width * 0.31f) > 356.0f) ? 356.0f : (r.width * 0.31f);
+	const float bottom = r.y + r.height;
+	const Rectangle emu_r = { r.x, r.y, r.width - side_w, r.height };
+	const Rectangle side_r = { r.x + r.width - side_w, r.y, side_w, r.height };
+	game_action_t act = GAME_NONE;
+
+	if(!accept_input)
+	{
+		while(GetCharPressed())
+		{
+		}
+	}
+	emu_view_update(&app->emu, accept_input, false);
 	if(app->emu.last_bookmark_id > 0)
 	{
 		bookmarks_load(&app->bookmarks, app->save_dir, app->rom_id);
@@ -1318,19 +1392,23 @@ static void screen_play(app_state_t *app)
 	emu_view_draw(&app->emu, emu_r, true);
 
 	DrawRectangleRec(side_r, TUI_BG);
-	DrawLine((int)side_r.x, 0, (int)side_r.x, (int)h, TUI_BORDER_HI);
+	DrawLine((int)side_r.x, (int)r.y, (int)side_r.x, (int)bottom, TUI_BORDER_HI);
 
-	float y = 16.0f;
+	float y = r.y + 16.0f;
 	const float px = side_r.x + 14.0f;
 	const float pw = side_r.width - 28.0f;
 
-	tui_badge(px, y, "PLAY SETUP", TUI_CYAN, TUI_BAR_BG, app->tr.font_bold);
+	tui_badge(px, y, in_workspace ? "PLAYGROUND" : "PLAY SETUP", in_workspace ? TUI_MAUVE : TUI_CYAN, TUI_BAR_BG, app->tr.font_bold);
 	DrawTextEx(app->tr.font_bold, path_basename(app->rom_path), (Vector2){ px + 102.0f, y + 3.0f }, 13.5f, 0.0f, TUI_TEXT);
-	y += 34.0f;
+	y += 28.0f;
 
-	const Rectangle ctrl_r = { px, y, pw, 244.0f };
-	tui_box(ctrl_r, "CONTROLS", "interpreter", TUI_BORDER, TUI_TEAL, TUI_PANEL, app->tr.font_bold);
-	static const char *const help[] = {
+	if(app->emu.paused)
+	{
+		DrawTextEx(app->tr.font_bold, "PAUSED: Space to resume", (Vector2){ px, y }, 13.0f, 0.0f, TUI_AMBER);
+	}
+	y += 24.0f;
+
+	static const char *const keys[] = {
 		"Arrows     D-pad",
 		"X / Z      A / B",
 		"S / A      Start / Select",
@@ -1339,23 +1417,39 @@ static void screen_play(app_state_t *app)
 		",  (comma) Rewind (Shift = 1 sec)",
 		"F (hold)   Fast forward",
 		"F1 - F10   Load (Shift+F1..10 Save)",
-		"B          Bookmark (Tab switches)",
+		"Ctrl+R     Reset (+Shift: power cycle)",
+		"B          Bookmark (Tab switches)"
+	};
+	static const char *const setup_keys[] = {
 		"F11        Done -> Set Search Goal",
 		"F12        Return to Bookmarks"
 	};
+	static const char *const tab_keys[] = {
+		"Alt+2      Chat: brief the AI"
+	};
+	const size_t num_keys = sizeof(keys) / sizeof(keys[0]);
+	const char *const *more = in_workspace ? tab_keys : setup_keys;
+	const size_t num_more = in_workspace ? (sizeof(tab_keys) / sizeof(tab_keys[0])) : (sizeof(setup_keys) / sizeof(setup_keys[0]));
+
+	const Rectangle ctrl_r = { px, y, pw, 30.0f + ((float)(num_keys + num_more) * 19.5f) };
+	tui_box(ctrl_r, "CONTROLS", "interpreter", TUI_BORDER, TUI_TEAL, TUI_PANEL, app->tr.font_bold);
 	float hy = y + 18.0f;
-	for(size_t i = 0; i < (sizeof(help) / sizeof(help[0])); ++i)
+	for(size_t i = 0; i < num_keys; ++i)
 	{
-		const bool is_hi = (i >= 8);
-		const Color col = (8 == i) ? TUI_AMBER : ((9 == i) ? TUI_GREEN : ((10 == i) ? TUI_CYAN : TUI_TEXT));
-		DrawTextEx(is_hi ? app->tr.font_bold : app->tr.font_reg, help[i], (Vector2){ px + 12.0f, hy }, 12.5f, 0.0f, col);
+		const bool is_hi = ((num_keys - 1) == i);
+		DrawTextEx(is_hi ? app->tr.font_bold : app->tr.font_reg, keys[i], (Vector2){ px + 12.0f, hy }, 12.5f, 0.0f, is_hi ? TUI_AMBER : TUI_TEXT);
+		hy += 19.5f;
+	}
+	for(size_t i = 0; i < num_more; ++i)
+	{
+		DrawTextEx(app->tr.font_bold, more[i], (Vector2){ px + 12.0f, hy }, 12.5f, 0.0f, ((0 == i) && !in_workspace) ? TUI_GREEN : TUI_CYAN);
 		hy += 19.5f;
 	}
 	y += ctrl_r.height + 16.0f;
 
 	char bm_cnt[32];
 	snprintf(bm_cnt, sizeof(bm_cnt), "%d saved", app->bookmarks.count);
-	const float list_h = (h - 108.0f) - y;
+	const float list_h = (bottom - (in_workspace ? 62.0f : 108.0f)) - y;
 	const Rectangle bm_r = { px, y, pw, (list_h > 64.0f) ? list_h : 64.0f };
 	tui_box(bm_r, "BOOKMARKS", bm_cnt, TUI_BORDER, TUI_AMBER, TUI_PANEL, app->tr.font_bold);
 
@@ -1376,7 +1470,7 @@ static void screen_play(app_state_t *app)
 			by += 17.0f;
 			if(bm->note[0] && (by < (bm_r.y + bm_r.height - 16.0f)))
 			{
-				char sub[220];
+				char sub[300];
 				snprintf(sub, sizeof(sub), "    %s", bm->note);
 				DrawTextEx(app->tr.font_reg, sub, (Vector2){ bm_r.x + 10.0f, by }, 12.0f, 0.0f, TUI_TEAL);
 				by += 17.0f;
@@ -1386,42 +1480,51 @@ static void screen_play(app_state_t *app)
 	}
 	EndScissorMode();
 
-	const bool can_act = !app->emu.naming;
-	const bool do_done = can_act && (IsKeyPressed(KEY_F11)
-		|| tui_action((Rectangle){ px, h - 94.0f, pw, 38.0f }, "F11", "Done -> Set Goal", app->tr.font_reg, app->tr.font_bold, TUI_GREEN, true, true));
-	const bool do_back = !do_done && can_act && (IsKeyPressed(KEY_F12)
-		|| tui_action((Rectangle){ px, h - 48.0f, pw, 32.0f }, "F12", "Return to Bookmarks", app->tr.font_reg, app->tr.font_bold, TUI_AMBER, false, true));
-
-	if(!can_act)
+	if(in_workspace)
 	{
-		tui_action((Rectangle){ px, h - 94.0f, pw, 38.0f }, "F11", "Done -> Set Goal", app->tr.font_reg, app->tr.font_bold, TUI_GREEN, false, false);
-		tui_action((Rectangle){ px, h - 48.0f, pw, 32.0f }, "F12", "Return to Bookmarks", app->tr.font_reg, app->tr.font_bold, TUI_AMBER, false, false);
+		const bool keep = app->cfg.keep_game_running;
+		if(tui_action((Rectangle){ px, bottom - 48.0f, pw, 34.0f }, NULL, keep ? "Keep running in background: ON" : "Keep running in background: OFF",
+			app->tr.font_reg, app->tr.font_bold, TUI_MAUVE, keep, accept_input))
+		{
+			app->cfg.keep_game_running = !keep;
+			config_save(&app->cfg);
+		}
+		return GAME_NONE;
 	}
 
-	if(do_done)
+	// A search is of bookmarks: there is no going on without one.
+	const bool can_act = accept_input && !app->emu.naming;
+	const bool has_bm = (app->bookmarks.count > 0);
+	if(tui_action((Rectangle){ px, bottom - 94.0f, pw, 38.0f }, "F11", has_bm ? "Done -> Set Goal" : "Done (needs a bookmark)",
+		app->tr.font_reg, app->tr.font_bold, TUI_GREEN, has_bm, can_act && has_bm) || (can_act && has_bm && IsKeyPressed(KEY_F11)))
 	{
-		stop_emu(app);
-		bookmarks_load(&app->bookmarks, app->save_dir, app->rom_id);
-		if(0 == app->bookmarks.count)
-		{
-			snprintf(app->banner_err, sizeof(app->banner_err),
-				"No bookmarks found for %.120s. Press B while playing to add at least one bookmark before searching.",
-				path_basename(app->rom_path));
-			app->screen = SCREEN_MODE;
-		}
-		else
-		{
-			enter_goal_screen(app);
-		}
+		act = GAME_DONE;
+	}
+	if(tui_action((Rectangle){ px, bottom - 48.0f, pw, 32.0f }, "F12", "Return to Bookmarks",
+		app->tr.font_reg, app->tr.font_bold, TUI_AMBER, false, can_act) || (can_act && IsKeyPressed(KEY_F12)))
+	{
+		act = (GAME_NONE == act) ? GAME_BACK : act;
+	}
+	return act;
+}
+
+static void screen_play(app_state_t *app)
+{
+	const Rectangle r = { 0.0f, 0.0f, (float)GetScreenWidth(), (float)GetScreenHeight() };
+	const game_action_t act = draw_game(app, r, false, true);
+	if(GAME_NONE == act)
+	{
 		return;
 	}
 
-	if(do_back)
+	bookmarks_load(&app->bookmarks, app->save_dir, app->rom_id);
+	if(GAME_DONE == act)
 	{
-		stop_emu(app);
-		bookmarks_load(&app->bookmarks, app->save_dir, app->rom_id);
+		enter_goal_screen(app);
+	}
+	else
+	{
 		app->screen = SCREEN_BOOKMARKS;
-		return;
 	}
 }
 
@@ -1753,6 +1856,7 @@ static void screen_confirm_launch(app_state_t *app)
 
 	if(do_no)
 	{
+		stop_emu(app);
 		app->banner_err[0] = 0;
 		app->goal[0] = 0;
 		app->goal_len = 0;
@@ -1771,6 +1875,51 @@ static void screen_confirm_launch(app_state_t *app)
 		{ "Up/Down/PgUp/PgDn", "Scroll Prompt" }
 	};
 	tui_footer(hints, 3, app->tr.font_reg, app->tr.font_bold);
+}
+
+typedef struct ws_tab_desc
+{
+	const char *label;
+	const char *hint;
+	char badge[48];
+	Color accent;
+	bool good; // a green badge
+}
+ws_tab_desc_t;
+
+// The width of a tab of the workspace bar. Drawn at x, and asked for a click, when `clicked` is given.
+static float ws_tab(const app_state_t *app, const ws_tab_desc_t *d, float x, bool hints, bool active, bool *clicked)
+{
+	const float bar_h = 30.0f;
+	const float label_w = MeasureTextEx(app->tr.font_bold, d->label, 13.5f, 0.0f).x;
+	const float hint_w = hints ? (MeasureTextEx(app->tr.font_reg, d->hint, 12.5f, 0.0f).x + 8.0f) : 0.0f;
+	const float badge_w = d->badge[0] ? (MeasureTextEx(app->tr.font_bold, d->badge, 13.0f, 0.0f).x + 22.0f) : 0.0f;
+	const float tw = 10.0f + label_w + 8.0f + hint_w + badge_w + 2.0f;
+
+	if(!clicked)
+	{
+		return tw;
+	}
+
+	const Rectangle tr = { x, 3.0f, tw, bar_h - 4.0f };
+	const bool hov = !app->confirm_new_session && CheckCollisionPointRec(GetMousePosition(), tr);
+	DrawRectangleRec(tr, active ? TUI_SEL_BG : (hov ? TUI_HOV_BG : TUI_BAR_BG));
+	if(active)
+	{
+		DrawRectangle((int)tr.x, (int)(bar_h - 2.0f), (int)tr.width, 2, d->accent);
+	}
+	DrawTextEx(app->tr.font_bold, d->label, (Vector2){ tr.x + 10.0f, tr.y + 6.0f }, 13.5f, 0.0f, active ? d->accent : TUI_MUTED);
+	if(hints)
+	{
+		DrawTextEx(app->tr.font_reg, d->hint, (Vector2){ tr.x + 18.0f + label_w, tr.y + 6.0f }, 12.5f, 0.0f, TUI_MUTED);
+	}
+	if(d->badge[0])
+	{
+		tui_badge(tr.x + 18.0f + label_w + hint_w, tr.y + 3.0f, d->badge,
+			d->good ? (Color){ 18, 62, 46, 255 } : TUI_PANEL, d->good ? TUI_GREEN : TUI_AMBER, app->tr.font_bold);
+	}
+	*clicked = hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+	return tw;
 }
 
 static void screen_workspace(app_state_t *app)
@@ -1818,90 +1967,55 @@ static void screen_workspace(app_state_t *app)
 	activity_view_poll(&app->activity);
 	stats_view_poll(&app->stats);
 
-	// Non-conflicting tab shortcuts: Alt+1 / Alt+2 / Alt+3
+	// Non-conflicting tab shortcuts: Alt+1 .. Alt+4
 	const bool alt = IsKeyDown(KEY_LEFT_ALT) || IsKeyDown(KEY_RIGHT_ALT);
 	bool switched_tab = false;
-	if(!app->confirm_new_session)
+	for(int i = 0; alt && !app->confirm_new_session && (i < TAB_COUNT); ++i)
 	{
-		if(alt && IsKeyPressed(KEY_ONE)) { app->tab = TAB_ACTIVITY; switched_tab = true; }
-		else if(alt && IsKeyPressed(KEY_TWO)) { app->tab = TAB_RESEARCH; switched_tab = true; }
-		else if(alt && IsKeyPressed(KEY_THREE)) { app->tab = TAB_STATS; switched_tab = true; }
+		if(IsKeyPressed(KEY_ONE + i))
+		{
+			app->tab = (ws_tab_t)i;
+			switched_tab = true;
+		}
 	}
 
-	// Top TUI tab bar: [Activity (Alt+1)] [TAS Research (Alt+2)] [Stats (Alt+3)]
+	ws_tab_desc_t tabs[TAB_COUNT] = {
+		{ "Activity", "(Alt+1)", "", TUI_AMBER, false },
+		{ "TAS Research", "(Alt+2)", "", TUI_CYAN, false },
+		{ "Stats", "(Alt+3)", "", TUI_GREEN, false },
+		{ "Playground", "(Alt+4)", "", TUI_MAUVE, false }
+	};
+	activity_data_badge(&app->activity.data, tabs[TAB_ACTIVITY].badge, sizeof(tabs[TAB_ACTIVITY].badge), &tabs[TAB_ACTIVITY].good);
+	if(tabs[TAB_ACTIVITY].good)
+	{
+		tabs[TAB_ACTIVITY].accent = TUI_GREEN;
+	}
+	stats_view_badge(&app->stats, tabs[TAB_STATS].badge, sizeof(tabs[TAB_STATS].badge), &tabs[TAB_STATS].good);
+	if(app->emu_active)
+	{
+		snprintf(tabs[TAB_PLAYGROUND].badge, sizeof(tabs[TAB_PLAYGROUND].badge), "%s", app->emu.paused ? "PAUSED" : "RUNNING");
+		tabs[TAB_PLAYGROUND].good = !app->emu.paused;
+	}
+
 	DrawRectangle(0, 0, (int)w, (int)bar_h, TUI_BAR_BG);
 	tui_hline(0.0f, bar_h, w, TUI_BORDER);
 	tui_badge(6.0f, 5.0f, "PNES", TUI_CYAN, TUI_BAR_BG, app->tr.font_bold);
 
+	// The shortcuts go first when the tabs would run into [New Session].
 	float tx = 62.0f;
-
-	// Tab 1: Activity (Alt+1)
+	float need = tx;
+	for(int i = 0; i < TAB_COUNT; ++i)
 	{
-		char badge[48];
-		bool done = false;
-		activity_data_badge(&app->activity.data, badge, sizeof(badge), &done);
-		const float tw = badge[0] ? 236.0f : 160.0f;
-		const Rectangle tr = { tx, 3.0f, tw, bar_h - 4.0f };
-		const bool active = (TAB_ACTIVITY == app->tab);
-		const bool hov = !app->confirm_new_session && CheckCollisionPointRec(GetMousePosition(), tr);
-		DrawRectangleRec(tr, active ? TUI_SEL_BG : (hov ? TUI_HOV_BG : TUI_BAR_BG));
-		if(active) DrawRectangle((int)tr.x, (int)(bar_h - 2.0f), (int)tr.width, 2, done ? TUI_GREEN : TUI_AMBER);
-		DrawTextEx(app->tr.font_bold, "Activity", (Vector2){ tr.x + 10.0f, tr.y + 6.0f }, 13.5f, 0.0f, active ? (done ? TUI_GREEN : TUI_AMBER) : TUI_MUTED);
-		DrawTextEx(app->tr.font_reg, "(Alt+1)", (Vector2){ tr.x + 82.0f, tr.y + 6.0f }, 12.5f, 0.0f, TUI_MUTED);
-		if(badge[0])
-		{
-			tui_badge(tr.x + 148.0f, tr.y + 3.0f, badge,
-				done ? (Color){ 18, 62, 46, 255 } : TUI_PANEL,
-				done ? TUI_GREEN : TUI_AMBER, app->tr.font_bold);
-		}
-		if(hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
-		{
-			app->tab = TAB_ACTIVITY;
-			switched_tab = true;
-		}
-		tx += tw + 6.0f;
+		need += ws_tab(app, tabs + i, 0.0f, true, false, NULL) + 6.0f;
 	}
-
-	// Tab 2: TAS Research (Alt+2)
+	const bool hints = (need <= (w - 140.0f));
+	for(int i = 0; i < TAB_COUNT; ++i)
 	{
-		const float tw = 192.0f;
-		const Rectangle tr = { tx, 3.0f, tw, bar_h - 4.0f };
-		const bool active = (TAB_RESEARCH == app->tab);
-		const bool hov = !app->confirm_new_session && CheckCollisionPointRec(GetMousePosition(), tr);
-		DrawRectangleRec(tr, active ? TUI_SEL_BG : (hov ? TUI_HOV_BG : TUI_BAR_BG));
-		if(active) DrawRectangle((int)tr.x, (int)(bar_h - 2.0f), (int)tr.width, 2, TUI_CYAN);
-		DrawTextEx(app->tr.font_bold, "TAS Research", (Vector2){ tr.x + 10.0f, tr.y + 6.0f }, 13.5f, 0.0f, active ? TUI_CYAN : TUI_MUTED);
-		DrawTextEx(app->tr.font_reg, "(Alt+2)", (Vector2){ tr.x + 118.0f, tr.y + 6.0f }, 12.5f, 0.0f, TUI_MUTED);
-		if(hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
+		bool clicked = false;
+		tx += ws_tab(app, tabs + i, tx, hints, (ws_tab_t)i == app->tab, &clicked) + 6.0f;
+		if(clicked)
 		{
-			app->tab = TAB_RESEARCH;
-			switched_tab = true;
-		}
-		tx += tw + 6.0f;
-	}
-
-	// Tab 3: Stats (Alt+3) + live frame badge
-	{
-		char badge[48];
-		bool running = false;
-		stats_view_badge(&app->stats, badge, sizeof(badge), &running);
-		const float tw = badge[0] ? 222.0f : 148.0f;
-		const Rectangle tr = { tx, 3.0f, tw, bar_h - 4.0f };
-		const bool active = (TAB_STATS == app->tab);
-		const bool hov = !app->confirm_new_session && CheckCollisionPointRec(GetMousePosition(), tr);
-		DrawRectangleRec(tr, active ? TUI_SEL_BG : (hov ? TUI_HOV_BG : TUI_BAR_BG));
-		if(active) DrawRectangle((int)tr.x, (int)(bar_h - 2.0f), (int)tr.width, 2, TUI_GREEN);
-		DrawTextEx(app->tr.font_bold, "Stats", (Vector2){ tr.x + 12.0f, tr.y + 6.0f }, 13.5f, 0.0f, active ? TUI_GREEN : TUI_MUTED);
-		DrawTextEx(app->tr.font_reg, "(Alt+3)", (Vector2){ tr.x + 62.0f, tr.y + 6.0f }, 12.5f, 0.0f, TUI_MUTED);
-		if(badge[0])
-		{
-			tui_badge(tr.x + 132.0f, tr.y + 3.0f, badge,
-				running ? (Color){ 18, 62, 46, 255 } : TUI_PANEL,
-				running ? TUI_GREEN : TUI_AMBER, app->tr.font_bold);
-		}
-		if(hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
-		{
-			app->tab = TAB_STATS;
+			app->tab = (ws_tab_t)i;
 			switched_tab = true;
 		}
 	}
@@ -1918,7 +2032,7 @@ static void screen_workspace(app_state_t *app)
 		char meta[256];
 		snprintf(meta, sizeof(meta), "%.48s  |  %.140s", app->agents[app->selected_agent].display_name, path_basename(app->rom_path));
 		const Vector2 sz = MeasureTextEx(app->tr.font_reg, meta, 13.0f, 0.0f);
-		if((w - 148.0f - sz.x) > (tx + 230.0f))
+		if((w - 148.0f - sz.x) > (tx + 12.0f))
 		{
 			DrawTextEx(app->tr.font_reg, meta, (Vector2){ w - 148.0f - sz.x, 8.0f }, 13.0f, 0.0f, TUI_MUTED);
 		}
@@ -1946,12 +2060,25 @@ static void screen_workspace(app_state_t *app)
 		}
 		term_renderer_draw(&app->tr, &app->term, body_r, !app->confirm_new_session, app->pty_alive, app->pty_exit_code);
 	}
-	else
+	else if(TAB_STATS == app->tab)
 	{
 		while(GetCharPressed())
 		{
 		}
 		stats_view_draw(&app->stats, body_r, app->tr.font_reg, app->tr.font_bold);
+	}
+	else if(app->emu_active)
+	{
+		draw_game(app, body_r, true, !switched_tab && !app->confirm_new_session);
+	}
+	else
+	{
+		while(GetCharPressed())
+		{
+		}
+		const Rectangle er = { body_r.x + 24.0f, body_r.y + 24.0f, body_r.width - 48.0f, 56.0f };
+		tui_box(er, "PLAYGROUND", NULL, TUI_RED, TUI_RED, TUI_PANEL, app->tr.font_bold);
+		DrawTextEx(app->tr.font_bold, app->game_err[0] ? app->game_err : "No game is loaded.", (Vector2){ er.x + 14.0f, er.y + 24.0f }, 13.5f, 0.0f, TUI_RED);
 	}
 
 	// Confirmation modal before killing the running session
@@ -1963,7 +2090,7 @@ static void screen_workspace(app_state_t *app)
 		tui_box(mr, "QUIT CURRENT SESSION?", "confirm", TUI_RED, TUI_RED, TUI_PANEL, app->tr.font_bold);
 
 		DrawTextEx(app->tr.font_bold, "Terminate the active AI session and start a new one?", (Vector2){ mr.x + 20.0f, mr.y + 30.0f }, 14.5f, 0.0f, TUI_BRIGHT);
-		DrawTextEx(app->tr.font_reg, "The running agent process in this terminal will be closed.", (Vector2){ mr.x + 20.0f, mr.y + 56.0f }, 13.5f, 0.0f, TUI_MUTED);
+		DrawTextEx(app->tr.font_reg, "The agent in this terminal and the Playground game will be closed.", (Vector2){ mr.x + 20.0f, mr.y + 56.0f }, 13.5f, 0.0f, TUI_MUTED);
 
 		const bool do_quit = IsKeyPressed(KEY_Y) || IsKeyPressed(KEY_ENTER)
 			|| tui_action((Rectangle){ mr.x + 20.0f, mr.y + mh - 52.0f, 236.0f, 36.0f }, "Y/Enter", "Quit Session", app->tr.font_reg, app->tr.font_bold, TUI_RED, true, true);
@@ -1974,6 +2101,7 @@ static void screen_workspace(app_state_t *app)
 		{
 			app->confirm_new_session = false;
 			stop_workspace(app);
+			stop_emu(app);
 			app->banner_err[0] = 0;
 			app->screen = SCREEN_MODE;
 			return;
@@ -2073,6 +2201,7 @@ int main(int argc, const char *argv[])
 		}
 		ClearBackground(TUI_BG);
 
+		tick_game(&app);
 		switch(app.screen)
 		{
 			case SCREEN_AGENT:			screen_agent(&app); break;

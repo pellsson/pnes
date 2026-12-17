@@ -26,6 +26,7 @@ LIVE_STATS_FILE = os.environ.get("PNES_TAS_LIVE_STATS", os.path.join(SAVE, "stud
 ACTIVITY_FILE = os.environ.get("PNES_TAS_ACTIVITY_FILE", os.path.join(SAVE, "studio-activity.json"))
 FINDINGS_FILE = os.environ.get("PNES_TAS_FINDINGS_FILE", os.path.join(SAVE, "studio-findings.json"))
 MEDIA_DIR = os.environ.get("PNES_TAS_MEDIA_DIR", os.path.join(SAVE, "studio-media"))
+STUDIO_PLAYGROUND = bool(os.environ.get("PNES_STUDIO_PLAYGROUND"))  # pnes-studio has the game in a tab of its own
 
 PROGRESS_KINDS = ("research", "searching", "progress", "dead_end", "verifying")
 FINDING_TYPES = ("input_sequence", "improvement", "glitch", "mechanic", "dead_end")
@@ -1125,6 +1126,7 @@ PLAY_KEYS = """Keys: arrows = d-pad, X = A, Z = B, S = Start, A = Select.
 Space pauses. While paused the buttons you press add up as the input of the next frame (shown as Next:), '.' runs that frame, Esc clears them.
 ',' goes back a frame, Shift+',' a second (hold to repeat). Hold F to fast forward.
 F1-F10 load a save state, Shift+F1-F10 save one (kept in save/).
+Ctrl+R resets, Ctrl+Shift+R powers off and on: with the next frame, as part of the movie.
 B bookmarks the frame: type a note, Enter. Bookmarks are what the TAS tools pick up (bookmark_list)."""
 
 
@@ -1136,6 +1138,9 @@ def t_play(a):
         raise ToolError("%s does not exist" % rom)
     args = [rom, "--gui", "--emu"]
     start = "power-on"
+    if STUDIO_PLAYGROUND and "branch" not in a and "frame" not in a:
+        return ("No window was opened: pnes-studio already has %s in its Playground tab (Alt+4). The user plays and bookmarks there, "
+                "at any time; bookmark_list shows what they added.\n%s" % (os.path.basename(rom), PLAY_KEYS))
     if "branch" in a or "frame" in a:
         if rom != S.rom:
             raise ToolError("branch and frame are of the loaded ROM")
@@ -1150,7 +1155,7 @@ def t_play(a):
     time.sleep(0.7)
     if proc.poll():
         raise ToolError("the window did not open%s" % (
-            ": a movie can only be played on from if it has one controller and no resets" if "--resume" in args else ""))
+            ": a movie can only be played on from if it has one controller" if "--resume" in args else ""))
     return "The pnes window is open on %s, from %s. It runs on its own: play, bookmark with B, then come back here.\n%s" % (os.path.basename(rom), start, PLAY_KEYS)
 
 

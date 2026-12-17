@@ -40,6 +40,7 @@ class Client:
                    PNES_TAS_ACTIVITY_FILE=os.path.join(data, "studio-activity.json"),
                    PNES_TAS_FINDINGS_FILE=os.path.join(data, "studio-findings.json"),
                    PNES_TAS_MEDIA_DIR=os.path.join(data, "studio-media"))
+        env.pop("PNES_STUDIO_PLAYGROUND", None)
         for k, v in (extra_env or {}).items():
             if v is None:
                 env.pop(k, None)
@@ -912,6 +913,8 @@ def test_bookmarks(data, tmp):
     if not m:
         return
     mark, frame, ram = int(m.group(1)), int(m.group(2)), list(bytes.fromhex(m.group(3)))
+    m2 = re.search(r"^reset bookmark (\d+) frame (\d+) ram ([0-9a-f]{4096})$", out, re.M)
+    check(m2 is not None, "a bookmark after a reset and a power cycle")
 
     c = Client(data, {"PNES_TAS_SAVE": save})
     check("no ROM loaded" in c.err("bookmark_list"), "bookmarks before load")
@@ -927,11 +930,29 @@ def test_bookmarks(data, tmp):
         check(frame_of(where) == (frame, False) and "(%d frames)" % frame in where, "the bookmark is the end of its branch: %s" % where)
         check(ram_bytes(c.call("read_ram", addr=0, n=2048)) == ram, "the engine is where the window was on the bookmarked frame")
         check(any(ram[0x700:0x710]) and len(set(ram)) > 40, "the game was doing something there")
+    if m2:
+        mark2, frame2, ram2 = int(m2.group(1)), int(m2.group(2)), list(bytes.fromhex(m2.group(3)))
+        b2 = re.search(r"#%d -> branch (\d+), frame %d  after a reset" % (mark2, frame2), text)
+        check(b2 is not None, "bookmark_import of a movie with a reset: %s" % text)
+        if b2:
+            where = c.call("branch_select", branch=int(b2.group(1)), frame=frame2)
+            check(frame_of(where) == (frame2, False), "the end of a branch with a reset and a power cycle: %s" % where)
+            check(ram_bytes(c.call("read_ram", addr=0, n=2048)) == ram2, "the engine resets and powers where the window did")
+            check(ram2 != ram and any(ram2[0x700:0x800]), "the game was started again there")
     played = c.call("play", branch=int(b.group(1)) if b else 0, frame=100)
-    check("from frame 100 of branch" in played and "Shift+F1-F10" in played, "play: %s" % played)
+    check("from frame 100 of branch" in played and "Shift+F1-F10" in played and "Ctrl+R" in played, "play: %s" % played)
     check("give an id, or all" in c.err("bookmark_delete"), "delete of nothing")
-    check("Deleted 1 bookmark." == c.call("bookmark_delete", id=mark) and "No bookmarks" in c.call("bookmark_list")
-          and not [f for f in os.listdir(save) if f.endswith(".fm2")], "bookmark_delete")
+    check("Deleted 1 bookmark." == c.call("bookmark_delete", id=mark), "bookmark_delete")
+    check("Deleted 1 bookmark." == c.call("bookmark_delete", all=True) and "No bookmarks" in c.call("bookmark_list")
+          and not [f for f in os.listdir(save) if f.endswith(".fm2")], "bookmark_delete of all")
+    c.close()
+
+    # In pnes-studio the game is a tab: no window of its own. A command that is not there says so, were one opened.
+    c = Client(data, {"PNES_TAS_SAVE": save, "PNES_STUDIO_PLAYGROUND": "1", "PNES_TAS_GUI": "no-such-pnes-window"})
+    c.call("load", rom=ROM)
+    played = c.call("play")
+    check("No window was opened" in played and "Playground" in played and "Ctrl+R" in played, "play in pnes-studio: %s" % played)
+    check("is missing" in c.err("play", frame=10), "play from a frame still opens a window")
     c.close()
 
 

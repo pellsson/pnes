@@ -10,6 +10,10 @@
 #define SESSION_CHUNK_BYTES		(10u << 20)
 #define SESSION_MAX_CHUNKS		1024
 
+// A frame's command, as the command column of an FM2 has it.
+#define SESSION_CMD_RESET		0x01
+#define SESSION_CMD_POWER		0x02
+
 typedef struct session_slot
 {
 	bool used;
@@ -19,6 +23,7 @@ typedef struct session_slot
 	u32 replay_frame;
 	pnes_snapshot_t *snap;
 	u8 *log;
+	u8 *cmd;
 }
 session_slot_t;
 
@@ -29,7 +34,9 @@ typedef struct session
 	bool can_rewind;
 	u32 frame;
 	u8 *log;
+	u8 *cmd;
 	u32 log_cap;
+	u8 pending_cmd;
 
 	// Snapshot i is the state at frame origin + i * SESSION_SNAP_INTERVAL.
 	u32 origin;
@@ -52,6 +59,9 @@ void session_free(session_t *s);
 bool session_rom_id(const char *rom_path, char out_hex[41]);
 
 void session_run_frame(session_t *s, u8 pad);
+
+// Reset or power cycle with the next frame that runs: part of the movie, as an input is. 0 takes it back.
+void session_command(session_t *s, u8 cmd);
 
 bool session_rewind(session_t *s, u32 frame);
 

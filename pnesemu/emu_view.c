@@ -491,7 +491,7 @@ bool emu_view_init_live(emu_view_t *v, const char *rom, bool emulate, const char
 
 	if(resume_path && !session_resume(&c->session, resume_path, resume_at))
 	{
-		set_err(err, err_size, "Unable to resume from %s (a movie of this ROM, one controller, no resets)", resume_path);
+		set_err(err, err_size, "Unable to resume from %s (a movie of this ROM, one controller)", resume_path);
 		emu_view_shutdown(v);
 		return false;
 	}
@@ -761,6 +761,12 @@ bool emu_view_restart_replay(emu_view_t *v)
 	return true;
 }
 
+void emu_view_pause(emu_view_t *v)
+{
+	v->paused = true;
+	v->lock = (input_lock_t){ 0 };
+}
+
 void emu_view_update(emu_view_t *v, bool accept_input, bool own_sleep)
 {
 	const u64 now = ev_get_ms();
@@ -859,6 +865,20 @@ void emu_view_update(emu_view_t *v, bool accept_input, bool own_sleep)
 			v->lock = (input_lock_t){ 0 };
 		}
 
+		if((IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL)) && IsKeyPressed(KEY_R))
+		{
+			if(v->live)
+			{
+				session_command(&v->consoles[0].session, shift ? SESSION_CMD_POWER : SESSION_CMD_RESET);
+				snprintf(v->message, sizeof(v->message), "%s%s", shift ? "Power off, power on" : "Reset", v->paused ? ": with the next frame" : "");
+			}
+			else
+			{
+				snprintf(v->message, sizeof(v->message), "No reset in a movie");
+			}
+			v->message_until = now + 2000;
+		}
+
 		for(int slot = 1; slot <= SESSION_SLOTS; ++slot)
 		{
 			if(!IsKeyPressed(KEY_F1 + slot - 1))
@@ -906,6 +926,11 @@ void emu_view_update(emu_view_t *v, bool accept_input, bool own_sleep)
 				if(IsKeyPressed(KEY_ESCAPE))
 				{
 					input_lock_clear(&v->lock, held);
+					if(v->consoles[0].session.pending_cmd)
+					{
+						session_command(&v->consoles[0].session, 0);
+						v->message_until = 0;
+					}
 				}
 			}
 			do_step = key_repeats(KEY_PERIOD, now, &v->step_next);
@@ -1075,8 +1100,13 @@ void emu_view_draw(emu_view_t *v, Rectangle viewport, bool show_hud)
 
 			if(v->live && v->paused)
 			{
+				const u8 cmd = c->session.pending_cmd;
 				memcpy(input_text, "Next: ", 6);
 				pnes_recording_buttons(input_text + 6, v->lock.locked);
+				if(cmd)
+				{
+					memcpy(input_text + 14, (cmd & SESSION_CMD_POWER) ? " +POWER" : " +RESET", 8);
+				}
 			}
 			else
 			{

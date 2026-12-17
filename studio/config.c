@@ -105,6 +105,10 @@ void config_load(studio_config_t *cfg)
 		{
 			snprintf(cfg->agent_effort[2], sizeof(cfg->agent_effort[2]), "%s", val);
 		}
+		else if(0 == strcmp(line, "keep_game_running"))
+		{
+			cfg->keep_game_running = (0 != atoi(val));
+		}
 	}
 	fclose(fp);
 }
@@ -136,11 +140,13 @@ bool config_save(const studio_config_t *cfg)
 		"model_agy=%s\n"
 		"effort_agy=%s\n"
 		"model_codex=%s\n"
-		"effort_codex=%s\n",
+		"effort_codex=%s\n"
+		"keep_game_running=%d\n",
 		cfg->last_dir, cfg->default_agent,
 		cfg->agent_model[0], cfg->agent_effort[0],
 		cfg->agent_model[1], cfg->agent_effort[1],
-		cfg->agent_model[2], cfg->agent_effort[2]);
+		cfg->agent_model[2], cfg->agent_effort[2],
+		cfg->keep_game_running ? 1 : 0);
 	if((n <= 0) || ((size_t)n >= sizeof(buf)))
 	{
 		return false;

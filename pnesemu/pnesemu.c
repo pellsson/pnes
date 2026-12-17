@@ -121,10 +121,53 @@ static bool test_same(const char *what, const pnes_snapshot_t *want, u32 want_la
 	return ok;
 }
 
+// The memory, the picture and the CPU: what a game can tell a power cycle from a cold boot by.
+static bool test_cold(const char *what, const pnes_snapshot_t *want, u32 want_lag)
+{
+	const pnes_state_t *w = (const pnes_state_t *)(const void *)want->data;
+	const bool mem = (0 == memcmp(pnes->ram, w->ram, sizeof(pnes->ram))) && (0 == memcmp(pnes->ex_ram, w->ex_ram, sizeof(pnes->ex_ram)))
+		&& (0 == memcmp(pnes->chr_ram, w->chr_ram, sizeof(pnes->chr_ram))) && (0 == memcmp(&pnes->ppu, &w->ppu, sizeof(pnes->ppu)));
+	const bool cpu = (pnes->pc == w->pc) && (pnes->a == w->a) && (pnes->x == w->x) && (pnes->y == w->y) && (pnes->sp == w->sp);
+	const bool ok = mem && cpu && (pnes->lag_frames == want_lag);
+	printf("%s: %s\n", ok ? "ok  " : "FAIL", what);
+	return ok;
+}
+
+// A save state file as it was before commands were kept: version 1, the inputs last.
+static bool test_old_slot(const char *dir, const session_t *se, int slot, u32 frames)
+{
+	char path[600];
+	snprintf(path, sizeof(path), "%s/%s-%d.pnessave", dir, se->rom_id, slot);
+
+	FILE *fp = fopen(path, "rb");
+	if(!fp)
+	{
+		return false;
+	}
+	fseek(fp, 0, SEEK_END);
+	const long size = ftell(fp);
+	fseek(fp, 0, SEEK_SET);
+	u8 *data = ((size > 12) && ((u32)size > frames)) ? malloc((size_t)size) : NULL;
+	bool ok = data && (1 == fread(data, (size_t)size, 1, fp));
+	fclose(fp);
+
+	const u32 one = 1;
+	if(ok)
+	{
+		memcpy(data + 8, &one, sizeof(one));
+		ok = (NULL != (fp = fopen(path, "wb")));
+		ok = ok && (1 == fwrite(data, (size_t)size - frames, 1, fp));
+		ok = (!fp || (0 == fclose(fp))) && ok;
+	}
+	free(data);
+	return ok;
+}
+
 static int run_session_test(const char *rom, const char *dir)
 {
 	static session_t se, again;
 	const u32 mark = 463, end = 600;
+	const u32 reset_end = mark + 60, idle = 120;
 	bool ok = true;
 
 	session_dir = dir;
@@ -205,6 +248,90 @@ static int run_session_test(const char *rom, const char *dir)
 	}
 	printf("\n");
 
+	//
+	// Reset and power: commands of the movie, as an input is.
+	//
+	pnes_snapshot_t *plain = pnes_snapshot_create();
+	pnes_snapshot_t *ref_reset = pnes_snapshot_create();
+	pnes_snapshot_t *ref_power = pnes_snapshot_create();
+
+	for(u32 f = mark; f < reset_end; ++f)
+	{
+		session_run_frame(&se, test_pad(f));
+	}
+	pnes_snapshot_save(plain);
+
+	ok = session_rewind(&se, mark) && ok;
+	session_command(&se, SESSION_CMD_POWER);
+	session_command(&se, SESSION_CMD_RESET);
+	for(u32 f = mark; f < reset_end; ++f)
+	{
+		session_run_frame(&se, test_pad(f));
+	}
+	pnes_snapshot_save(ref_reset);
+	const u32 ref_reset_lag = pnes->lag_frames;
+	const pnes_state_t *pl = (const pnes_state_t *)(const void *)plain->data;
+	const bool reset_ok = (SESSION_CMD_RESET == se.cmd[mark]) && (0 == se.cmd[mark + 1]) && (0 == se.pending_cmd)
+		&& (0 != memcmp(pnes->ram, pl->ram, sizeof(pnes->ram)));
+	printf("%s: a reset is in the movie, and the game is elsewhere for it\n", reset_ok ? "ok  " : "FAIL");
+	ok = ok && reset_ok;
+
+	// From the snapshot of the frame of the reset: it is run again on the way.
+	ok = session_rewind(&se, mark + 7) && ok;
+	for(u32 f = mark + 7; f < reset_end; ++f)
+	{
+		session_run_frame(&se, test_pad(f));
+	}
+	ok = test_same("rewind to after a reset, from before it", ref_reset, ref_reset_lag, reset_end, &se) && ok;
+
+	ok = session_save_slot(&se, 3) && ok;
+	for(u32 f = 0; f < 50; ++f)
+	{
+		session_run_frame(&se, 0x80);
+	}
+	session_command(&se, SESSION_CMD_RESET);
+	ok = session_load_slot(&se, 3) && (0 == se.pending_cmd) && test_same("save state after a reset", ref_reset, ref_reset_lag, reset_end, &se) && ok;
+
+	session_command(&se, SESSION_CMD_POWER);
+	for(u32 f = 0; f < idle; ++f)
+	{
+		session_run_frame(&se, 0);
+	}
+	pnes_snapshot_save(ref_power);
+	const u32 ref_power_lag = pnes->lag_frames;
+	ok = (SESSION_CMD_POWER == se.cmd[reset_end]) && ok;
+
+	const int id2 = session_bookmark(&se, "after a reset and a power cycle");
+	ok = (id2 > id) && ok;
+	printf("reset bookmark %d frame %u ram ", id2, se.frame);
+	for(u32 i = 0; i < 0x800; ++i)
+	{
+		printf("%02x", pnes->ram[i]);
+	}
+	printf("\n");
+
+	// The cold boot the session began at, and the same frames after it. The session is not told.
+	ok = pnes_snapshot_load(se.power_on) && ok;
+	pnes->lag_frames = se.power_on_lag;
+	for(u32 f = 0; f < idle; ++f)
+	{
+		pnes_set_input(0, 0);
+		if(emulate)
+		{
+			pnes_emu_run_frame();
+		}
+		else
+		{
+			pnes_jit_run_frame();
+		}
+	}
+	ok = test_cold("a power cycle is a cold boot", ref_power, ref_power_lag) && ok;
+	free(plain);
+
+	const bool old_ok = test_old_slot(dir, &se, 1, mark);
+	printf("%s: save state file made version 1\n", old_ok ? "ok  " : "FAIL");
+	ok = ok && old_ok;
+
 	pnes_power_on();
 	pnes->lag_frames = 0;
 	if(!session_init(&again, true, emulate))
@@ -221,7 +348,22 @@ static int run_session_test(const char *rom, const char *dir)
 	memset(again.slots[0].snap->data, 0xEE, again.slots[0].snap->size);
 	ok = session_load_slot(&again, 1) && test_same("save state rebuilt from its inputs", ref, ref_lag, mark, &again) && ok;
 
+	ok = session_load_slot(&again, 3) && test_same("save state file with a reset", ref_reset, ref_reset_lag, reset_end, &again) && ok;
+	again.slots[2].stale = true;
+	memset(again.slots[2].snap->data, 0xEE, again.slots[2].snap->size);
+	ok = session_load_slot(&again, 3) && test_same("save state with a reset rebuilt from its inputs", ref_reset, ref_reset_lag, reset_end, &again) && ok;
+
+	// Played on from: the movie of the second bookmark, with its reset and its power cycle.
+	session_free(&again);
+	pnes_power_on();
+	pnes->lag_frames = 0;
+	snprintf(movie, sizeof(movie), "%s/%s-bm-%d.fm2", dir, se.rom_id, id2);
+	ok = session_init(&again, true, emulate) && session_resume(&again, movie, -1)
+		&& test_same("a movie with a reset and a power cycle, played on from", ref_power, ref_power_lag, reset_end + idle, &again) && ok;
+
 	free(ref);
+	free(ref_reset);
+	free(ref_power);
 	session_free(&se);
 	session_free(&again);
 

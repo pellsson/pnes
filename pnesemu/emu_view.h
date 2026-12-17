@@ -116,6 +116,9 @@ void emu_view_init_textures(emu_view_t *v);
 bool emu_view_seek_replay(emu_view_t *v, u32 start_frame);
 bool emu_view_restart_replay(emu_view_t *v);
 
+// Pause, as space does: nothing runs until space or a frame step.
+void emu_view_pause(emu_view_t *v);
+
 // Step input + emulation for one host frame. Set own_sleep=true for standalone pnesemu loop.
 void emu_view_update(emu_view_t *v, bool accept_input, bool own_sleep);
 
