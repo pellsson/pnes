@@ -40,7 +40,8 @@ typedef struct activity_data
 	char dir[1088];			// the session's directory: all of this is in it
 	char activity_path[1088];
 	char findings_path[1088];
-	char media_dir[1088];
+	char media_dir[1088];	// the pictures of the activity
+	char findings_dir[1088];	// the findings, with their movies and pictures, and the report
 
 	u64 last_poll_ms;
 	u64 activity_mtime;
@@ -53,6 +54,10 @@ typedef struct activity_data
 	char findings_time[32];
 	char findings_rom[256];
 	char findings_summary[1024];
+	char movie[1024];		// the whole movie the run made, and the one it was made from: empty where there is none
+	char original[1024];
+	int movie_frames;
+	int original_frames;
 	finding_item_t findings[ACTIVITY_MAX_FINDINGS];
 	int num_findings;
 }

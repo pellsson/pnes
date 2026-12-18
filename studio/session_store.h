@@ -11,6 +11,13 @@
 // are made, and where the Playground was when the session was closed. Everything else is written by the agent's
 // MCP server as the session runs (activity, findings, the report, media, stats, and the agent CLI's own id for
 // the conversation), so nothing has to be copied to keep a session or to open one.
+//
+// What is where in it. Next to session.json there is only what the MCP server keeps to carry on from.
+#define SESSION_FINDINGS	"findings"		// what the run found: the report, the findings with their movies and pictures, what the agent exported
+#define SESSION_BOOKMARKS	"bookmarks"		// the game's save states: the bookmarks, and the slots
+#define SESSION_LOGS		"logs"			// what was said and done: the chat, the activity, the statistics
+#define SESSION_ACTIVITY	"logs/activity"	// the pictures of the activity
+#define SESSION_TEMP		"temp"			// what is of use only while the session is open: where the Playground was, how far a search is
 typedef struct studio_session
 {
 	char id[128];			// the directory's name: the session's name, or its ROM without one, numbered if taken
@@ -38,10 +45,16 @@ studio_session_t;
 // Where sessions are kept: session/ where the configuration is. The one place that decides it.
 void studio_sessions_root(const char *config_dir, char *out, size_t out_size);
 
+// <dir>/<sub>/<name> for one of the directories above, and the directory itself without a name.
+void studio_session_path(const char *dir, const char *sub, const char *name, char *out, size_t out_size);
+// Makes the directories above: a session that is opened has them, whatever was done to it since.
+bool studio_session_make_dirs(const char *dir);
+
 // Makes the directory and its session.json. Everything but id, dir, created and updated is the caller's to set.
 bool studio_session_create(const char *root, studio_session_t *s);
 // Writes session.json, with `updated` set to now.
 bool studio_session_save(studio_session_t *s);
+// A session of before its directory had directories of its own is put in order as it is loaded: once.
 bool studio_session_load(const char *dir, studio_session_t *out);
 // Every session there is, most recently used first. Returns how many, in *out, which is the caller's to free
 // (NULL when there are none).

@@ -8,8 +8,12 @@
 #include <time.h>
 
 #define SESSION_FILE	"session.json"
+#define SESSION_VERSION	2						// 1: everything was in the one directory
 #define AGENT_FILE		"studio-agent.json"		// mcp/server.py writes it
-#define FINDINGS_FILE	"studio-findings.json"
+#define FINDINGS_FILE	"findings.json"
+
+// What a workflow is called in session.json, by studio_workflow_t.
+static const char *const workflow_ids[] = { "search", "improve", "playground" };
 
 void studio_sessions_root(const char *config_dir, char *out, size_t out_size)
 {
@@ -19,6 +23,31 @@ void studio_sessions_root(const char *config_dir, char *out, size_t out_size)
 static void session_path(const studio_session_t *s, const char *name, char *out, size_t out_size)
 {
 	snprintf(out, out_size, "%s/%s", s->dir, name);
+}
+
+void studio_session_path(const char *dir, const char *sub, const char *name, char *out, size_t out_size)
+{
+	if(name && *name)
+	{
+		snprintf(out, out_size, "%s/%s/%s", dir, sub, name);
+	}
+	else
+	{
+		snprintf(out, out_size, "%s/%s", dir, sub);
+	}
+}
+
+bool studio_session_make_dirs(const char *dir)
+{
+	static const char *const subs[] = { SESSION_FINDINGS, SESSION_BOOKMARKS, SESSION_LOGS, SESSION_ACTIVITY, SESSION_TEMP };
+	bool ok = (0 != dir[0]);
+	for(size_t i = 0; ok && (i < (sizeof(subs) / sizeof(subs[0]))); ++i)
+	{
+		char path[1700];
+		studio_session_path(dir, subs[i], NULL, path, sizeof(path));
+		ok = plat_mkdir_p(path) && ok;
+	}
+	return ok;
 }
 
 static void stamp_now(char *out, size_t out_size, const char *fmt)
@@ -60,14 +89,12 @@ static void put_str(char *buf, size_t cap, size_t *len, const char *key, const c
 	*len = n;
 }
 
-bool studio_session_save(studio_session_t *s)
+static bool write_session(const studio_session_t *s)
 {
-	stamp_now(s->updated, sizeof(s->updated), "%Y-%m-%d %H:%M:%S");
-
 	// Every string could be all escapes, so twice its size, and the name and the goal are last: text someone
 	// typed is what could hold what looks like a key.
 	static char buf[16384];
-	size_t len = (size_t)snprintf(buf, sizeof(buf), "{\n\t\"version\": 1,\n");
+	size_t len = (size_t)snprintf(buf, sizeof(buf), "{\n\t\"version\": %d,\n", SESSION_VERSION);
 	put_str(buf, sizeof(buf), &len, "id", s->id, false);
 	put_str(buf, sizeof(buf), &len, "created", s->created, false);
 	put_str(buf, sizeof(buf), &len, "updated", s->updated, false);
@@ -76,7 +103,7 @@ bool studio_session_save(studio_session_t *s)
 	put_str(buf, sizeof(buf), &len, "effort", s->effort, false);
 	put_str(buf, sizeof(buf), &len, "effort_name", s->effort_name, false);
 	put_str(buf, sizeof(buf), &len, "state", s->setup ? "setup" : "started", false);
-	put_str(buf, sizeof(buf), &len, "workflow", (WORKFLOW_IMPROVE == s->workflow) ? "improve" : "search", false);
+	put_str(buf, sizeof(buf), &len, "workflow", workflow_ids[s->workflow], false);
 	put_str(buf, sizeof(buf), &len, "native_id", s->native_id, false);
 	put_str(buf, sizeof(buf), &len, "rom_id", s->rom_id, false);
 	put_str(buf, sizeof(buf), &len, "rom_path", s->rom_path, false);
@@ -90,6 +117,109 @@ bool studio_session_save(studio_session_t *s)
 	char path[1400];
 	session_path(s, SESSION_FILE, path, sizeof(path));
 	return plat_write_file_atomic(path, buf, len);
+}
+
+bool studio_session_save(studio_session_t *s)
+{
+	stamp_now(s->updated, sizeof(s->updated), "%Y-%m-%d %H:%M:%S");
+	return write_session(s);
+}
+
+static bool starts_with(const char *s, const char *with)
+{
+	return 0 == strncmp(s, with, strlen(with));
+}
+
+static bool ends_with(const char *s, const char *with)
+{
+	const size_t n = strlen(s), w = strlen(with);
+	return (n >= w) && (0 == strcmp(s + n - w, with));
+}
+
+// To <dir>/<sub>/<as>. A file that cannot be moved stays where it was: nothing is lost by that.
+static void move_to(const char *dir, const char *from, const char *sub, const char *as)
+{
+	char src[1700], dst[1700];
+	snprintf(src, sizeof(src), "%s/%s", dir, from);
+	studio_session_path(dir, sub, as, dst, sizeof(dst));
+	plat_move_file(src, dst);
+}
+
+// A session of before its directory had directories of its own: everything was in the one. What is known by
+// its name goes where it now belongs. Anything else stays where it is.
+static void tidy_flat(const char *dir)
+{
+	enum { MAX_ENTRIES = 4096 };
+	static const struct
+	{
+		const char *name;
+		const char *sub;
+		const char *as;
+	}
+	known[] = {
+		{ "studio-activity.json", SESSION_LOGS, "activity.json" },
+		{ "studio-stats.json", SESSION_LOGS, "stats.json" },
+		{ "studio-live.json", SESSION_TEMP, "live.json" },
+		{ "studio-findings.json", SESSION_FINDINGS, FINDINGS_FILE },
+		{ "report.md", SESSION_FINDINGS, "report.md" },
+		{ "playground.pnessave", SESSION_TEMP, "playground.pnessave" }
+	};
+	plat_dirent_t *entries = malloc(MAX_ENTRIES * sizeof(*entries));
+	char media[1700], from[300];
+
+	if(!entries || !studio_session_make_dirs(dir))
+	{
+		free(entries);
+		return;
+	}
+
+	// The movies and pictures of the findings were with the pictures of the activity.
+	snprintf(media, sizeof(media), "%s/studio-media", dir);
+	int n = plat_list_dir(media, entries, MAX_ENTRIES);
+	for(int i = 0; i < n; ++i)
+	{
+		if(!entries[i].is_dir)
+		{
+			snprintf(from, sizeof(from), "studio-media/%s", entries[i].name);
+			move_to(dir, from, starts_with(entries[i].name, "finding-") ? SESSION_FINDINGS : SESSION_ACTIVITY, entries[i].name);
+		}
+	}
+	if(0 == plat_list_dir(media, entries, MAX_ENTRIES))
+	{
+		plat_rmdir_rf(media);
+	}
+
+	n = plat_list_dir(dir, entries, MAX_ENTRIES);
+	for(int i = 0; i < n; ++i)
+	{
+		const char *name = entries[i].name;
+		bool is_known = false;
+		for(size_t k = 0; !entries[i].is_dir && (k < (sizeof(known) / sizeof(known[0]))); ++k)
+		{
+			if(0 == strcmp(name, known[k].name))
+			{
+				move_to(dir, name, known[k].sub, known[k].as);
+				is_known = true;
+			}
+		}
+		if(entries[i].is_dir || is_known)
+		{
+			continue;
+		}
+		if(starts_with(name, "studio-chat-"))
+		{
+			move_to(dir, name, SESSION_LOGS, name + strlen("studio-"));
+		}
+		else if(ends_with(name, ".pnessave"))
+		{
+			move_to(dir, name, SESSION_BOOKMARKS, name);
+		}
+		else if(ends_with(name, ".fm2") && (starts_with(name, "gui-branch") || starts_with(name, "play-branch")))
+		{
+			move_to(dir, name, SESSION_TEMP, name);
+		}
+	}
+	free(entries);
 }
 
 bool studio_session_create(const char *root, studio_session_t *s)
@@ -129,7 +259,7 @@ bool studio_session_create(const char *root, studio_session_t *s)
 		snprintf(s->dir, sizeof(s->dir), "%.1100s/%s", root, s->id);
 		if(!plat_dir_exists(s->dir) && !plat_file_exists(s->dir))
 		{
-			return plat_mkdir_p(s->dir) && studio_session_save(s);
+			return studio_session_make_dirs(s->dir) && studio_session_save(s);
 		}
 	}
 	return false;
@@ -150,6 +280,8 @@ bool studio_session_load(const char *dir, studio_session_t *out)
 	snprintf(out->dir, sizeof(out->dir), "%s", dir);
 
 	char workflow[16] = { 0 }, state[16] = { 0 };
+	s64 version = 1;
+	jfind_int_in(buf, end, "version", &version);
 	const bool ok = jfind_str_in(buf, end, "id", out->id, sizeof(out->id))
 		&& jfind_str_in(buf, end, "agent", out->agent, sizeof(out->agent))
 		&& jfind_str_in(buf, end, "rom_path", out->rom_path, sizeof(out->rom_path));
@@ -169,9 +301,22 @@ bool studio_session_load(const char *dir, studio_session_t *out)
 	jfind_str_in(buf, end, "goal", out->goal, sizeof(out->goal));
 	free(buf);
 
-	out->workflow = (0 == strcmp(workflow, "improve")) ? WORKFLOW_IMPROVE : WORKFLOW_SEARCH;
+	out->workflow = WORKFLOW_SEARCH;
+	for(int i = 0; i < (int)(sizeof(workflow_ids) / sizeof(workflow_ids[0])); ++i)
+	{
+		if(0 == strcmp(workflow, workflow_ids[i]))
+		{
+			out->workflow = (studio_workflow_t)i;
+		}
+	}
 	out->setup = (0 == strcmp(state, "setup"));
-	session_path(out, FINDINGS_FILE, path, sizeof(path));
+	if(ok && (version < SESSION_VERSION))
+	{
+		// Written as it was but for its version: putting it in order is not using it.
+		tidy_flat(dir);
+		write_session(out);
+	}
+	studio_session_path(dir, SESSION_FINDINGS, FINDINGS_FILE, path, sizeof(path));
 	out->has_findings = plat_file_exists(path);
 	return ok;
 }

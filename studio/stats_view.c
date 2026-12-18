@@ -1,5 +1,6 @@
 #include "stats_view.h"
 #include "plat.h"
+#include "session_store.h"
 #include "ui.h"
 
 #include <stdio.h>
@@ -109,8 +110,8 @@ static void parse_history(stats_view_t *sv, const char *json)
 void stats_view_init(stats_view_t *sv, const char *save_dir)
 {
 	memset(sv, 0, sizeof(*sv));
-	snprintf(sv->stats_path, sizeof(sv->stats_path), "%s/studio-stats.json", save_dir);
-	snprintf(sv->live_path, sizeof(sv->live_path), "%s/studio-live.json", save_dir);
+	studio_session_path(save_dir, SESSION_LOGS, "stats.json", sv->stats_path, sizeof(sv->stats_path));
+	studio_session_path(save_dir, SESSION_TEMP, "live.json", sv->live_path, sizeof(sv->live_path));
 	sv->opened_at = (double)time(NULL);
 }
 

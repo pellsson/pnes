@@ -11,6 +11,7 @@
 #define SAVE_MAX_SNAP		(64u << 20)
 #define SAVE_MAX_TEXT		4096u
 #define SAVE_CMD_MASK		0x03
+#define SAVE_ONE_PAD		3			// the version of a state with one controller
 
 static u32 get_u32(const u8 *p)
 {
@@ -99,6 +100,7 @@ void pnes_savestate_free(pnes_savestate_t *st)
 	{
 		free(st->snap);
 		free(st->log);
+		free(st->log2);
 		free(st->cmd);
 		free(st);
 	}
@@ -116,11 +118,13 @@ pnes_savestate_t *pnes_savestate_read(const char *path)
 		const size_t frames = st->frame ? st->frame : 1;
 		st->snap = malloc(st->snap_size);
 		st->log = calloc(frames, 1);
+		st->log2 = calloc(frames, 1);
 		st->cmd = calloc(frames, 1);
-		ok = st->snap && st->log && st->cmd
+		ok = st->snap && st->log && st->log2 && st->cmd
 			&& (1 == fread(st->snap, st->snap_size, 1, fp))
 			&& ((0 == st->frame) || (1 == fread(st->log, st->frame, 1, fp)))
-			&& ((0 == st->frame) || (1 == st->version) || (1 == fread(st->cmd, st->frame, 1, fp)));
+			&& ((0 == st->frame) || (1 == st->version) || (1 == fread(st->cmd, st->frame, 1, fp)))
+			&& ((0 == st->frame) || (st->version <= SAVE_ONE_PAD) || (1 == fread(st->log2, st->frame, 1, fp)));
 
 		for(u32 f = 0; ok && (f < st->frame); ++f)
 		{
@@ -139,8 +143,21 @@ pnes_savestate_t *pnes_savestate_read(const char *path)
 	return st;
 }
 
+static bool any_input(const u8 *log, u32 frames)
+{
+	for(u32 f = 0; log && (f < frames); ++f)
+	{
+		if(log[f])
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
 bool pnes_savestate_write(const char *path, const pnes_savestate_t *st)
 {
+	const bool two_pads = any_input(st->log2, st->frame);
 	const u32 title_len = (u32)strlen(st->title);
 	const u32 note_len = (u32)strlen(st->note);
 	const u64 saved_at = st->saved_at ? st->saved_at : (u64)time(NULL);
@@ -154,7 +171,7 @@ bool pnes_savestate_write(const char *path, const pnes_savestate_t *st)
 	}
 
 	memcpy(head, SAVE_MAGIC, 8);
-	put_u32(head + 8, PNES_SAVESTATE_VERSION);
+	put_u32(head + 8, two_pads ? PNES_SAVESTATE_VERSION : SAVE_ONE_PAD);
 	put_u32(head + 12, st->frame);
 	put_u32(head + 16, st->lag);
 	put_u32(head + 20, st->snap_size);
@@ -174,7 +191,8 @@ bool pnes_savestate_write(const char *path, const pnes_savestate_t *st)
 		&& ((0 == title_len) || (1 == fwrite(st->title, title_len, 1, fp)))
 		&& ((0 == note_len) || (1 == fwrite(st->note, note_len, 1, fp)))
 		&& (1 == fwrite(st->snap, st->snap_size, 1, fp))
-		&& ((0 == st->frame) || ((1 == fwrite(st->log, st->frame, 1, fp)) && (1 == fwrite(st->cmd, st->frame, 1, fp))));
+		&& ((0 == st->frame) || ((1 == fwrite(st->log, st->frame, 1, fp)) && (1 == fwrite(st->cmd, st->frame, 1, fp))))
+		&& (!two_pads || (1 == fwrite(st->log2, st->frame, 1, fp)));
 	ok = (0 == fclose(fp)) && ok;
 
 	if(!ok)

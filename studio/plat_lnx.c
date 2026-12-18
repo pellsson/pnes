@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <pty.h>
 #include <signal.h>
 #include <stdio.h>
@@ -157,6 +158,11 @@ bool plat_write_file_atomic(const char *path, const void *data, size_t len)
 		return false;
 	}
 	return 0 == rename(tmp, path);
+}
+
+bool plat_move_file(const char *src, const char *dst)
+{
+	return !plat_file_exists(dst) && !plat_dir_exists(dst) && (0 == rename(src, dst));
 }
 
 bool plat_copy_file(const char *src, const char *dst)
@@ -524,6 +530,55 @@ static bool pty_child_done(pid_t pid)
 	siginfo_t info;
 	memset(&info, 0, sizeof(info));
 	return (0 == waitid(P_PID, (id_t)pid, &info, WEXITED | WNOHANG | WNOWAIT)) && (0 != info.si_pid);
+}
+
+struct plat_task
+{
+	pthread_t thread;
+	void (*fn)(void *arg);
+	void *arg;
+	int ended;
+};
+
+static void *task_thread(void *arg)
+{
+	plat_task_t *t = (plat_task_t *)arg;
+	t->fn(t->arg);
+	__atomic_store_n(&t->ended, 1, __ATOMIC_RELEASE);
+	return NULL;
+}
+
+plat_task_t *plat_task_start(void (*fn)(void *arg), void *arg)
+{
+	plat_task_t *t = calloc(1, sizeof(*t));
+	if(!t)
+	{
+		return NULL;
+	}
+	t->fn = fn;
+	t->arg = arg;
+	if(0 != pthread_create(&t->thread, NULL, task_thread, t))
+	{
+		free(t);
+		return NULL;
+	}
+	return t;
+}
+
+void plat_task_join(plat_task_t *t)
+{
+	pthread_join(t->thread, NULL);
+	free(t);
+}
+
+bool plat_task_done(plat_task_t *t)
+{
+	if(0 == __atomic_load_n(&t->ended, __ATOMIC_ACQUIRE))
+	{
+		return false;
+	}
+	plat_task_join(t);
+	return true;
 }
 
 void plat_pty_close(plat_pty_t *p)

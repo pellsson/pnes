@@ -25,14 +25,24 @@ DATA = os.environ.get("PNES_TAS_DATA", os.path.join(ROOT, "mcp", "data"))
 SAVE = os.environ.get("PNES_TAS_SAVE", os.path.join(ROOT, "save"))  # where the game keeps its save states: bookmarks are some of them
 # The directory of a pnes-studio session, which can be closed and opened again. With it set, what a session shows is
 # kept there, and a server carries on from what the one before it left. Without it nothing is read back. A session
-# writes nowhere else: pnes-studio gives its directory as SAVE too, and what is known about a ROM (DATA) is kept for
-# every session of it.
+# writes nowhere else: pnes-studio gives a directory of it as SAVE too, and what is known about a ROM (DATA) is kept
+# for every session of it.
 SESSION_DIR = os.environ.get("PNES_TAS_SESSION_DIR", "")
-STATS_FILE = os.environ.get("PNES_TAS_STATS_FILE", os.path.join(SESSION_DIR or SAVE, "studio-stats.json"))
-LIVE_STATS_FILE = os.environ.get("PNES_TAS_LIVE_STATS", os.path.join(SESSION_DIR or SAVE, "studio-live.json"))
-ACTIVITY_FILE = os.environ.get("PNES_TAS_ACTIVITY_FILE", os.path.join(SESSION_DIR or SAVE, "studio-activity.json"))
-FINDINGS_FILE = os.environ.get("PNES_TAS_FINDINGS_FILE", os.path.join(SESSION_DIR or SAVE, "studio-findings.json"))
-MEDIA_DIR = os.environ.get("PNES_TAS_MEDIA_DIR", os.path.join(SESSION_DIR or SAVE, "studio-media"))
+
+
+def session_file(sub, name, flat):
+    """Where a file of the session is: in one of the directories a pnes-studio session has (findings, bookmarks, logs,
+    temp: studio/session_store.h), or without a session next to the save states, under the name it has there."""
+    return os.path.join(SESSION_DIR, sub, name) if SESSION_DIR else os.path.join(SAVE, flat)
+
+
+STATS_FILE = os.environ.get("PNES_TAS_STATS_FILE", session_file("logs", "stats.json", "studio-stats.json"))
+LIVE_STATS_FILE = os.environ.get("PNES_TAS_LIVE_STATS", session_file("temp", "live.json", "studio-live.json"))
+ACTIVITY_FILE = os.environ.get("PNES_TAS_ACTIVITY_FILE", session_file("logs", "activity.json", "studio-activity.json"))
+FINDINGS_FILE = os.environ.get("PNES_TAS_FINDINGS_FILE", session_file("findings", "findings.json", "studio-findings.json"))
+MEDIA_DIR = os.environ.get("PNES_TAS_MEDIA_DIR", session_file("logs", "activity", "studio-media"))  # the pictures of the activity
+# What the user comes for: the findings with their movies and pictures, the report, and what the agent exports.
+FINDINGS_DIR = os.path.join(SESSION_DIR, "findings") if SESSION_DIR else MEDIA_DIR
 AGENT_FILE = os.path.join(SESSION_DIR, "studio-agent.json") if SESSION_DIR else ""
 STATE_FILE = os.path.join(SESSION_DIR, "studio-mcp-state.json") if SESSION_DIR else ""
 STUDIO_PLAYGROUND = bool(os.environ.get("PNES_STUDIO_PLAYGROUND"))  # pnes-studio has the game in a tab of its own
@@ -257,6 +267,8 @@ class Session:
         self.md5 = None
         self.banked = False
         self.rom = None
+        self.movie = None
+        self.movie_frames = 0
         self.sha1 = None
         self.labels = {}
         self.search = None
@@ -355,6 +367,8 @@ class Session:
 
     def forget(self):
         self.md5 = self.rom = self.sha1 = self.search = None
+        self.movie = None  # the movie that was loaded with the ROM, and how long it is
+        self.movie_frames = 0
         self.banked = False
         self.labels = {}
 
@@ -465,6 +479,8 @@ def t_load(a):
     S.md5 = r["md5"]
     S.banked = bool(r.get("mapper"))
     S.rom = rom
+    S.movie = os.path.abspath(os.path.join(ROOT, a["fm2"])) if a.get("fm2") else None
+    S.movie_frames = r["frames"] if S.movie else 0
     with open(S.rom, "rb") as f:
         S.sha1 = hashlib.sha1(f.read()).hexdigest()
     S.search = None
@@ -692,18 +708,18 @@ def t_branch_delete(a):
 
 
 def out_path(given):
-    """Where a tool writes the file it was given a path for. In a pnes-studio session that is inside the session's
-    directory, which the path is relative to, and nowhere else."""
+    """Where a tool writes the file it was given a path for. In a pnes-studio session that is with the session's
+    findings, which the path is relative to, and nowhere else."""
     if not SESSION_DIR:
         return os.path.abspath(os.path.join(ROOT, given))
-    base = os.path.normcase(os.path.abspath(SESSION_DIR))
-    path = os.path.abspath(os.path.join(SESSION_DIR, given))
+    base = os.path.normcase(os.path.abspath(FINDINGS_DIR))
+    path = os.path.abspath(os.path.join(FINDINGS_DIR, given))
     try:
         inside = os.path.commonpath([base, os.path.normcase(path)]) == base
     except ValueError:  # another drive
         inside = False
     if not inside:
-        raise ToolError("this session writes in its own directory only: give a path relative to it (%s)" % os.path.abspath(SESSION_DIR))
+        raise ToolError("this session writes in its own directory only: give a path relative to its findings (%s)" % os.path.abspath(FINDINGS_DIR))
     os.makedirs(os.path.dirname(path), exist_ok=True)
     return path
 
@@ -1182,10 +1198,18 @@ def t_milestones(a):
     return "\n".join(lines)
 
 
+def temp_path(name):
+    """A file that is only of use for a moment, like the movie a window is opened on."""
+    if not SESSION_DIR:
+        return os.path.join(S.dir(), name)
+    os.makedirs(os.path.join(SESSION_DIR, "temp"), exist_ok=True)
+    return os.path.join(SESSION_DIR, "temp", name)
+
+
 def t_open_gui(a):
     status = S.engine.call("status")
     branch = a.get("branch", status["branch"])
-    path = os.path.join(SESSION_DIR or S.dir(), "gui-branch%d.fm2" % branch)
+    path = temp_path("gui-branch%d.fm2" % branch)
     S.engine.call("export", b=branch, path=path)
     subprocess.Popen(gui_command() + [S.rom, "--gui", "--replay", path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, cwd=ROOT)
     return "Opened branch %d in the pnes window (movie written to %s)." % (branch, path)
@@ -1224,15 +1248,14 @@ def t_play(a):
         status = S.engine.call("status")
         branch = a.get("branch", status["branch"])
         frame = a.get("frame", status["frame"])
-        path = os.path.join(SESSION_DIR or S.dir(), "play-branch%d.fm2" % branch)
+        path = temp_path("play-branch%d.fm2" % branch)
         frame = min(frame, S.engine.call("export", b=branch, path=path)["length"])
         args += ["--resume", path, "--at", str(frame)]
         start = "frame %d of branch %d" % (frame, branch)
     proc = subprocess.Popen(gui_command() + args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, cwd=ROOT)
     time.sleep(0.7)
     if proc.poll():
-        raise ToolError("the window did not open%s" % (
-            ": a movie can only be played on from if it has one controller" if "--resume" in args else ""))
+        raise ToolError("the window did not open")
     return "The pnes window is open on %s, from %s. It runs on its own: play, bookmark with B, then come back here.\n%s" % (os.path.basename(rom), start, PLAY_KEYS)
 
 
@@ -1250,7 +1273,7 @@ def read_savestate_info(path):
             version, frame, lag, snap_size = struct.unpack_from("<IIII", head, 8)
             saved_at, = struct.unpack_from("<Q", head, 24)
             title_len, note_len = struct.unpack_from("<II", head, 52)
-            if version != 3 or frame > 100000000 or not 0 < snap_size <= (64 << 20) or title_len > SAVESTATE_MAX_TEXT or note_len > SAVESTATE_MAX_TEXT:
+            if version not in (3, 4) or frame > 100000000 or not 0 < snap_size <= (64 << 20) or title_len > SAVESTATE_MAX_TEXT or note_len > SAVESTATE_MAX_TEXT:
                 return None
             title, note = f.read(title_len), f.read(note_len)
             if len(title) != title_len or len(note) != note_len or os.fstat(f.fileno()).st_size < 60 + title_len + note_len + snap_size + 2 * frame:
@@ -1395,13 +1418,13 @@ def capture_png_to_file(dst_path, branch=None, frame=None, scale=2):
 
 
 def write_report():
-    """The session as a text to read, in its directory: the findings once there are any, and what was posted to the
+    """The session as a text to read, with its findings: the findings once there are any, and what was posted to the
     Activity tab. Written again whenever either changes, so that it is there however the session ends."""
     if not SESSION_DIR:
         return
 
-    def rel(path):
-        return os.path.relpath(path, SESSION_DIR).replace("\\", "/") if path and os.path.exists(path) else ""
+    def rel(path):  # from where the report is
+        return os.path.relpath(path, FINDINGS_DIR).replace("\\", "/") if path and os.path.exists(path) else ""
 
     found = read_json(FINDINGS_FILE)
     rom = os.path.basename(S.rom) if S.rom else str(found.get("rom") or "")
@@ -1409,6 +1432,14 @@ def write_report():
     if found:
         items = [f for f in found.get("findings") or [] if isinstance(f, dict)]
         lines += ["Completed %s." % found.get("time", ""), "", "## Summary", "", str(found.get("summary", "")), ""]
+        if rel(found.get("movie")):
+            # The whole movie: what to play, and against what.
+            lines += ["## The movie", "", "- **Movie:** `%s` (%s frames)" % (rel(found["movie"]), found.get("movie_frames", "?"))]
+            if found.get("original"):
+                lines += ["- **Made from:** `%s` (%s frames)" % (found["original"], found.get("original_frames", "?")),
+                          "- **One against the other:** `pnes \"%s\" --replay \"%s\" --replay \"%s\" --diff`" % (
+                              found.get("rom_path") or rom, found["original"], found["movie"])]
+            lines.append("")
         if items:
             lines += ["## Findings (%d)" % len(items), ""]
         for i, f in enumerate(items):
@@ -1432,7 +1463,8 @@ def write_report():
             lines.append("- `[%s]` **%s** (f%s): %s%s" % (e.get("time", ""), e.get("kind", ""), e.get("frame", 0), e.get("message", ""), " (`%s`)" % shot if shot else ""))
         lines.append("")
     try:
-        path = os.path.join(SESSION_DIR, "report.md")
+        os.makedirs(FINDINGS_DIR, exist_ok=True)
+        path = os.path.join(FINDINGS_DIR, "report.md")
         with open(path + ".tmp", "w", encoding="utf-8") as f:
             f.write("\n".join(lines))
         os.replace(path + ".tmp", path)
@@ -1483,6 +1515,13 @@ def t_report_findings(a):
     raw_items = a["findings"]
     if not isinstance(raw_items, list):
         raise ToolError("findings must be a list")
+    # A movie that was made better is a finding as a whole: what the user asked for is the movie.
+    movie_branch = a.get("movie_branch")
+    if movie_branch is not None and movie_branch < 0:
+        raise ToolError("movie_branch is the number of a branch")
+    if movie_branch is None and S.movie and any(isinstance(r, dict) and r.get("type") == "improvement" for r in raw_items):
+        raise ToolError("the movie that was loaded was improved, so the whole improved movie belongs in the findings: give movie_branch, "
+                        "the branch that has all of it, from its first frame to its last, with every improvement in it")
 
     saved_status = None
     if S.rom and S.engine.proc and S.engine.proc.poll() is None:
@@ -1492,7 +1531,14 @@ def t_report_findings(a):
             saved_status = None
 
     items = []
+    movie_path = ""
+    movie_frames = 0
     try:
+        if movie_branch is not None and S.rom:
+            os.makedirs(FINDINGS_DIR, exist_ok=True)
+            stem = os.path.splitext(os.path.basename(S.movie or S.rom))[0]
+            movie_path = os.path.join(FINDINGS_DIR, "%s-improved.fm2" % stem if S.movie else "%s-movie.fm2" % stem)
+            movie_frames = S.engine.call("export", b=movie_branch, path=movie_path)["length"]
         for i, raw in enumerate(raw_items):
             if not isinstance(raw, dict):
                 raise ToolError("finding #%d must be an object" % (i + 1))
@@ -1518,12 +1564,12 @@ def t_report_findings(a):
             fm2_path = ""
             shot_path = ""
             if S.rom and branch is not None and isinstance(branch, int) and not isinstance(branch, bool):
-                os.makedirs(MEDIA_DIR, exist_ok=True)
-                fm2_dst = os.path.join(MEDIA_DIR, "finding-%d.fm2" % (i + 1))
+                os.makedirs(FINDINGS_DIR, exist_ok=True)
+                fm2_dst = os.path.join(FINDINGS_DIR, "finding-%d.fm2" % (i + 1))
                 r_exp = S.engine.call("export", b=branch, path=fm2_dst)
                 fm2_path = fm2_dst
                 snap_frame = hit_frame if isinstance(hit_frame, int) else (start_frame if isinstance(start_frame, int) else max(0, r_exp["length"] - 1))
-                shot_path = capture_png_to_file(os.path.join(MEDIA_DIR, "finding-%d.png" % (i + 1)), branch=branch, frame=snap_frame, scale=2)
+                shot_path = capture_png_to_file(os.path.join(FINDINGS_DIR, "finding-%d.png" % (i + 1)), branch=branch, frame=snap_frame, scale=2)
 
             items.append({
                 "id": i + 1,
@@ -1550,12 +1596,16 @@ def t_report_findings(a):
         "time": time.strftime("%Y-%m-%d %H:%M:%S"),
         "rom": os.path.basename(S.rom) if S.rom else "",
         "rom_path": S.rom or "",
+        "movie": movie_path,
+        "movie_frames": movie_frames,
+        "original": (S.movie or "") if movie_path else "",
+        "original_frames": S.movie_frames if movie_path else 0,
         "summary": summary,
         "findings": items,
     })
     write_report()
-    return "Final findings recorded (%d item%s). The user can review and play them back in the Activity tab; they are kept with the session." % (
-        len(items), "" if len(items) == 1 else "s")
+    return "Final findings recorded (%d item%s)%s. The user can review and play them back in the Activity tab; they are kept with the session." % (
+        len(items), "" if len(items) == 1 else "s", ", with the whole movie as %s" % os.path.basename(movie_path) if movie_path else "")
 
 
 EXPR_HELP = ("Expressions: ram[addr] ram16[addr] (addr may be computed), prev(...) = the same against the reference state, "
@@ -1726,6 +1776,8 @@ TOOLS = [
       "screenshot": BOOL("Capture and attach a NES screenshot (default: true when a ROM is loaded)")}, ["kind", "message"], t_report_progress),
     ("report_findings", "Submit the final structured findings at the VERY END of the run. MUST ONLY BE CALLED ONCE, AT THE VERY END. Automatically exports replay movies and preview screenshots for playable findings so the user can watch them back and save the full result bundle.",
      {"summary": STR("Concise plain-English summary of what was accomplished/found (no internal branch IDs or tool names)"),
+      "movie_branch": INT("The branch that has the whole movie as it now is, first frame to last, with every improvement in it. Required when the movie that was "
+                          "loaded was improved: it is written to the findings as a movie of its own, which the user plays against the original"),
       "findings": {"type": "array", "description": "List of typed findings. Each: {type: 'input_sequence'|'improvement'|'glitch'|'mechanic'|'dead_end', title, description, branch (required for input_sequence/improvement), start_frame (required for input_sequence/improvement), hit_frame, frames_saved, verified}",
                    "items": {"type": "object"}}}, ["summary", "findings"], t_report_findings),
 ]
@@ -1859,9 +1911,10 @@ def handle(msg):
                 "capabilities": {"tools": {}}, "serverInfo": {"name": "pnes-tas", "version": "1.0"},
                 "instructions": "TAS tooling for the pnes NES emulator. load a ROM and movie first. Interactive tools are exact (interpreter); "
                                 "searches run on the JIT and their results are confirmed on the interpreter." + (
-                                    " This is a pnes-studio session, and everything it writes goes in its directory, %s: a path given to a tool that "
-                                    "writes a file is relative to it, and files of your own go there too. Nothing of the session is written anywhere "
-                                    "else. The user follows the run in the Activity tab: post to it with report_progress as you go." % os.path.abspath(SESSION_DIR)
+                                    " This is a pnes-studio session, and everything it writes goes in its directory. What is for the user goes "
+                                    "with its findings, %s: a path given to a tool that writes a file is relative to that, and files of your own "
+                                    "go there too. Nothing of the session is written anywhere else. The user follows the run in the Activity "
+                                    "tab: post to it with report_progress as you go." % os.path.abspath(FINDINGS_DIR)
                                     if SESSION_DIR else "")}
     if method == "ping":
         return {}

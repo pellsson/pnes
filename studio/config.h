@@ -1,6 +1,8 @@
 #ifndef __STUDIO_CONFIG_H_DEF__
 #define __STUDIO_CONFIG_H_DEF__
 
+#include <emu_input.h>
+
 #include <stdbool.h>
 
 typedef struct studio_config
@@ -11,6 +13,7 @@ typedef struct studio_config
 	char agent_model[3][128];	// indexed by agent_kind_t (claude, agy, codex)
 	char agent_effort[3][32];	// indexed by agent_kind_t
 	bool keep_game_running; // the Playground emulates on while it is not on screen
+	emu_binding_t bindings[EMU_ACTION_COUNT]; // what the keys and the controllers are for in the game
 }
 studio_config_t;
 

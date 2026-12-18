@@ -1,12 +1,14 @@
 OUTDIR=../bin
 
-SOURCES=pnesemu.c session.c emu_view.c text_edit.c text_field.c
+SOURCES=pnesemu.c session.c emu_view.c emu_input.c text_edit.c text_field.c
 OBJDIR=obj
 
 DEFINES=
 INCLUDES=../libpnes
 
 ifeq ($(platform),windows)
+	# The icon of the executable, which its windows have too (res/pnes.rc).
+	ICON_RES=$(OBJDIR)/pnes.res
 	INCLUDES+=../thirdparty/raylib/include
 	LIBDIRS=../thirdparty/raylib/lib
 	LIBS=gdi32.lib msvcrt.lib winmm.lib shell32.lib user32.lib raylib.lib
@@ -32,9 +34,9 @@ all: $(OUTDIR)/$(PNESEMU)
 # it stays the default goal.
 $(OBJECTS): $(wildcard *.h) $(wildcard ../libpnes/*.h) ../libpnes/pnes.hybrid
 
-$(OUTDIR)/$(PNESEMU): $(OBJDIR) $(OBJECTS) $(OUTDIR)/$(LIBPNES)
+$(OUTDIR)/$(PNESEMU): $(OBJDIR) $(OBJECTS) $(ICON_RES) $(OUTDIR)/$(LIBPNES)
 	@echo Linking pnes binary...
-	$(V)$(LD) $(OBJECTS) $(LDFLAGS) $(LDDIRS) $(LIBS) $(OUTDIR)/$(LIBPNES) $(LDOUT)$@
+	$(V)$(LD) $(OBJECTS) $(ICON_RES) $(LDFLAGS) $(LDDIRS) $(LIBS) $(OUTDIR)/$(LIBPNES) $(LDOUT)$@
 
 clean:
 	@echo Cleaning up build...
@@ -44,6 +46,10 @@ clean:
 $(OBJDIR):
 	@echo Creating object directory...
 	$(V)$(MKDIR) $(MKDIRFLAGS) $(OBJDIR)
+
+$(OBJDIR)/pnes.res: ../res/pnes.rc ../res/pnes.ico
+	@echo Compiling $<
+	$(V)rc.exe /nologo /i $(call make_path,../res) /fo $(call make_path,$@) $(call make_path,$<)
 
 $(OBJDIR)/%$(OBJEXT): %.c
 	@echo Compiling $<

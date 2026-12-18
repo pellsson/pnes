@@ -17,6 +17,7 @@
 #include "term_render.h"
 #include "ui.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,7 +41,8 @@ typedef enum app_screen
 	SCREEN_PLAY,
 	SCREEN_GOAL,
 	SCREEN_CONFIRM_LAUNCH,
-	SCREEN_WORKSPACE
+	SCREEN_WORKSPACE,
+	SCREEN_CLOSING
 }
 app_screen_t;
 
@@ -102,7 +104,11 @@ typedef struct app_state
 	emu_view_t emu;
 	bool emu_active;
 	bool game_shown;
+	char game_dir[1400]; // where the game writes: session_dir points here
 	bool picking_state; // a save state file is being chosen, to load
+	bool remapping; // the bindings are being changed, in a dialog over the game
+	int remap_at; // the action a key is waited for, REMAP_NONE while none is
+	int remap_end; // waited for in turn: every action up to this one
 	char game_err[256];
 
 	ws_tab_t tab;
@@ -113,6 +119,7 @@ typedef struct app_state
 	plat_pty_t *pty;
 	bool pty_alive;
 	int pty_exit_code;
+	plat_task_t *closing; // the agent of the session that is being closed is ending, on a thread
 
 	// Chat I/O debug logging
 	char chat_log_path[1200];
@@ -252,8 +259,11 @@ static void chat_log_open(app_state_t *app, const char *const *argv)
 	const time_t now = time(NULL);
 	strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", localtime(&now));
 
-	snprintf(app->chat_log_path, sizeof(app->chat_log_path), "%.1080s/studio-chat-%s.log", app->sess.dir, stamp);
-	snprintf(app->chat_raw_path, sizeof(app->chat_raw_path), "%.1080s/studio-chat-%s.raw.log", app->sess.dir, stamp);
+	char name[64];
+	snprintf(name, sizeof(name), "chat-%s.log", stamp);
+	studio_session_path(app->sess.dir, SESSION_LOGS, name, app->chat_log_path, sizeof(app->chat_log_path));
+	snprintf(name, sizeof(name), "chat-%s.raw.log", stamp);
+	studio_session_path(app->sess.dir, SESSION_LOGS, name, app->chat_raw_path, sizeof(app->chat_raw_path));
 	app->chat_log_fp = fopen(app->chat_log_path, "wb");
 	app->chat_raw_fp = fopen(app->chat_raw_path, "wb");
 	app->strip_state = 0;
@@ -359,14 +369,23 @@ static void stop_emu(app_state_t *app)
 		app->emu_active = false;
 	}
 	app->game_shown = false;
+	app->remapping = false;
+}
+
+// Where the game of the session at hand keeps its save states: its bookmarks, and its slots.
+static void bookmarks_dir(const app_state_t *app, char *out, size_t out_size)
+{
+	studio_session_path(app->sess.dir, SESSION_BOOKMARKS, NULL, out, out_size);
 }
 
 // The bookmarks of the session at hand, which are kept in its directory. Without a session there are none.
 static void load_bookmarks(app_state_t *app)
 {
+	char dir[1400];
+	bookmarks_dir(app, dir, sizeof(dir));
 	if(app->sess.dir[0] && app->rom_id[0])
 	{
-		bookmarks_load(&app->bookmarks, app->sess.dir, app->rom_id);
+		bookmarks_load(&app->bookmarks, dir, app->rom_id);
 	}
 	else
 	{
@@ -374,10 +393,30 @@ static void load_bookmarks(app_state_t *app)
 	}
 }
 
+// One bookmark of the session at hand gone, or with no id all of them: the list is what is left.
+static void delete_bookmarks(app_state_t *app, int id)
+{
+	char dir[1400];
+	bookmarks_dir(app, dir, sizeof(dir));
+	if(id > 0)
+	{
+		bookmarks_delete_id(dir, app->rom_id, id);
+	}
+	else
+	{
+		bookmarks_delete_all(dir, app->rom_id);
+	}
+	load_bookmarks(app);
+	if(app->bm_cursor >= app->bookmarks.count)
+	{
+		app->bm_cursor = (app->bookmarks.count > 0) ? (app->bookmarks.count - 1) : 0;
+	}
+}
+
 // Where the Playground is when its session is left: a save state as a bookmark is, without being one.
 static void playground_path(const app_state_t *app, char *out, size_t out_size)
 {
-	snprintf(out, out_size, "%.1300s/playground.pnessave", app->sess.dir);
+	studio_session_path(app->sess.dir, SESSION_TEMP, "playground.pnessave", out, out_size);
 }
 
 static void save_playground(app_state_t *app)
@@ -400,7 +439,10 @@ static bool ensure_game(app_state_t *app, bool start_paused)
 
 	stop_emu(app);
 	app->picking_state = false;
-	session_dir = app->sess.dir; // its save states and its bookmarks are the session's
+	// Its save states and its bookmarks are the session's.
+	studio_session_make_dirs(app->sess.dir);
+	bookmarks_dir(app, app->game_dir, sizeof(app->game_dir));
+	session_dir = app->game_dir;
 	char err[160] = { 0 };
 	if(!emu_view_init_live(&app->emu, app->rom_path, true, NULL, -1, err, sizeof(err)))
 	{
@@ -478,6 +520,7 @@ static bool start_workspace(app_state_t *app, bool resume)
 
 	// What a session shows is what is in its directory, where the MCP server writes it: looking there is all
 	// that opening one again takes.
+	studio_session_make_dirs(app->sess.dir);
 	stats_view_init(&app->stats, app->sess.dir);
 	activity_view_init(&app->activity, app->sess.dir);
 	if(plat_file_exists(app->stats.live_path))
@@ -524,7 +567,8 @@ static bool start_workspace(app_state_t *app, bool resume)
 	char env_stats[1152], env_live[1152], env_save[1320], env_act[1152], env_find[1152], env_media[1152], env_session[1320], env_data[1200];
 	snprintf(env_stats, sizeof(env_stats), "PNES_TAS_STATS_FILE=%s", app->stats.stats_path);
 	snprintf(env_live, sizeof(env_live), "PNES_TAS_LIVE_STATS=%s", app->stats.live_path);
-	snprintf(env_save, sizeof(env_save), "PNES_TAS_SAVE=%s", app->sess.dir);
+	snprintf(env_save, sizeof(env_save), "PNES_TAS_SAVE=");
+	bookmarks_dir(app, env_save + strlen(env_save), sizeof(env_save) - strlen(env_save));
 	snprintf(env_act, sizeof(env_act), "PNES_TAS_ACTIVITY_FILE=%s", app->activity.data.activity_path);
 	snprintf(env_find, sizeof(env_find), "PNES_TAS_FINDINGS_FILE=%s", app->activity.data.findings_path);
 	snprintf(env_media, sizeof(env_media), "PNES_TAS_MEDIA_DIR=%s", app->activity.data.media_dir);
@@ -554,12 +598,14 @@ static bool start_workspace(app_state_t *app, bool resume)
 	app->sess_open = true;
 	app->pty_alive = true;
 	app->pty_exit_code = 0;
-	app->tab = TAB_RESEARCH;
+	const bool playground = (WORKFLOW_PLAYGROUND == app->workflow);
+	app->tab = playground ? TAB_PLAYGROUND : TAB_RESEARCH;
 	app->confirm_close = false;
 	app->screen = SCREEN_WORKSPACE;
 
-	// Without a game the Playground says why: the session is still worth having.
-	ensure_game(app, !app->cfg.keep_game_running);
+	// Without a game the Playground says why: the session is still worth having. Where it is what the session
+	// is for, it is what is shown, and it runs.
+	ensure_game(app, !playground && !app->cfg.keep_game_running);
 	return true;
 }
 
@@ -628,6 +674,30 @@ static void close_to_sessions(app_state_t *app)
 	app->banner_err[0] = 0;
 	goto_sessions(app);
 	app->sess_cursor = (app->num_sessions > 0) ? 1 : 0;
+}
+
+static void end_agent(void *pty)
+{
+	plat_pty_close((plat_pty_t *)pty);
+}
+
+// Closing a session ends its agent, and everything the agent started: it is asked to go, and given a moment to
+// (plat_pty_close). That is waited for on a thread, with the window saying so: the rest follows when it is over.
+static void begin_close(app_state_t *app)
+{
+	app->confirm_close = false;
+	if(app->pty && (NULL != (app->closing = plat_task_start(end_agent, app->pty))))
+	{
+		app->pty = NULL;
+		app->pty_alive = false;
+	}
+	// What the Activity tab is in the middle of making is waited for too: it is not taken from under it.
+	if(app->closing || activity_view_busy(&app->activity))
+	{
+		app->screen = SCREEN_CLOSING;
+		return;
+	}
+	close_to_sessions(app);
 }
 
 // What the screens up to here chose, as the session's.
@@ -824,16 +894,64 @@ static void draw_tui_topbar(const app_state_t *app, const char *crumb)
 	}
 }
 
+// The name of the program in blocks, five rows high, in the colours of its icon: the two upper rows turquoise,
+// the three lower ones pink. A block is one colour: nothing in it is finer than it is.
+#define BANNER_COLS		49
+#define BANNER_ROWS		5
+#define BANNER_BLOCK	12
+
+static const char banner_rows[BANNER_ROWS][BANNER_COLS + 1] = {
+	"#### #   # #### ####    #### ### #  # ###  # ####",
+	"#  # ##  # #    #       #     #  #  # #  # # #  #",
+	"#### # # # ###  ####    ####  #  #  # #  # # #  #",
+	"#    #  ## #       #       #  #  #  # #  # # #  #",
+	"#    #   # #### ####    ####  #  #### ###  # ####"
+};
+
+static Color mix_color(Color a, Color b, float t)
+{
+	return (Color){
+		(unsigned char)((float)a.r + (((float)b.r - (float)a.r) * t)),
+		(unsigned char)((float)a.g + (((float)b.g - (float)a.g) * t)),
+		(unsigned char)((float)a.b + (((float)b.b - (float)a.b) * t)),
+		255
+	};
+}
+
+// The colour of a block. Each row has its own, lighter above and deeper below, which drifts between two of a
+// kind in a wave along the name. Now and then a glint runs across, leaning, and whitens what it is over.
+static Color banner_color(int col, int row, double t)
+{
+	static const Color shades[BANNER_ROWS][2] = {
+		{ { 96, 248, 240, 255 }, { 80, 255, 216, 255 } },
+		{ { 0, 206, 220, 255 }, { 0, 232, 192, 255 } },
+		{ { 255, 64, 160, 255 }, { 255, 100, 186, 255 } },
+		{ { 244, 24, 132, 255 }, { 255, 56, 160, 255 } },
+		{ { 200, 8, 104, 255 }, { 222, 26, 140, 255 } }
+	};
+	const Color white = { 255, 255, 255, 255 };
+	const float wave = 0.5f + (0.5f * sinf(((float)col * 0.33f) - ((float)t * 1.7f) + ((row >= 2) ? 2.1f : 0.0f)));
+	const float run = sinf((((float)col + ((float)row * 0.8f)) * 0.14f) - ((float)t * 1.25f));
+	const float glint = (run > 0.93f) ? (((run - 0.93f) / 0.07f) * 0.7f) : 0.0f;
+	return mix_color(mix_color(shades[row][0], shades[row][1], wave), white, glint);
+}
+
 static float draw_ascii_banner(const app_state_t *app, float y)
 {
-	static const char *const art[] = {
-		"\xe2\x96\x88\xe2\x96\x80\xe2\x96\x88 \xe2\x96\x88\xe2\x96\x84\xe2\x96\x91\xe2\x96\x88 \xe2\x96\x88\xe2\x96\x80\xe2\x96\x80 \xe2\x96\x88\xe2\x96\x80   \xe2\x96\x88\xe2\x96\x80 \xe2\x96\x80\xe2\x96\x88\xe2\x96\x80 \xe2\x96\x88\xe2\x96\x91\xe2\x96\x88 \xe2\x96\x88\xe2\x96\x80\xe2\x96\x84 \xe2\x96\x88 \xe2\x96\x88\xe2\x96\x80\xe2\x96\x88",
-		"\xe2\x96\x88\xe2\x96\x80\xe2\x96\x80 \xe2\x96\x88\xe2\x96\x91\xe2\x96\x80\xe2\x96\x88 \xe2\x96\x88\xe2\x96\x88\xe2\x96\x84 \xe2\x96\x84\xe2\x96\x88   \xe2\x96\x84\xe2\x96\x88 \xe2\x96\x91\xe2\x96\x88\xe2\x96\x91 \xe2\x96\x88\xe2\x96\x84\xe2\x96\x88 \xe2\x96\x88\xe2\x96\x84\xe2\x96\x80 \xe2\x96\x88 \xe2\x96\x88\xe2\x96\x84\xe2\x96\x88"
-	};
-	DrawTextEx(app->tr.font_bold, art[0], (Vector2){ 24.0f, y }, 18.0f, 0.0f, TUI_CYAN);
-	DrawTextEx(app->tr.font_bold, art[1], (Vector2){ 24.0f, y + 20.0f }, 18.0f, 0.0f, TUI_MAUVE);
-	DrawTextEx(app->tr.font_reg, "AI-assisted NES glitch hunting & TAS workbench", (Vector2){ 24.0f, y + 46.0f }, 13.5f, 0.0f, TUI_MUTED);
-	return y + 72.0f;
+	const double t = GetTime();
+	for(int row = 0; row < BANNER_ROWS; ++row)
+	{
+		for(int col = 0; col < BANNER_COLS; ++col)
+		{
+			if('#' == banner_rows[row][col])
+			{
+				DrawRectangle(24 + (col * BANNER_BLOCK), (int)y + (row * BANNER_BLOCK), BANNER_BLOCK, BANNER_BLOCK, banner_color(col, row, t));
+			}
+		}
+	}
+	const float below = y + (float)(BANNER_ROWS * BANNER_BLOCK);
+	DrawTextEx(app->tr.font_reg, "AI-assisted NES glitch hunting & TAS workbench", (Vector2){ 24.0f, below + 10.0f }, 13.5f, 0.0f, TUI_MUTED);
+	return below + 36.0f;
 }
 
 static float draw_error_box(const app_state_t *app, float y)
@@ -972,17 +1090,17 @@ static void screen_sessions(app_state_t *app)
 
 	BeginScissorMode((int)list_r.x + 1, (int)list_r.y + 1, (int)list_r.width - 2, (int)list_r.height - 2);
 	const Vector2 mp = GetMousePosition();
-	const bool mmoved = tui_mouse_moved();
 	for(int i = app->sess_scroll; (i < rows) && ((i - app->sess_scroll) < vis); ++i)
 	{
 		const Rectangle row = { list_r.x + 2.0f, list_r.y + 2.0f + ((float)(i - app->sess_scroll) * row_h), list_r.width - 4.0f, row_h - 2.0f };
 		const bool hov = !modal && CheckCollisionPointRec(mp, row);
-		if(hov && (mmoved || IsMouseButtonPressed(MOUSE_BUTTON_LEFT)))
+		if(hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
 		{
 			app->sess_cursor = i;
 		}
 		const bool sel = (i == app->sess_cursor);
-		DrawRectangleRec(row, sel ? TUI_SEL_BG : ((0 == (i & 1)) ? TUI_PANEL : TUI_BG));
+		const Color row_bg = sel ? TUI_SEL_BG : (hov ? TUI_HOV_BG : ((0 == (i & 1)) ? TUI_PANEL : TUI_BG));
+		DrawRectangleRec(row, row_bg);
 
 		if(0 == i)
 		{
@@ -1005,8 +1123,13 @@ static void screen_sessions(app_state_t *app)
 		snprintf(head, sizeof(head), "%s %.120s", sel ? ">" : " ", ss->name[0] ? ss->name : path_basename(ss->rom_path));
 		DrawTextEx(sel ? app->tr.font_bold : app->tr.font_reg, head, (Vector2){ row.x + 6.0f, row.y + 5.0f }, 14.0f, 0.0f, usable ? (sel ? TUI_BRIGHT : TUI_TEXT) : TUI_MUTED);
 
+		static const char *const kinds[] = { "SEARCH", "IMPROVE", "PLAY" };
 		char what[300], sub[480];
-		if(WORKFLOW_IMPROVE == ss->workflow)
+		if(WORKFLOW_PLAYGROUND == ss->workflow)
+		{
+			snprintf(what, sizeof(what), "the game and the agent: nothing was asked of it to begin with");
+		}
+		else if(WORKFLOW_IMPROVE == ss->workflow)
 		{
 			if(ss->goal[0])
 			{
@@ -1028,11 +1151,11 @@ static void screen_sessions(app_state_t *app)
 			one_line(ss->goal[0] ? ss->goal : "(no goal given)", what, sizeof(what));
 		}
 		snprintf(sub, sizeof(sub), "    %-16.16s  %-13.13s %-8s %.48s  -  %s", ss->updated[0] ? ss->updated : ss->created,
-			agent ? agent->display_name : ss->agent, (WORKFLOW_IMPROVE == ss->workflow) ? "IMPROVE" : "SEARCH", path_basename(ss->rom_path), what);
+			agent ? agent->display_name : ss->agent, kinds[ss->workflow], path_basename(ss->rom_path), what);
 		DrawTextEx(app->tr.font_reg, sub, (Vector2){ row.x + 6.0f, row.y + 24.0f }, 12.5f, 0.0f, (usable && (ss->goal[0] || ss->replay_path[0])) ? TUI_TEAL : TUI_MUTED);
 
 		const Rectangle xbtn = { row.x + row.width - 80.0f, row.y + 9.0f, 72.0f, 26.0f };
-		DrawRectangle((int)(xbtn.x - 110.0f), (int)row.y, (int)(row.width - (xbtn.x - 110.0f - row.x)), (int)row.height, sel ? TUI_SEL_BG : ((0 == (i & 1)) ? TUI_PANEL : TUI_BG));
+		DrawRectangle((int)(xbtn.x - 110.0f), (int)row.y, (int)(row.width - (xbtn.x - 110.0f - row.x)), (int)row.height, row_bg);
 		if(ss->setup)
 		{
 			tui_badge(xbtn.x - 100.0f, row.y + 12.0f, "SETUP", TUI_PANEL, TUI_AMBER, app->tr.font_bold);
@@ -1195,14 +1318,13 @@ static void screen_agent(app_state_t *app)
 	tui_box(list_box, "SELECT CODING AGENT", "clean isolated launch (no global memory/config)", TUI_BORDER_HI, TUI_CYAN, TUI_PANEL, app->tr.font_bold);
 
 	const Vector2 mp = GetMousePosition();
-	const bool mmoved = tui_mouse_moved();
 	int clicked = -1;
 	for(int i = 0; i < AGENT_COUNT; ++i)
 	{
 		const agent_info_t *a = app->agents + i;
 		const Rectangle row = { list_box.x + 10.0f, list_box.y + 22.0f + ((float)i * 48.0f), list_box.width - 20.0f, 42.0f };
 		const bool hov = CheckCollisionPointRec(mp, row);
-		if(hov && (mmoved || IsMouseButtonPressed(MOUSE_BUTTON_LEFT)))
+		if(hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
 		{
 			app->agent_cursor = i;
 		}
@@ -1285,6 +1407,29 @@ static void screen_agent(app_state_t *app)
 	tui_footer(hints, 5, app->tr.font_reg, app->tr.font_bold);
 }
 
+// Another model is the one: its effort is what the effort was, where it has that, and its own where it has not.
+static void change_model(app_state_t *app, int to)
+{
+	const model_option_t *was = app->models.items + app->model_cursor;
+	const model_option_t *now = app->models.items + to;
+	char effort[sizeof(was->efforts[0])] = { 0 };
+
+	if((app->effort_cursor >= 0) && (app->effort_cursor < was->num_efforts))
+	{
+		snprintf(effort, sizeof(effort), "%s", was->efforts[app->effort_cursor]);
+	}
+	app->model_cursor = to;
+	app->effort_cursor = now->default_effort;
+	for(int e = 0; e < now->num_efforts; ++e)
+	{
+		if(0 == strcmp(effort, now->efforts[e]))
+		{
+			app->effort_cursor = e;
+		}
+	}
+	apply_model_selection(app, app->model_cursor, app->effort_cursor, false);
+}
+
 static void screen_model(app_state_t *app)
 {
 	draw_tui_topbar(app, "/ select-model");
@@ -1336,18 +1481,16 @@ static void screen_model(app_state_t *app)
 		app->effort_cursor = cur_m->default_effort;
 	}
 
-	bool model_changed = false;
+	int model_to = -1;
 	if(app->models.count > 0)
 	{
 		if(IsKeyPressed(KEY_DOWN) || IsKeyPressed(KEY_J))
 		{
-			app->model_cursor = (app->model_cursor + 1) % app->models.count;
-			model_changed = true;
+			model_to = (app->model_cursor + 1) % app->models.count;
 		}
 		else if(IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_K))
 		{
-			app->model_cursor = (app->model_cursor + app->models.count - 1) % app->models.count;
-			model_changed = true;
+			model_to = (app->model_cursor + app->models.count - 1) % app->models.count;
 		}
 		else if(IsKeyPressed(KEY_LEFT) || IsKeyPressed(KEY_H))
 		{
@@ -1382,19 +1525,18 @@ static void screen_model(app_state_t *app)
 			{
 				if(IsKeyPressed(KEY_ONE + k))
 				{
-					app->model_cursor = k;
-					model_changed = true;
+					model_to = k;
 					break;
 				}
 			}
 		}
 	}
 
-	if(model_changed && (app->models.count > 0))
+	const bool model_changed = (model_to >= 0);
+	if(model_changed)
 	{
+		change_model(app, model_to);
 		cur_m = app->models.items + app->model_cursor;
-		app->effort_cursor = cur_m->default_effort;
-		apply_model_selection(app, app->model_cursor, app->effort_cursor, false);
 	}
 
 	// Layout: Model list box + Effort box + Action buttons + Footer
@@ -1427,20 +1569,13 @@ static void screen_model(app_state_t *app)
 	if(app->model_scroll > max_sc) app->model_scroll = max_sc;
 
 	const Vector2 mp = GetMousePosition();
-	const bool mmoved = tui_mouse_moved();
 	BeginScissorMode((int)(list_box.x + 6.0f), (int)inner_y, (int)(list_box.width - 12.0f), (int)inner_h);
 	for(int i = app->model_scroll; (i < app->models.count) && (i < (app->model_scroll + vis_rows + 1)); ++i)
 	{
 		const model_option_t *m = app->models.items + i;
 		const Rectangle row = { list_box.x + 10.0f, inner_y + ((float)(i - app->model_scroll) * row_h), list_box.width - 28.0f, row_h - 4.0f };
 		const bool hov = CheckCollisionPointRec(mp, list_box) && CheckCollisionPointRec(mp, row);
-		if(hov && mmoved && (i != app->model_cursor))
-		{
-			app->model_cursor = i;
-			cur_m = app->models.items + i;
-			app->effort_cursor = cur_m->default_effort;
-			apply_model_selection(app, app->model_cursor, app->effort_cursor, false);
-		}
+		// The mouse over a model shows it lit. A click makes it the one, and a click on the one it is goes on.
 		if(hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
 		{
 			if(i == app->model_cursor)
@@ -1450,10 +1585,8 @@ static void screen_model(app_state_t *app)
 				app->screen = SCREEN_MODE;
 				return;
 			}
-			app->model_cursor = i;
+			change_model(app, i);
 			cur_m = app->models.items + i;
-			app->effort_cursor = cur_m->default_effort;
-			apply_model_selection(app, app->model_cursor, app->effort_cursor, false);
 		}
 
 		const bool sel = (i == app->model_cursor);
@@ -1590,7 +1723,7 @@ static void launch_mode(app_state_t *app, int idx)
 	leave_draft(app);
 	stop_emu(app);
 	app->bookmarks.count = 0;
-	app->workflow = (0 == idx) ? WORKFLOW_SEARCH : WORKFLOW_IMPROVE;
+	app->workflow = (studio_workflow_t)idx;
 	text_edit_set(&app->goal, "");
 	app->banner_err[0] = 0;
 	ui_picker_open(&app->picker, picker_start_dir(app));
@@ -1603,33 +1736,39 @@ static void screen_mode(app_state_t *app)
 	float y = draw_ascii_banner(app, 44.0f);
 	y = draw_error_box(app, y);
 
-	if(IsKeyPressed(KEY_DOWN) || IsKeyPressed(KEY_J) || IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_K))
+	enum { NUM_MODES = 3 };
+	if(IsKeyPressed(KEY_DOWN) || IsKeyPressed(KEY_J))
 	{
-		app->mode_cursor ^= 1;
+		app->mode_cursor = (app->mode_cursor + 1) % NUM_MODES;
+	}
+	else if(IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_K))
+	{
+		app->mode_cursor = (app->mode_cursor + NUM_MODES - 1) % NUM_MODES;
 	}
 	else if(IsKeyPressed(KEY_ONE)) { launch_mode(app, 0); return; }
 	else if(IsKeyPressed(KEY_TWO)) { launch_mode(app, 1); return; }
+	else if(IsKeyPressed(KEY_THREE)) { launch_mode(app, 2); return; }
 	else if(IsKeyPressed(KEY_M)) { enter_model_screen(app, false); return; }
 	else if(IsKeyPressed(KEY_ENTER)) { launch_mode(app, app->mode_cursor); return; }
 	else if(IsKeyPressed(KEY_ESCAPE)) { app->banner_err[0] = 0; app->screen = SCREEN_AGENT; return; }
 
 	const float w = (float)GetScreenWidth() - 48.0f;
-	const Rectangle menu_box = { 24.0f, y, w, 170.0f };
+	const Rectangle menu_box = { 24.0f, y, w, 34.0f + ((float)NUM_MODES * 68.0f) };
 	tui_box(menu_box, "CHOOSE WORKFLOW", "select a task", TUI_BORDER_HI, TUI_CYAN, TUI_PANEL, app->tr.font_bold);
 
-	const struct { const char *title; const char *skill; const char *summary; Color accent; } modes[2] = {
+	const struct { const char *title; const char *skill; const char *summary; Color accent; } modes[NUM_MODES] = {
 		{ "Search for Glitches & Strategies", "/pnes-search", "Play in the embedded NES emulator, drop bookmarks (B), then let the AI search every spot.", TUI_CYAN },
-		{ "Improve a TAS Movie", "/pnes-improve-tas", "Pick a ROM + FM2/BK2 replay; the AI maps the game, triages segments, and finds frame saves.", TUI_GREEN }
+		{ "Improve a TAS Movie", "/pnes-improve-tas", "Pick a ROM + FM2/BK2 replay; the AI maps the game, triages segments, and finds frame saves.", TUI_GREEN },
+		{ "Playground", "no prompt", "Pick a ROM and go: the game, and the AI with its tools and skills. Nothing is asked of it until you do.", TUI_MAUVE }
 	};
 
 	const Vector2 mp = GetMousePosition();
-	const bool mmoved = tui_mouse_moved();
 	int clicked = -1;
-	for(int i = 0; i < 2; ++i)
+	for(int i = 0; i < NUM_MODES; ++i)
 	{
 		const Rectangle row = { menu_box.x + 12.0f, menu_box.y + 22.0f + ((float)i * 68.0f), menu_box.width - 24.0f, 58.0f };
 		const bool hov = CheckCollisionPointRec(mp, row);
-		if(hov && (mmoved || IsMouseButtonPressed(MOUSE_BUTTON_LEFT)))
+		if(hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
 		{
 			app->mode_cursor = i;
 		}
@@ -1676,7 +1815,7 @@ static void screen_mode(app_state_t *app)
 	static const tui_hint_t hints[] = {
 		{ "Up/Down", "Navigate" },
 		{ "Enter", "Select Workflow" },
-		{ "1-2", "Quick Pick" },
+		{ "1-3", "Quick Pick" },
 		{ "M", "Model & Effort" },
 		{ "Esc", "Change Agent" }
 	};
@@ -1685,7 +1824,8 @@ static void screen_mode(app_state_t *app)
 
 static void screen_pick_rom(app_state_t *app)
 {
-	draw_tui_topbar(app, (WORKFLOW_SEARCH == app->workflow) ? "/ search / select-rom" : "/ improve-tas / select-rom");
+	static const char *const crumbs[] = { "/ search / select-rom", "/ improve-tas / select-rom", "/ playground / select-rom" };
+	draw_tui_topbar(app, crumbs[app->workflow]);
 	float y = draw_error_box(app, 44.0f);
 
 	const float w = (float)GetScreenWidth();
@@ -1720,6 +1860,11 @@ static void screen_pick_rom(app_state_t *app)
 				return;
 			}
 			app->screen = SCREEN_BOOKMARKS;
+		}
+		else if(WORKFLOW_PLAYGROUND == app->workflow)
+		{
+			// Nothing more to set up: the agent is started with nothing asked of it, and the game is there.
+			launch_new_session(app);
 		}
 		else
 		{
@@ -1853,16 +1998,12 @@ static void screen_bookmarks(app_state_t *app)
 	}
 	if(IsKeyPressed(KEY_C) && (app->bookmarks.count > 0))
 	{
-		bookmarks_delete_all(app->sess.dir, app->rom_id);
-		load_bookmarks(app);
-		app->bm_cursor = 0;
+		delete_bookmarks(app, 0);
 		app->bm_scroll = 0;
 	}
 	if(IsKeyPressed(KEY_D) && (app->bookmarks.count > 0) && (app->bm_cursor < app->bookmarks.count))
 	{
-		bookmarks_delete_id(app->sess.dir, app->rom_id, app->bookmarks.items[app->bm_cursor].id);
-		load_bookmarks(app);
-		if(app->bm_cursor >= app->bookmarks.count) app->bm_cursor = (app->bookmarks.count > 0) ? (app->bookmarks.count - 1) : 0;
+		delete_bookmarks(app, app->bookmarks.items[app->bm_cursor].id);
 	}
 
 	const Rectangle list_r = { panel.x + 12.0f, panel.y + 42.0f, panel.width - 24.0f, panel.height - 54.0f };
@@ -1903,19 +2044,18 @@ static void screen_bookmarks(app_state_t *app)
 
 		BeginScissorMode((int)list_r.x + 1, (int)list_r.y + 1, (int)list_r.width - 2, (int)list_r.height - 2);
 		const Vector2 mp = GetMousePosition();
-		const bool mmoved = tui_mouse_moved();
 		int del_id = -1;
 		for(int i = app->bm_scroll; (i < app->bookmarks.count) && ((i - app->bm_scroll) < vis); ++i)
 		{
 			const studio_bookmark_t *bm = app->bookmarks.items + i;
 			const Rectangle row = { list_r.x + 2.0f, list_r.y + 2.0f + ((float)(i - app->bm_scroll) * row_h), list_r.width - 4.0f, row_h - 2.0f };
 			const bool hov = CheckCollisionPointRec(mp, row);
-			if(hov && (mmoved || IsMouseButtonPressed(MOUSE_BUTTON_LEFT)))
+			if(hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
 			{
 				app->bm_cursor = i;
 			}
 			const bool sel = (i == app->bm_cursor);
-			DrawRectangleRec(row, sel ? TUI_SEL_BG : ((0 == (i & 1)) ? TUI_PANEL : TUI_BG));
+			DrawRectangleRec(row, sel ? TUI_SEL_BG : (hov ? TUI_HOV_BG : ((0 == (i & 1)) ? TUI_PANEL : TUI_BG)));
 
 			char desc[256];
 			snprintf(desc, sizeof(desc), "%s #%-4d %-9u  %s  [%s]",
@@ -1933,11 +2073,9 @@ static void screen_bookmarks(app_state_t *app)
 			}
 		}
 		EndScissorMode();
-		if(del_id >= 0)
+		if(del_id > 0)
 		{
-			bookmarks_delete_id(app->sess.dir, app->rom_id, del_id);
-			load_bookmarks(app);
-			if(app->bm_cursor >= app->bookmarks.count) app->bm_cursor = (app->bookmarks.count > 0) ? (app->bookmarks.count - 1) : 0;
+			delete_bookmarks(app, del_id);
 		}
 	}
 
@@ -1952,9 +2090,7 @@ static void screen_bookmarks(app_state_t *app)
 	{
 		if(tui_action((Rectangle){ 194.0f, by, 140.0f, 36.0f }, "C", "Clear All", app->tr.font_reg, app->tr.font_bold, TUI_RED, false, true))
 		{
-			bookmarks_delete_all(app->sess.dir, app->rom_id);
-			load_bookmarks(app);
-			app->bm_cursor = 0;
+			delete_bookmarks(app, 0);
 		}
 	}
 	if(tui_action((Rectangle){ w - 472.0f, by, 224.0f, 36.0f }, "P", "Play & Add Bookmarks", app->tr.font_reg, app->tr.font_bold, TUI_CYAN, 0 == app->bookmarks.count, true))
@@ -1986,6 +2122,212 @@ typedef enum game_action
 }
 game_action_t;
 
+#define REMAP_NONE	(-1)
+
+// What an action is bound to, for the list of the controls: its key, or without one its button.
+static void bound_to(emu_action_t action, char *out, size_t size)
+{
+	const emu_binding_t *b = emu_bindings + action;
+	const emu_binding_t key_only = { b->key, 0, 0 };
+	emu_binding_name(b->key ? &key_only : b, out, size);
+}
+
+// A line of the controls: what an action is bound to, or two of them, and what for.
+static void control_line(char *out, size_t size, emu_action_t one, int two, const char *what)
+{
+	char keys[64], a[24], b[24];
+	bound_to(one, a, sizeof(a));
+	if(two >= 0)
+	{
+		bound_to((emu_action_t)two, b, sizeof(b));
+		snprintf(keys, sizeof(keys), "%s / %s", a, b);
+	}
+	else
+	{
+		snprintf(keys, sizeof(keys), "%s", a);
+	}
+	snprintf(out, size, "%-10s %s", keys, what);
+}
+
+// A save state file to load: any of this game, from anywhere. The game waits while one is chosen.
+static void pick_state_file(app_state_t *app)
+{
+	ui_picker_open(&app->picker, picker_start_dir(app));
+	app->picking_state = true;
+	emu_view_pause(&app->emu);
+	while(GetCharPressed())
+	{
+	}
+}
+
+// The bindings are changed in a dialog over the game, which waits meanwhile.
+static void open_remap(app_state_t *app)
+{
+	app->remapping = true;
+	app->remap_at = REMAP_NONE;
+	app->remap_end = REMAP_NONE;
+	emu_view_pause(&app->emu);
+}
+
+// A key or a button is waited for, for each action from `first` up to `end` in turn.
+static void remap_from(app_state_t *app, int first, int end)
+{
+	app->remap_at = first;
+	app->remap_end = end;
+	emu_view_capture_binding(NULL);
+}
+
+// The bindings as they now are, are the configuration's too, and written.
+static void keep_bindings(app_state_t *app)
+{
+	memcpy(app->cfg.bindings, emu_bindings, sizeof(emu_bindings));
+	config_save(&app->cfg);
+}
+
+static bool remap_cell(const app_state_t *app, Rectangle cell, const char *text, bool waiting, bool input)
+{
+	const bool hov = input && CheckCollisionPointRec(GetMousePosition(), cell);
+	DrawRectangleRec(cell, TUI_BG);
+	DrawRectangleLines((int)cell.x, (int)cell.y, (int)cell.width, (int)cell.height, waiting ? TUI_AMBER : (hov ? TUI_CYAN : TUI_BORDER));
+	BeginScissorMode((int)cell.x + 2, (int)cell.y, (int)cell.width - 4, (int)cell.height);
+	DrawTextEx(waiting ? app->tr.font_bold : app->tr.font_reg, text, (Vector2){ cell.x + 8.0f, cell.y + 5.0f }, 13.0f, 0.0f, waiting ? TUI_AMBER : (hov ? TUI_BRIGHT : TUI_TEXT));
+	EndScissorMode();
+	return hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+}
+
+// A column of the dialog: the actions from `first` up to `end`, each with what it is bound to. One that is
+// clicked waits for its key. Without a width for them the names of the actions are someone else's to show.
+static void remap_rows(app_state_t *app, float x, float y, float label_w, float cell_w, emu_action_t first, emu_action_t end, bool input)
+{
+	for(int a = first; a < end; ++a)
+	{
+		const bool waiting = (a == app->remap_at);
+		char name[64];
+		emu_binding_name(emu_bindings + a, name, sizeof(name));
+		if(label_w > 0.0f)
+		{
+			DrawTextEx(app->tr.font_reg, emu_action_name((emu_action_t)a), (Vector2){ x, y + 5.0f }, 13.0f, 0.0f, TUI_TEXT);
+		}
+		if(remap_cell(app, (Rectangle){ x + label_w, y, cell_w, 24.0f }, waiting ? "press a key or a button" : name, waiting, input))
+		{
+			remap_from(app, a, a + 1);
+		}
+		y += 27.0f;
+	}
+}
+
+// The bindings, over the game: the two controllers in one box, the emulator's own keys in the other. A binding
+// that is clicked, and each one in turn after "Remap All", takes the key or the controller button pressed next.
+static void draw_remap(app_state_t *app, Rectangle area, bool input)
+{
+	const Font reg = app->tr.font_reg, bold = app->tr.font_bold;
+	const float mw = (area.width < 900.0f) ? (area.width - 20.0f) : 880.0f;
+	const float mh = 424.0f;
+	const float top = area.y + ((area.height > (mh + 16.0f)) ? ((area.height - mh) * 0.5f) : 8.0f);
+	const Rectangle mr = { area.x + ((area.width - mw) * 0.5f), top, mw, mh };
+
+	if(REMAP_NONE != app->remap_at)
+	{
+		// Esc leaves the binding as it is, Delete leaves it with nothing.
+		emu_binding_t got;
+		if(!input || IsKeyPressed(KEY_ESCAPE))
+		{
+			app->remap_at = REMAP_NONE;
+			emu_view_capture_binding(NULL);
+		}
+		else if(emu_view_capture_binding(&got))
+		{
+			if((KEY_DELETE == got.key) || (KEY_BACKSPACE == got.key))
+			{
+				emu_bindings[app->remap_at] = (emu_binding_t){ 0, 0, 0 };
+			}
+			else
+			{
+				emu_binding_set(emu_bindings, (emu_action_t)app->remap_at, &got);
+			}
+			keep_bindings(app);
+			app->remap_at = ((app->remap_at + 1) < app->remap_end) ? (app->remap_at + 1) : REMAP_NONE;
+		}
+	}
+	else if(input && IsKeyPressed(KEY_ESCAPE))
+	{
+		app->remapping = false;
+		return;
+	}
+
+	DrawRectangleRec(area, (Color){ 6, 8, 12, 200 });
+	tui_box(mr, "REMAP KEYBINDINGS", "keyboard and controllers", TUI_BORDER_HI, TUI_CYAN, TUI_PANEL, bold);
+
+	const float rows_h = 8.0f * 27.0f;
+	const float box_h = 34.0f + rows_h + 44.0f;
+	const float gw = (mw - 42.0f) * 0.58f;
+	const float ew = (mw - 42.0f) - gw;
+	const Rectangle game_r = { mr.x + 14.0f, mr.y + 26.0f, gw, box_h };
+	const Rectangle emu_r = { game_r.x + gw + 14.0f, game_r.y, ew, box_h };
+	const float rows_y = game_r.y + 34.0f;
+	const float all_y = rows_y + rows_h + 4.0f;
+
+	// Gameplay: the buttons of the first controller, and next to them those of the second.
+	const float name_w = 62.0f;
+	const float pad_w = (gw - 24.0f - name_w - 10.0f) * 0.5f;
+	const float p1_x = game_r.x + 12.0f + name_w;
+	const float p2_x = p1_x + pad_w + 10.0f;
+	tui_box(game_r, "GAMEPLAY", "the two controllers", TUI_BORDER, TUI_GREEN, TUI_PANEL, bold);
+	DrawTextEx(bold, "Player 1", (Vector2){ p1_x, game_r.y + 14.0f }, 13.0f, 0.0f, TUI_GREEN);
+	DrawTextEx(bold, "Player 2", (Vector2){ p2_x, game_r.y + 14.0f }, 13.0f, 0.0f, TUI_GREEN);
+	remap_rows(app, game_r.x + 12.0f, rows_y, name_w, pad_w, EMU_P1_A, EMU_P2_A, input);
+	remap_rows(app, p2_x, rows_y, 0.0f, pad_w, EMU_P2_A, EMU_PAUSE, input);
+	if(tui_action((Rectangle){ p1_x, all_y, pad_w, 30.0f }, NULL, "Remap All", reg, bold, TUI_GREEN, false, input))
+	{
+		remap_from(app, EMU_P1_A, EMU_P2_A);
+	}
+	if(tui_action((Rectangle){ p2_x, all_y, pad_w, 30.0f }, NULL, "Remap All", reg, bold, TUI_GREEN, false, input))
+	{
+		remap_from(app, EMU_P2_A, EMU_PAUSE);
+	}
+
+	// Emulator: what is not the game's.
+	const float act_w = 118.0f;
+	const float key_w = ew - 24.0f - act_w;
+	tui_box(emu_r, "EMULATOR", "pause, rewind, save states", TUI_BORDER, TUI_AMBER, TUI_PANEL, bold);
+	remap_rows(app, emu_r.x + 12.0f, rows_y, act_w, key_w, EMU_PAUSE, EMU_ACTION_COUNT, input);
+	if(tui_action((Rectangle){ emu_r.x + 12.0f + act_w, all_y, key_w, 30.0f }, NULL, "Remap All", reg, bold, TUI_AMBER, false, input))
+	{
+		remap_from(app, EMU_PAUSE, EMU_ACTION_COUNT);
+	}
+
+	char status[200];
+	if(REMAP_NONE != app->remap_at)
+	{
+		const emu_action_t at = (emu_action_t)app->remap_at;
+		snprintf(status, sizeof(status), "%s%s: press its key, or its controller button.   Esc: leave it   Delete: none",
+			(at < EMU_P2_A) ? "Player 1 " : ((at < EMU_PAUSE) ? "Player 2 " : ""), emu_action_name(at));
+	}
+	else
+	{
+		snprintf(status, sizeof(status), "Click a binding to change it. A key or a button does one thing: what had it before, has it no more.");
+	}
+	DrawTextEx(reg, status, (Vector2){ mr.x + 16.0f, game_r.y + box_h + 12.0f }, 13.0f, 0.0f, (REMAP_NONE != app->remap_at) ? TUI_AMBER : TUI_MUTED);
+
+	const float by = mr.y + mh - 46.0f;
+	if(tui_action((Rectangle){ mr.x + 14.0f, by, 200.0f, 32.0f }, NULL, "Defaults: Gameplay", reg, bold, TUI_GREEN, false, input))
+	{
+		emu_bindings_default(emu_bindings, EMU_P1_A, EMU_PAUSE);
+		keep_bindings(app);
+		app->remap_at = REMAP_NONE;
+	}
+	if(tui_action((Rectangle){ mr.x + 224.0f, by, 200.0f, 32.0f }, NULL, "Defaults: Emulator", reg, bold, TUI_AMBER, false, input))
+	{
+		emu_bindings_default(emu_bindings, EMU_PAUSE, EMU_ACTION_COUNT);
+		keep_bindings(app);
+		app->remap_at = REMAP_NONE;
+	}
+	if(tui_action((Rectangle){ mr.x + mw - 174.0f, by, 160.0f, 32.0f }, "Esc", "Close", reg, bold, TUI_CYAN, true, input))
+	{
+		app->remapping = false;
+	}
+}
+
 // The game and its side panel: the play setup before a session, the Playground tab during one.
 static game_action_t draw_game(app_state_t *app, Rectangle r, bool in_workspace, bool accept_input)
 {
@@ -1993,6 +2335,7 @@ static game_action_t draw_game(app_state_t *app, Rectangle r, bool in_workspace,
 	const float bottom = r.y + r.height;
 	const Rectangle emu_r = { r.x, r.y, r.width - side_w, r.height };
 	const Rectangle side_r = { r.x + r.width - side_w, r.y, side_w, r.height };
+	const bool was_remapping = app->remapping;
 	game_action_t act = GAME_NONE;
 
 	if(!accept_input)
@@ -2002,18 +2345,12 @@ static game_action_t draw_game(app_state_t *app, Rectangle r, bool in_workspace,
 		}
 	}
 
-	// A save state file to load: any of this game, from anywhere. The game waits while one is chosen.
-	if(accept_input && !app->picking_state && !app->emu.naming
+	if(accept_input && !app->picking_state && !app->remapping && !app->emu.naming
 		&& (IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL)) && IsKeyPressed(KEY_O))
 	{
-		ui_picker_open(&app->picker, picker_start_dir(app));
-		app->picking_state = true;
-		emu_view_pause(&app->emu);
-		while(GetCharPressed())
-		{
-		}
+		pick_state_file(app);
 	}
-	const bool free_input = accept_input && !app->picking_state;
+	const bool free_input = accept_input && !app->picking_state && !app->remapping;
 
 	// The Enter that saves a bookmark is not the one that says the bookmarks are done.
 	const bool was_naming = app->emu.naming;
@@ -2039,98 +2376,142 @@ static game_action_t draw_game(app_state_t *app, Rectangle r, bool in_workspace,
 
 	if(app->emu.paused)
 	{
-		DrawTextEx(app->tr.font_bold, "PAUSED: Space to resume", (Vector2){ px, y }, 13.0f, 0.0f, TUI_AMBER);
+		char key[48], paused[80];
+		bound_to(EMU_PAUSE, key, sizeof(key));
+		snprintf(paused, sizeof(paused), "PAUSED: %s to resume", key);
+		DrawTextEx(app->tr.font_bold, paused, (Vector2){ px, y }, 13.0f, 0.0f, TUI_AMBER);
 	}
 	y += 24.0f;
 
-	static const char *const keys[] = {
-		"Arrows     D-pad",
-		"X / Z      A / B",
-		"S / A      Start / Select",
-		"Space      Pause / Resume",
-		".  (dot)   Step 1 frame (paused)",
-		",  (comma) Rewind (Shift = 1 sec)",
-		"F (hold)   Fast forward",
-		"F1 - F10   Load (Shift+F1..10 Save)",
-		"Ctrl+O     Load a save state file",
-		"Ctrl+R     Reset (+Shift: power cycle)",
-		"B          Bookmark (Tab switches)"
-	};
-	static const char *const setup_keys[] = {
-		"Enter      Done -> Set Search Goal",
-		"F12        Return to Bookmarks"
-	};
-	static const char *const tab_keys[] = {
-		"Alt+2      Chat: brief the AI"
-	};
-	const size_t num_keys = sizeof(keys) / sizeof(keys[0]);
-	const char *const *more = in_workspace ? tab_keys : setup_keys;
-	const size_t num_more = in_workspace ? (sizeof(tab_keys) / sizeof(tab_keys[0])) : (sizeof(setup_keys) / sizeof(setup_keys[0]));
+	// The controls as they are bound: the first controller, the emulator's own, and what no one can change.
+	enum { MAX_LINES = 14, LINE_SIZE = 96 };
+	char lines[MAX_LINES][LINE_SIZE];
+	int num_lines = 0;
+	if((KEY_UP == emu_bindings[EMU_P1_UP].key) && (KEY_DOWN == emu_bindings[EMU_P1_DOWN].key)
+		&& (KEY_LEFT == emu_bindings[EMU_P1_LEFT].key) && (KEY_RIGHT == emu_bindings[EMU_P1_RIGHT].key))
+	{
+		snprintf(lines[num_lines++], LINE_SIZE, "%-10s %s", "Arrows", "D-pad");
+	}
+	else
+	{
+		char up[24], down[24], left[24], right[24];
+		bound_to(EMU_P1_UP, up, sizeof(up));
+		bound_to(EMU_P1_DOWN, down, sizeof(down));
+		bound_to(EMU_P1_LEFT, left, sizeof(left));
+		bound_to(EMU_P1_RIGHT, right, sizeof(right));
+		snprintf(lines[num_lines++], LINE_SIZE, "%s %s %s %s  D-pad", up, down, left, right);
+	}
+	control_line(lines[num_lines++], LINE_SIZE, EMU_P1_A, EMU_P1_B, "A / B");
+	control_line(lines[num_lines++], LINE_SIZE, EMU_P1_START, EMU_P1_SELECT, "Start / Select");
+	control_line(lines[num_lines++], LINE_SIZE, EMU_PAUSE, -1, "Pause / Resume");
+	control_line(lines[num_lines++], LINE_SIZE, EMU_STEP, -1, "Step 1 frame (paused)");
+	control_line(lines[num_lines++], LINE_SIZE, EMU_REWIND, -1, "Rewind (Shift = 1 sec)");
+	control_line(lines[num_lines++], LINE_SIZE, EMU_FAST_FORWARD, -1, "Fast forward (hold)");
+	snprintf(lines[num_lines++], LINE_SIZE, "F1 - F10   Load (Shift+F1..10 Save)");
+	if(emu_bindings[EMU_SAVE_STATE].key || emu_bindings[EMU_SAVE_STATE].button || emu_bindings[EMU_LOAD_STATE].key || emu_bindings[EMU_LOAD_STATE].button)
+	{
+		control_line(lines[num_lines++], LINE_SIZE, EMU_SAVE_STATE, EMU_LOAD_STATE, "Save / Load, last slot");
+	}
+	snprintf(lines[num_lines++], LINE_SIZE, "Ctrl+R     Reset (+Shift: power cycle)");
+	const int mark_line = num_lines;
+	control_line(lines[num_lines++], LINE_SIZE, EMU_BOOKMARK, -1, "Bookmark (Tab switches)");
+	if(!in_workspace)
+	{
+		snprintf(lines[num_lines++], LINE_SIZE, "Enter      Done -> Set Search Goal");
+		snprintf(lines[num_lines++], LINE_SIZE, "F12        Return to Bookmarks");
+	}
 
-	const Rectangle ctrl_r = { px, y, pw, 30.0f + ((float)(num_keys + num_more) * 19.5f) };
+	const Rectangle ctrl_r = { px, y, pw, 30.0f + ((float)num_lines * 19.5f) + 68.0f };
 	tui_box(ctrl_r, "CONTROLS", "interpreter", TUI_BORDER, TUI_TEAL, TUI_PANEL, app->tr.font_bold);
 	float hy = y + 18.0f;
-	for(size_t i = 0; i < num_keys; ++i)
+	BeginScissorMode((int)ctrl_r.x + 2, (int)ctrl_r.y + 10, (int)ctrl_r.width - 4, (int)ctrl_r.height - 12);
+	for(int i = 0; i < num_lines; ++i)
 	{
-		const bool is_hi = ((num_keys - 1) == i);
-		DrawTextEx(is_hi ? app->tr.font_bold : app->tr.font_reg, keys[i], (Vector2){ px + 12.0f, hy }, 12.5f, 0.0f, is_hi ? TUI_AMBER : TUI_TEXT);
+		const Color col = (i < mark_line) ? TUI_TEXT : ((i == mark_line) ? TUI_AMBER : ((i == (mark_line + 1)) ? TUI_GREEN : TUI_CYAN));
+		DrawTextEx((i < mark_line) ? app->tr.font_reg : app->tr.font_bold, lines[i], (Vector2){ px + 12.0f, hy }, 12.5f, 0.0f, col);
 		hy += 19.5f;
 	}
-	for(size_t i = 0; i < num_more; ++i)
+	EndScissorMode();
+	if(tui_action((Rectangle){ px + 10.0f, hy + 4.0f, pw - 20.0f, 28.0f }, NULL, "Remap Keybindings", app->tr.font_reg, app->tr.font_bold, TUI_TEAL, false, free_input && !app->emu.naming))
 	{
-		DrawTextEx(app->tr.font_bold, more[i], (Vector2){ px + 12.0f, hy }, 12.5f, 0.0f, ((0 == i) && !in_workspace) ? TUI_GREEN : TUI_CYAN);
-		hy += 19.5f;
+		open_remap(app);
+	}
+	if(tui_action((Rectangle){ px + 10.0f, hy + 36.0f, pw - 20.0f, 28.0f }, "Ctrl+O", "Load Save State File", app->tr.font_reg, app->tr.font_bold, TUI_TEAL, false, free_input && !app->emu.naming))
+	{
+		pick_state_file(app);
 	}
 	y += ctrl_r.height + 16.0f;
 
 	char bm_cnt[48];
-	snprintf(bm_cnt, sizeof(bm_cnt), app->bookmarks.count ? "%d: click one to go there" : "%d saved", app->bookmarks.count);
+	snprintf(bm_cnt, sizeof(bm_cnt), app->bookmarks.count ? "%d: click to go there, x deletes" : "%d saved", app->bookmarks.count);
 	const float list_h = (bottom - (in_workspace ? 62.0f : 108.0f)) - y;
-	const Rectangle bm_r = { px, y, pw, (list_h > 64.0f) ? list_h : 64.0f };
-	tui_box(bm_r, "BOOKMARKS", bm_cnt, TUI_BORDER, TUI_AMBER, TUI_PANEL, app->tr.font_bold);
+	const Rectangle bm_r = { px, y, pw, list_h };
+	const bool has_room = (list_h >= 44.0f);
+	int go_to = 0, gone = 0;
 
-	int go_to = 0;
-	BeginScissorMode((int)bm_r.x + 2, (int)bm_r.y + 14, (int)bm_r.width - 4, (int)bm_r.height - 18);
-	if(0 == app->bookmarks.count)
+	// In a window too small for it there is no list: what is under it comes first.
+	if(has_room)
 	{
-		DrawTextEx(app->tr.font_reg, "Press [B] while playing to mark\nspots (Title + Message for AI).", (Vector2){ bm_r.x + 12.0f, bm_r.y + 20.0f }, 13.0f, 0.0f, TUI_MUTED);
-	}
-	else
-	{
-		float by = bm_r.y + 18.0f;
-		for(int i = app->bookmarks.count - 1; (i >= 0) && (by < (bm_r.y + bm_r.height - 16.0f)); --i)
+		tui_box(bm_r, "BOOKMARKS", bm_cnt, TUI_BORDER, TUI_AMBER, TUI_PANEL, app->tr.font_bold);
+		BeginScissorMode((int)bm_r.x + 2, (int)bm_r.y + 14, (int)bm_r.width - 4, (int)bm_r.height - 18);
+		if(0 == app->bookmarks.count)
 		{
-			const studio_bookmark_t *bm = app->bookmarks.items + i;
-			char line[200];
-
-			// A bookmark is a save state: clicked, the game is there.
-			const Rectangle row = { bm_r.x + 4.0f, by - 2.0f, bm_r.width - 8.0f, bm->note[0] ? 36.0f : 19.0f };
-			if(free_input && !app->emu.naming && CheckCollisionPointRec(GetMousePosition(), row) && CheckCollisionPointRec(GetMousePosition(), bm_r))
-			{
-				DrawRectangleRec(row, TUI_SEL_BG);
-				if(IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
-				{
-					go_to = bm->id;
-				}
-			}
-			snprintf(line, sizeof(line), "#%-2d f%-6u %s", bm->id, bm->frame, bm->text[0] ? bm->text : "(untitled)");
-			DrawTextEx(app->tr.font_bold, line, (Vector2){ bm_r.x + 10.0f, by }, 12.5f, 0.0f, TUI_GREEN);
-			by += 17.0f;
-			if(bm->note[0] && (by < (bm_r.y + bm_r.height - 16.0f)))
-			{
-				char sub[300];
-				snprintf(sub, sizeof(sub), "    %s", bm->note);
-				DrawTextEx(app->tr.font_reg, sub, (Vector2){ bm_r.x + 10.0f, by }, 12.0f, 0.0f, TUI_TEAL);
-				by += 17.0f;
-			}
-			by += 4.0f;
+			char key[48], hint[160];
+			bound_to(EMU_BOOKMARK, key, sizeof(key));
+			snprintf(hint, sizeof(hint), "Press [%s] while playing to mark\nspots (Title + Message for AI).", key);
+			DrawTextEx(app->tr.font_reg, hint, (Vector2){ bm_r.x + 12.0f, bm_r.y + 20.0f }, 13.0f, 0.0f, TUI_MUTED);
 		}
+		else
+		{
+			const Vector2 mouse = GetMousePosition();
+			const bool over_list = free_input && !app->emu.naming && CheckCollisionPointRec(mouse, bm_r);
+			float by = bm_r.y + 18.0f;
+			for(int i = app->bookmarks.count - 1; (i >= 0) && (by < (bm_r.y + bm_r.height - 16.0f)); --i)
+			{
+				const studio_bookmark_t *bm = app->bookmarks.items + i;
+				char line[200];
+
+				// A bookmark is a save state: clicked, the game is there. The x at its end takes it away.
+				const Rectangle row = { bm_r.x + 4.0f, by - 2.0f, bm_r.width - 8.0f, bm->note[0] ? 36.0f : 19.0f };
+				const Rectangle del_r = { row.x + row.width - 22.0f, row.y + 1.0f, 20.0f, 17.0f };
+				const bool on_row = over_list && CheckCollisionPointRec(mouse, row);
+				const bool on_del = on_row && CheckCollisionPointRec(mouse, del_r);
+				if(on_row)
+				{
+					DrawRectangleRec(row, TUI_SEL_BG);
+					if(IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
+					{
+						gone = on_del ? bm->id : 0;
+						go_to = on_del ? 0 : bm->id;
+					}
+				}
+				snprintf(line, sizeof(line), "#%-2d f%-6u %s", bm->id, bm->frame, bm->text[0] ? bm->text : "(untitled)");
+				DrawTextEx(app->tr.font_bold, line, (Vector2){ bm_r.x + 10.0f, by }, 12.5f, 0.0f, TUI_GREEN);
+				DrawRectangleRec(del_r, on_del ? (Color){ 70, 28, 40, 255 } : (on_row ? TUI_SEL_BG : TUI_PANEL));
+				DrawRectangleLines((int)del_r.x, (int)del_r.y, (int)del_r.width, (int)del_r.height, on_del ? TUI_RED : TUI_BORDER);
+				DrawTextEx(app->tr.font_bold, "x", (Vector2){ del_r.x + 6.0f, del_r.y + 1.0f }, 13.0f, 0.0f, on_del ? TUI_RED : TUI_MUTED);
+				by += 17.0f;
+				if(bm->note[0] && (by < (bm_r.y + bm_r.height - 16.0f)))
+				{
+					char sub[300];
+					snprintf(sub, sizeof(sub), "    %s", bm->note);
+					DrawTextEx(app->tr.font_reg, sub, (Vector2){ bm_r.x + 10.0f, by }, 12.0f, 0.0f, TUI_TEAL);
+					by += 17.0f;
+				}
+				by += 4.0f;
+			}
+		}
+		EndScissorMode();
 	}
-	EndScissorMode();
+	if(gone > 0)
+	{
+		delete_bookmarks(app, gone);
+	}
 	if(go_to > 0)
 	{
-		char state[1536];
-		session_bookmark_path(app->sess.dir, app->rom_id, go_to, state, sizeof(state));
+		char dir[1400], state[1536];
+		bookmarks_dir(app, dir, sizeof(dir));
+		session_bookmark_path(dir, app->rom_id, go_to, state, sizeof(state));
 		emu_view_load_state(&app->emu, state);
 	}
 
@@ -2146,31 +2527,38 @@ static game_action_t draw_game(app_state_t *app, Rectangle r, bool in_workspace,
 		app->picking_state = (PICKER_NONE == res);
 	}
 
-	if(in_workspace)
-	{
-		const bool keep = app->cfg.keep_game_running;
-		if(tui_action((Rectangle){ px, bottom - 48.0f, pw, 34.0f }, NULL, keep ? "Keep running in background: ON" : "Keep running in background: OFF",
-			app->tr.font_reg, app->tr.font_bold, TUI_MAUVE, keep, free_input))
-		{
-			app->cfg.keep_game_running = !keep;
-			config_save(&app->cfg);
-		}
-		return GAME_NONE;
-	}
-
 	// A search is of bookmarks: there is no going on without one.
 	const bool can_act = free_input && !app->emu.naming && !was_naming;
 	const bool has_bm = (app->bookmarks.count > 0);
-	if(tui_action((Rectangle){ px, bottom - 94.0f, pw, 38.0f }, "Enter", has_bm ? "Done -> Set Goal" : "Done (needs a bookmark)",
-		app->tr.font_reg, app->tr.font_bold, TUI_GREEN, has_bm, can_act && has_bm)
-		|| (can_act && has_bm && (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER))))
+	if(in_workspace)
 	{
-		act = GAME_DONE;
+		if(tui_toggle((Rectangle){ px, bottom - 48.0f, pw, 34.0f }, "Keep running in background", app->cfg.keep_game_running,
+			app->tr.font_reg, app->tr.font_bold, TUI_MAUVE, free_input))
+		{
+			app->cfg.keep_game_running = !app->cfg.keep_game_running;
+			config_save(&app->cfg);
+		}
 	}
-	if(tui_action((Rectangle){ px, bottom - 48.0f, pw, 32.0f }, "F12", "Return to Bookmarks",
-		app->tr.font_reg, app->tr.font_bold, TUI_AMBER, false, can_act) || (can_act && IsKeyPressed(KEY_F12)))
+	else
 	{
-		act = (GAME_NONE == act) ? GAME_BACK : act;
+		if(tui_action((Rectangle){ px, bottom - 94.0f, pw, 38.0f }, "Enter", has_bm ? "Done -> Set Goal" : "Done (needs a bookmark)",
+			app->tr.font_reg, app->tr.font_bold, TUI_GREEN, has_bm, can_act && has_bm)
+			|| (can_act && has_bm && (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER))))
+		{
+			act = GAME_DONE;
+		}
+		if(tui_action((Rectangle){ px, bottom - 48.0f, pw, 32.0f }, "F12", "Return to Bookmarks",
+			app->tr.font_reg, app->tr.font_bold, TUI_AMBER, false, can_act) || (can_act && IsKeyPressed(KEY_F12)))
+		{
+			act = (GAME_NONE == act) ? GAME_BACK : act;
+		}
+	}
+
+	// The bindings are changed over all of it. From the frame after the click that asked for it: that click is
+	// not one in the dialog.
+	if(was_remapping && app->remapping)
+	{
+		draw_remap(app, r, accept_input && !app->picking_state);
 	}
 	return act;
 }
@@ -2606,6 +2994,35 @@ static float ws_tab(const app_state_t *app, const ws_tab_desc_t *d, float x, boo
 	return tw;
 }
 
+static void screen_closing(app_state_t *app)
+{
+	const float w = (float)GetScreenWidth();
+	const float h = (float)GetScreenHeight();
+	const Rectangle box = { (w - 560.0f) * 0.5f, (h - 150.0f) * 0.5f, 560.0f, 150.0f };
+	char line[200];
+
+	draw_tui_topbar(app, "/ closing-session");
+	tui_box(box, "CLOSING SESSION", NULL, TUI_BORDER_HI, TUI_AMBER, TUI_PANEL, app->tr.font_bold);
+	tui_spinner((Vector2){ box.x + 54.0f, box.y + 76.0f }, 22.0f, TUI_AMBER);
+	snprintf(line, sizeof(line), "Closing %.120s", app->sess.name[0] ? app->sess.name : path_basename(app->rom_path));
+	DrawTextEx(app->tr.font_bold, line, (Vector2){ box.x + 100.0f, box.y + 46.0f }, 15.0f, 0.0f, TUI_BRIGHT);
+	DrawTextEx(app->tr.font_reg, "The agent is asked to stop, with everything it started.", (Vector2){ box.x + 100.0f, box.y + 72.0f }, 13.5f, 0.0f, TUI_MUTED);
+	DrawTextEx(app->tr.font_reg, "It is given a moment to do so by itself.", (Vector2){ box.x + 100.0f, box.y + 92.0f }, 13.5f, 0.0f, TUI_MUTED);
+	while(GetCharPressed())
+	{
+	}
+
+	activity_view_poll(&app->activity);
+	if(app->closing && plat_task_done(app->closing))
+	{
+		app->closing = NULL;
+	}
+	if(!app->closing && !activity_view_busy(&app->activity))
+	{
+		close_to_sessions(app);
+	}
+}
+
 static void screen_workspace(app_state_t *app)
 {
 	const float w = (float)GetScreenWidth();
@@ -2728,7 +3145,7 @@ static void screen_workspace(app_state_t *app)
 		if(!app->pty_alive)
 		{
 			// Nothing is running that closing would stop.
-			close_to_sessions(app);
+			begin_close(app);
 			return;
 		}
 		app->confirm_close = true;
@@ -2822,8 +3239,7 @@ static void screen_workspace(app_state_t *app)
 
 		if(do_quit)
 		{
-			app->confirm_close = false;
-			close_to_sessions(app);
+			begin_close(app);
 			return;
 		}
 		if(do_cancel)
@@ -2849,6 +3265,7 @@ int main(int argc, const char *argv[])
 	// is known about each ROM. Nothing of it is in the checkout.
 	char kept[1024];
 	config_load(&app.cfg);
+	memcpy(emu_bindings, app.cfg.bindings, sizeof(emu_bindings));
 	config_dir(&app.cfg, kept, sizeof(kept));
 	studio_sessions_root(kept, app.sessions_root, sizeof(app.sessions_root));
 	snprintf(app.data_dir, sizeof(app.data_dir), "%s/data", kept);
@@ -2944,6 +3361,20 @@ int main(int argc, const char *argv[])
 
 	term_renderer_init(&app.tr, app.assets_dir, 16.0f);
 
+#ifndef PNES_WIN
+	// The icon of the window (res/regen_icon.py). On Windows the window has it from the executable.
+	{
+		char icon_path[1200];
+		snprintf(icon_path, sizeof(icon_path), "%s/logo.png", app.assets_dir);
+		if(plat_file_exists(icon_path))
+		{
+			const Image icon = LoadImage(icon_path);
+			SetWindowIcon(icon);
+			UnloadImage(icon);
+		}
+	}
+#endif
+
 	crt_intro_t crt;
 	crt_intro_init(&crt, GetScreenWidth(), GetScreenHeight());
 
@@ -2970,6 +3401,7 @@ int main(int argc, const char *argv[])
 			case SCREEN_GOAL:			screen_goal(&app); break;
 			case SCREEN_CONFIRM_LAUNCH:	screen_confirm_launch(&app); break;
 			case SCREEN_WORKSPACE:		screen_workspace(&app); break;
+			case SCREEN_CLOSING:		screen_closing(&app); break;
 		}
 
 		if(use_crt)
@@ -2982,6 +3414,10 @@ int main(int argc, const char *argv[])
 		}
 	}
 
+	// The window goes first. The agent of a session that is still open is ended after it: that takes the moment
+	// the agent is given, which a window that is going is not kept for.
+	plat_pty_t *last_agent = app.pty;
+	app.pty = NULL;
 	crt_intro_shutdown(&crt);
 	models_shutdown(&app.models);
 	ui_picker_free(&app.picker);
@@ -2991,5 +3427,10 @@ int main(int argc, const char *argv[])
 	free(app.sessions);
 	term_renderer_free(&app.tr);
 	CloseWindow();
+	if(app.closing)
+	{
+		plat_task_join(app.closing);
+	}
+	plat_pty_close(last_agent);
 	return 0;
 }

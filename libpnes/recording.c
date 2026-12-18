@@ -103,7 +103,7 @@ static pnes_recording_t *recording_of_savestate(const char *path)
 	}
 	else
 	{
-		rec = recording_build(st->log, NULL, st->cmd, st->frame, true, false);
+		rec = recording_build(st->log, st->log2, st->cmd, st->frame, true, PNES_SAVESTATE_VERSION == st->version);
 	}
 	pnes_savestate_free(st);
 	return rec;

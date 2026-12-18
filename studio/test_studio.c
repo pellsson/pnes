@@ -7,6 +7,7 @@
 #include "session_store.h"
 #include "term.h"
 
+#include <raylib.h>
 #include <savestate.h>
 
 #include <stdio.h>
@@ -54,6 +55,45 @@ static bool write_bookmark(const char *dir, const char *rom_id, int id, u32 fram
 	st.cmd = cmd;
 	snprintf(path, sizeof(path), "%s/%s-bm-%d.pnessave", dir, rom_id, id);
 	return (frame <= sizeof(log)) && pnes_savestate_write(path, &st);
+}
+
+// What a task does: counts to what it was given, a little at a time.
+static volatile int g_task_count = 0;
+
+static void count_task(void *arg)
+{
+	const int to = *(const int *)arg;
+	const u64 until = plat_get_ms() + 60;
+	while(plat_get_ms() < until)
+	{
+	}
+	g_task_count = to;
+}
+
+static void test_tasks(void)
+{
+	printf("=== Tasks ===\n");
+	int first = 7, second = 9;
+	plat_task_t *t = plat_task_start(count_task, &first);
+	check(NULL != t, "a task is started");
+	if(t)
+	{
+		const bool at_once = plat_task_done(t);
+		const u64 until = plat_get_ms() + 5000;
+		bool done = at_once;
+		while(!done && (plat_get_ms() < until))
+		{
+			done = plat_task_done(t);
+		}
+		check(!at_once && done && (7 == g_task_count), "it is not done at once, and is done when it has done its work");
+	}
+	t = plat_task_start(count_task, &second);
+	check(NULL != t, "another is started");
+	if(t)
+	{
+		plat_task_join(t);
+		check(9 == g_task_count, "and waited for");
+	}
 }
 
 static char g_reply_buf[256];
@@ -278,6 +318,9 @@ static void test_bookmarks_and_agent(void)
 	check((NULL != strstr(prompt, "pnes-improve-tas")) && (NULL != strstr(prompt, "smb.nes")) && (NULL != strstr(prompt, "smbwarp.fm2")) && (NULL != strstr(prompt, "warpless")),
 		"improve prompt built");
 
+	agent_build_prompt(WORKFLOW_PLAYGROUND, "smb.nes", NULL, "left over from another session", &bms, prompt, sizeof(prompt));
+	check(0 == prompt[0], "nothing is asked of the agent of a playground");
+
 	check(bookmarks_delete_all(save_dir, rom_id), "bookmarks_delete_all");
 	snprintf(p, sizeof(p), "%s/%s-3.pnessave", save_dir, rom_id);
 	check(bookmarks_load(&bms, save_dir, rom_id) && (0 == bms.count) && plat_file_exists(p), "all bookmarks removed, and no other save state");
@@ -388,6 +431,81 @@ static void test_bookmarks_and_agent(void)
 		models_shutdown(&cat);
 	}
 
+	// What the keys and the controllers are bound to.
+	{
+		emu_binding_t b[EMU_ACTION_COUNT];
+		char name[64], key[24];
+		bool named = true;
+
+		memset(b, 0x7F, sizeof(b));
+		emu_bindings_default(b, 0, EMU_ACTION_COUNT);
+		check((KEY_X == b[EMU_P1_A].key) && (KEY_Z == b[EMU_P1_B].key) && (KEY_A == b[EMU_P1_SELECT].key) && (KEY_S == b[EMU_P1_START].key)
+			&& (KEY_UP == b[EMU_P1_UP].key) && (KEY_RIGHT == b[EMU_P1_RIGHT].key) && (0 == b[EMU_P1_A].pad) && (0 != b[EMU_P1_A].button),
+			"the first controller: the keys it always had, and the first pad");
+		check((0 == b[EMU_P2_A].key) && (1 == b[EMU_P2_A].pad) && (b[EMU_P1_A].button == b[EMU_P2_A].button) && (0 == b[EMU_P2_RIGHT].key) && (0 != b[EMU_P2_RIGHT].button),
+			"the second controller: the second pad, and no keys");
+		check((KEY_SPACE == b[EMU_PAUSE].key) && (KEY_PERIOD == b[EMU_STEP].key) && (KEY_COMMA == b[EMU_REWIND].key) && (KEY_F == b[EMU_FAST_FORWARD].key)
+			&& (KEY_B == b[EMU_BOOKMARK].key) && (0 == b[EMU_REWIND].button) && (0 == b[EMU_SAVE_STATE].key) && (0 == b[EMU_LOAD_STATE].button),
+			"the emulator's own: the keys they always had, nothing on a pad, and saving and loading for someone to bind");
+		for(int a = 0; a < EMU_ACTION_COUNT; ++a)
+		{
+			named = named && emu_action_name((emu_action_t)a)[0] && emu_action_id((emu_action_t)a)[0] && emu_binding_valid(b + a);
+			for(int o = 0; o < a; ++o)
+			{
+				named = named && (0 != strcmp(emu_action_id((emu_action_t)a), emu_action_id((emu_action_t)o)))
+					&& (!b[a].key || (b[a].key != b[o].key)) && (!b[a].button || (b[a].button != b[o].button) || (b[a].pad != b[o].pad));
+			}
+		}
+		check(named, "every action has a name and a name of its own to be written down by, and no two the same key or button");
+
+		emu_binding_name(b + EMU_P1_A, name, sizeof(name));
+		check(0 == strcmp(name, "X / Pad1 A"), "a binding is called by its key and its button");
+		emu_binding_name(b + EMU_P2_UP, name, sizeof(name));
+		check(0 == strcmp(name, "Pad2 D-Up"), "by its button alone");
+		emu_binding_name(b + EMU_PAUSE, name, sizeof(name));
+		check(0 == strcmp(name, "Space"), "by its key alone");
+		emu_binding_name(b + EMU_SAVE_STATE, name, sizeof(name));
+		check(0 == strcmp(name, "--"), "and one that has neither says so");
+		b[EMU_LOAD_STATE] = (emu_binding_t){ KEY_F5, 2, EMU_STICK + 3 };
+		emu_binding_name(b + EMU_LOAD_STATE, name, sizeof(name));
+		check(0 == strcmp(name, "F5 / Pad3 LS Down"), "a stick pushed one way is a button");
+		b[EMU_LOAD_STATE] = (emu_binding_t){ 0, 0, EMU_STICK + 4 };
+		emu_binding_name(b + EMU_LOAD_STATE, name, sizeof(name));
+		check(0 == strcmp(name, "Pad1 RS Left"), "of either stick");
+		b[EMU_LOAD_STATE] = (emu_binding_t){ 0, 0, 0 };
+		emu_key_name(KEY_KP_3, key, sizeof(key));
+		check(0 == strcmp(key, "Num 3"), "a key of the keypad");
+		emu_key_name(KEY_COMMA, key, sizeof(key));
+		check(0 == strcmp(key, ","), "a key that is a character");
+		emu_key_name(KEY_LEFT_SHIFT, key, sizeof(key));
+		check(0 == strcmp(key, "L Shift"), "a key that has a name");
+
+		const emu_binding_t key_x = { KEY_X, 0, 0 };
+		const emu_binding_t pad_a = { 0, 0, b[EMU_P1_A].button };
+		const s32 button_a = b[EMU_P1_A].button;
+		emu_binding_set(b, EMU_REWIND, &key_x);
+		check((KEY_X == b[EMU_REWIND].key) && (0 == b[EMU_P1_A].key) && (button_a == b[EMU_P1_A].button), "a key given to an action is taken from the one that had it, which keeps its button");
+		emu_binding_set(b, EMU_FAST_FORWARD, &pad_a);
+		check((button_a == b[EMU_FAST_FORWARD].button) && (KEY_F == b[EMU_FAST_FORWARD].key) && (0 == b[EMU_P1_A].button) && (button_a == b[EMU_P2_A].button),
+			"and so is a button, of that pad only: the action keeps its key");
+		emu_bindings_default(b, EMU_P1_A, EMU_PAUSE);
+		check((KEY_X == b[EMU_P1_A].key) && (button_a == b[EMU_P1_A].button) && (0 == b[EMU_REWIND].key) && (0 == b[EMU_FAST_FORWARD].button) && (KEY_F == b[EMU_FAST_FORWARD].key),
+			"the controllers as they were to begin with: what of theirs another action had, it has no more");
+
+		const emu_binding_t bad[] = { { -1, 0, 0 }, { KEY_KB_MENU + 1, 0, 0 }, { 0, EMU_GAMEPADS, 1 }, { 0, -1, 1 }, { 0, 0, GAMEPAD_BUTTON_RIGHT_THUMB + 1 }, { 0, 0, EMU_STICK_END }, { 0, 0, -2 } };
+		const emu_binding_t good[] = { { 0, 0, 0 }, { KEY_KB_MENU, 3, GAMEPAD_BUTTON_RIGHT_THUMB }, { 0, 0, EMU_STICK }, { 0, 0, EMU_STICK_END - 1 } };
+		bool told = true;
+		for(size_t i = 0; i < (sizeof(bad) / sizeof(bad[0])); ++i)
+		{
+			told = told && !emu_binding_valid(bad + i);
+		}
+		for(size_t i = 0; i < (sizeof(good) / sizeof(good[0])); ++i)
+		{
+			told = told && emu_binding_valid(good + i);
+		}
+		check(told, "a binding is of a key, a pad and a button there are");
+	}
+
 	// Config round-trip
 	{
 		studio_config_t wcfg, rcfg;
@@ -400,6 +518,9 @@ static void test_bookmarks_and_agent(void)
 		snprintf(wcfg.agent_model[AGENT_CLAUDE], sizeof(wcfg.agent_model[AGENT_CLAUDE]), "opus");
 		snprintf(wcfg.agent_effort[AGENT_CLAUDE], sizeof(wcfg.agent_effort[AGENT_CLAUDE]), "max");
 		wcfg.keep_game_running = true;
+		emu_bindings_default(wcfg.bindings, 0, EMU_ACTION_COUNT);
+		wcfg.bindings[EMU_REWIND] = (emu_binding_t){ KEY_R, 2, EMU_STICK + 1 };
+		wcfg.bindings[EMU_P2_START] = (emu_binding_t){ 0, 0, 0 };
 		check(config_save(&wcfg), "config_save");
 		// Read back via direct parse check
 		char *raw = NULL;
@@ -423,6 +544,23 @@ static void test_bookmarks_and_agent(void)
 			&& (0 == strcmp(rcfg.agent_effort[AGENT_CLAUDE], "max"))
 			&& rcfg.keep_game_running,
 			"config_load reads the model, effort and keep_game_running");
+		check(0 == memcmp(rcfg.bindings, wcfg.bindings, sizeof(wcfg.bindings)), "and what the keys and the controllers are bound to");
+
+		// A configuration of before there were bindings, and one with lines that say nothing there is.
+		{
+			const char *old_cfg = "last_dir=/tmp/roms\nkeep_game_running=1\n";
+			const char *odd_cfg = "bind_pause=80,0,0\nbind_rewind=999999,0,0\nbind_step=46,9,1\nbind_p1_a=65,0,40\nbind_nosuch=1,0,0\nbind_bookmark=x\n";
+			emu_binding_t first[EMU_ACTION_COUNT];
+			studio_config_t ocfg;
+			emu_bindings_default(first, 0, EMU_ACTION_COUNT);
+			check(plat_write_file_atomic(wcfg.config_path, old_cfg, strlen(old_cfg)), "write a configuration without bindings");
+			config_load(&ocfg);
+			check(ocfg.keep_game_running && (0 == memcmp(ocfg.bindings, first, sizeof(first))), "without them the keys are what they are to begin with");
+			check(plat_write_file_atomic(wcfg.config_path, odd_cfg, strlen(odd_cfg)), "write bindings that are not all bindings");
+			config_load(&ocfg);
+			first[EMU_PAUSE] = (emu_binding_t){ KEY_P, 0, 0 };
+			check(0 == memcmp(ocfg.bindings, first, sizeof(first)), "a key, a controller or a button there is not, and an action there is not, change nothing");
+		}
 		wcfg.keep_game_running = false;
 		check(config_save(&wcfg), "config_save again");
 		config_load(&rcfg);
@@ -433,12 +571,21 @@ static void test_bookmarks_and_agent(void)
 	{
 		activity_data_t ad;
 		activity_data_init(&ad, save_dir);
-		check(plat_mkdir_p(ad.media_dir), "create media dir");
+		check(studio_session_make_dirs(save_dir) && plat_dir_exists(ad.media_dir) && plat_dir_exists(ad.findings_dir), "the directories of a session");
 		char fm2[1200], png[1200];
-		snprintf(fm2, sizeof(fm2), "%s/finding-1.fm2", ad.media_dir);
-		snprintf(png, sizeof(png), "%s/finding-1.png", ad.media_dir);
+		snprintf(fm2, sizeof(fm2), "%s/finding-1.fm2", ad.findings_dir);
+		snprintf(png, sizeof(png), "%s/finding-1.png", ad.findings_dir);
 		plat_write_file_atomic(fm2, "version 3\n", 10);
 		plat_write_file_atomic(png, "PNG", 3);
+		{
+			char want[1200];
+			snprintf(want, sizeof(want), "%s/findings/findings.json", save_dir);
+			check(0 == strcmp(ad.findings_path, want), "the findings are in findings/");
+			snprintf(want, sizeof(want), "%s/logs/activity.json", save_dir);
+			check(0 == strcmp(ad.activity_path, want), "the activity is in logs/");
+			snprintf(want, sizeof(want), "%s/logs/activity", save_dir);
+			check(0 == strcmp(ad.media_dir, want), "and its pictures with it");
+		}
 
 		char act_json[2048];
 		snprintf(act_json, sizeof(act_json),
@@ -448,7 +595,8 @@ static void test_bookmarks_and_agent(void)
 
 		char find_json[4096];
 		snprintf(find_json, sizeof(find_json),
-			"{\"time\":\"2026-12-17 19:05:00\",\"rom\":\"smb.nes\",\"summary\":\"Found a clean wall clip.\",\"findings\":["
+			"{\"time\":\"2026-12-17 19:05:00\",\"rom\":\"smb.nes\",\"movie\":\"/gone/findings/finding-1.fm2\",\"movie_frames\":17880,"
+			"\"original\":\"/movies/smbwarp.fm2\",\"original_frames\":17882,\"summary\":\"Found a clean wall clip.\",\"findings\":["
 			"{\"id\":1,\"type\":\"input_sequence\",\"title\":\"Pipe Wall Clip\",\"description\":\"Clips right into pipe\",\"start_frame\":400,\"hit_frame\":420,\"frames_saved\":12,\"verified\":true,\"fm2\":\"%.1024s\",\"screenshot\":\"%.1024s\"}]}",
 			fm2, png);
 		check(plat_write_file_atomic(ad.findings_path, find_json, strlen(find_json)), "write findings json");
@@ -456,7 +604,26 @@ static void test_bookmarks_and_agent(void)
 		check(activity_data_poll(&ad) && (1 == ad.num_items) && ad.has_findings && (1 == ad.num_findings)
 			&& (400 == ad.findings[0].start_frame) && (0 == strcmp(ad.findings[0].title, "Pipe Wall Clip")),
 			"activity_data_poll parses progress and findings");
+		check((0 == strcmp(ad.movie, fm2)) && (17880 == ad.movie_frames) && (0 == strcmp(ad.original, "/movies/smbwarp.fm2")) && (17882 == ad.original_frames),
+			"and the whole movie the run made, with the one it was made from");
 		check(0 == strcmp(ad.dir, save_dir), "and it is all of the one directory, the session's");
+
+		// A movie and a picture written down where they no longer are, as by a session that was moved: found
+		// by their names, where such files are kept.
+		char shot[1200];
+		snprintf(shot, sizeof(shot), "%s/prog-1.png", ad.media_dir);
+		plat_write_file_atomic(shot, "PNG", 3);
+		const char *moved_act = "{\"items\":[{\"id\":1,\"message\":\"m\",\"screenshot\":\"C:\\\\gone\\\\studio-media\\\\prog-1.png\"},"
+			"{\"id\":2,\"message\":\"n\",\"screenshot\":\"/gone/studio-media/prog-9.png\"}]}";
+		const char *moved_find = "{\"summary\":\"s\",\"findings\":[{\"id\":1,\"type\":\"glitch\",\"title\":\"t\",\"fm2\":\"/gone/studio-media/finding-1.fm2\",\"screenshot\":\"\"}]}";
+		ad.last_poll_ms = 0;
+		ad.activity_mtime = 0;
+		ad.findings_mtime = 0;
+		check(plat_write_file_atomic(ad.activity_path, moved_act, strlen(moved_act)) && plat_write_file_atomic(ad.findings_path, moved_find, strlen(moved_find))
+			&& activity_data_poll(&ad) && (2 == ad.num_items) && (1 == ad.num_findings), "activity and findings of a session that was moved");
+		check((0 == strcmp(ad.items[0].screenshot, shot)) && (0 == strcmp(ad.findings[0].fm2, fm2)), "a picture and a movie are found by their names");
+		check((0 == strcmp(ad.items[1].screenshot, "/gone/studio-media/prog-9.png")) && (0 == ad.findings[0].screenshot[0]), "one that is nowhere stays as written, and none stays none");
+		check((0 == ad.movie[0]) && (0 == ad.original[0]) && (0 == ad.movie_frames), "findings without a movie of their own have none");
 	}
 
 	plat_rmdir_rf(root);
@@ -504,6 +671,17 @@ static void test_sessions(void)
 	snprintf(a.goal, sizeof(a.goal), "%s", goal);
 	check(studio_session_create(root, &a), "create a session");
 	check((0 == strcmp(a.id, "super-mario-bros-w")) && plat_dir_exists(a.dir) && (19 == strlen(a.created)), "it is a directory named for its ROM, as it has no name");
+	{
+		static const char *const subs[] = { SESSION_FINDINGS, SESSION_BOOKMARKS, SESSION_LOGS, SESSION_ACTIVITY, SESSION_TEMP };
+		bool all = true;
+		for(size_t i = 0; i < (sizeof(subs) / sizeof(subs[0])); ++i)
+		{
+			studio_session_path(a.dir, subs[i], NULL, p, sizeof(p));
+			all = all && plat_dir_exists(p);
+		}
+		studio_session_path(a.dir, SESSION_TEMP, "x.tmp", p, sizeof(p));
+		check(all && (strlen(p) > 11) && (0 == strcmp(p + strlen(p) - 11, "/temp/x.tmp")), "with a directory for its findings, its bookmarks, its logs and what is temporary");
+	}
 
 	studio_session_t b;
 	check(studio_session_load(a.dir, &b), "load it");
@@ -523,6 +701,19 @@ static void test_sessions(void)
 	snprintf(c.replay_rel, sizeof(c.replay_rel), "../movies/run.fm2");
 	check(studio_session_create(root, &c) && (0 == strcmp(c.id, "super-mario-bros-w-2")) && (0 != strcmp(c.dir, a.dir)), "a second session has its own directory");
 	check(studio_session_load(c.dir, &b) && (WORKFLOW_IMPROVE == b.workflow) && (0 == strcmp(b.replay_rel, "../movies/run.fm2")) && (0 == b.goal[0]), "a movie and no goal");
+
+	// A playground: a ROM, an agent, and nothing asked of it.
+	{
+		studio_session_t play;
+		memset(&play, 0, sizeof(play));
+		snprintf(play.agent, sizeof(play.agent), "claude");
+		snprintf(play.name, sizeof(play.name), "just playing");
+		play.workflow = WORKFLOW_PLAYGROUND;
+		snprintf(play.rom_path, sizeof(play.rom_path), "%s", a.rom_path);
+		check(studio_session_create(root, &play) && studio_session_load(play.dir, &b) && (WORKFLOW_PLAYGROUND == b.workflow) && !b.setup && (0 == b.goal[0]),
+			"a playground session is kept as one");
+		check(studio_session_delete(&play), "delete it");
+	}
 
 	// A session that was given a name, and is being set up: no agent was started on it yet.
 	const char *name = "1-2 pipe \"clip\", {\"goal\": \"x\"}";
@@ -548,6 +739,84 @@ static void test_sessions(void)
 	check(plat_write_file_atomic(p, old_json, strlen(old_json)) && studio_session_load(d.dir, &b) && !b.setup && (0 == b.name[0]) && (0 == strcmp(b.goal, "g")),
 		"a session of before names: started, without a name");
 	check(studio_session_delete(&d) && !plat_dir_exists(d.dir), "delete the named session");
+
+	// A session of before its directory had directories of its own: put in order when it is loaded, once.
+	{
+		static const struct
+		{
+			const char *was;
+			const char *is;
+		}
+		files[] = {
+			{ "studio-chat-20261217-101010.log", "logs/chat-20261217-101010.log" },
+			{ "studio-chat-20261217-101010.raw.log", "logs/chat-20261217-101010.raw.log" },
+			{ "studio-activity.json", "logs/activity.json" },
+			{ "studio-stats.json", "logs/stats.json" },
+			{ "studio-live.json", "temp/live.json" },
+			{ "studio-findings.json", "findings/findings.json" },
+			{ "report.md", "findings/report.md" },
+			{ "playground.pnessave", "temp/playground.pnessave" },
+			{ "0123456789abcdef0123456789abcdef01234567-bm-1.pnessave", "bookmarks/0123456789abcdef0123456789abcdef01234567-bm-1.pnessave" },
+			{ "0123456789abcdef0123456789abcdef01234567-3.pnessave", "bookmarks/0123456789abcdef0123456789abcdef01234567-3.pnessave" },
+			{ "gui-branch0.fm2", "temp/gui-branch0.fm2" },
+			{ "play-branch2.fm2", "temp/play-branch2.fm2" },
+			{ "studio-media/prog-1.png", "logs/activity/prog-1.png" },
+			{ "studio-media/finding-1.fm2", "findings/finding-1.fm2" },
+			{ "studio-media/finding-1.png", "findings/finding-1.png" },
+			{ "studio-agent.json", "studio-agent.json" },
+			{ "studio-mcp-state.json", "studio-mcp-state.json" },
+			{ "my-own.fm2", "my-own.fm2" },
+			{ "notes/kept.txt", "notes/kept.txt" }
+		};
+		const size_t num_files = sizeof(files) / sizeof(files[0]);
+		char flat[700], media[800];
+		studio_session_t old;
+		bool made = true, moved = true;
+
+		snprintf(flat, sizeof(flat), "%s/flat-session", root);
+		snprintf(media, sizeof(media), "%s/studio-media", flat);
+		made = plat_mkdir_p(media);
+		snprintf(media, sizeof(media), "%s/notes", flat);
+		made = plat_mkdir_p(media) && made;
+		for(size_t i = 0; i < num_files; ++i)
+		{
+			snprintf(p, sizeof(p), "%s/%s", flat, files[i].was);
+			made = plat_write_file_atomic(p, files[i].was, strlen(files[i].was)) && made;
+		}
+		const char *flat_json = "{\n\t\"version\": 1,\n\t\"id\": \"flat-session\",\n\t\"updated\": \"2026-12-01 10:00:00\",\n\t\"agent\": \"claude\",\n"
+			"\t\"rom_path\": \"/roms/x.nes\",\n\t\"name\": \"Flat\",\n\t\"goal\": \"g\"\n}\n";
+		snprintf(p, sizeof(p), "%s/session.json", flat);
+		check(made && plat_write_file_atomic(p, flat_json, strlen(flat_json)), "a session as they were: everything in the one directory");
+
+		check(studio_session_load(flat, &old) && (0 == strcmp(old.name, "Flat")) && old.has_findings, "it is loaded, and has its findings");
+		for(size_t i = 0; i < num_files; ++i)
+		{
+			char *text = NULL;
+			size_t len = 0;
+			snprintf(p, sizeof(p), "%s/%s", flat, files[i].is);
+			const bool there = plat_read_file(p, &text, &len) && (len == strlen(files[i].was)) && (0 == memcmp(text, files[i].was, len));
+			free(text);
+			snprintf(p, sizeof(p), "%s/%s", flat, files[i].was);
+			if(!there || ((0 != strcmp(files[i].was, files[i].is)) && plat_file_exists(p)))
+			{
+				moved = false;
+				printf("    not where it belongs: %s\n", files[i].was);
+			}
+		}
+		snprintf(media, sizeof(media), "%s/studio-media", flat);
+		check(moved && !plat_dir_exists(media), "every file it had is where such files now are, and what is not known is where it was");
+
+		char *json = NULL;
+		snprintf(p, sizeof(p), "%s/session.json", flat);
+		check(plat_read_file(p, &json, NULL) && (NULL != strstr(json, "\"version\": 2")) && (NULL != strstr(json, "\"updated\": \"2026-12-01 10:00:00\"")),
+			"its session.json says so, and not that it was used");
+		free(json);
+
+		// Once: what is in the session's directory after that is where someone put it.
+		snprintf(p, sizeof(p), "%s/studio-live.json", flat);
+		check(plat_write_file_atomic(p, "{}", 2) && studio_session_load(flat, &old) && plat_file_exists(p), "a session in order is left as it is");
+		check(studio_session_delete(&old) && !plat_dir_exists(flat), "delete it");
+	}
 
 	// The agent's id for the conversation: the one studio chose, unless the agent told the MCP server its own.
 	char id[128], uuid[37], uuid2[37];
@@ -578,7 +847,7 @@ static void test_sessions(void)
 		plat_write_file_atomic(p, raw, raw_len);
 	}
 	free(raw);
-	snprintf(p, sizeof(p), "%s/studio-findings.json", c.dir);
+	studio_session_path(c.dir, SESSION_FINDINGS, "findings.json", p, sizeof(p));
 	plat_write_file_atomic(p, "{}", 2);
 	snprintf(p, sizeof(p), "%s/not-a-session", root);
 	plat_mkdir_p(p);
@@ -733,6 +1002,7 @@ int main(void)
 	test_terminal();
 	test_bookmarks_and_agent();
 	test_sessions();
+	test_tasks();
 	test_text_edit(&g_checks, &g_failed);
 	test_text_field(&g_checks, &g_failed);
 #ifndef _WIN32

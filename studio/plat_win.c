@@ -169,6 +169,11 @@ bool plat_write_file_atomic(const char *path, const void *data, size_t len)
 	return 0 != MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING);
 }
 
+bool plat_move_file(const char *src, const char *dst)
+{
+	return 0 != MoveFileA(src, dst);
+}
+
 bool plat_copy_file(const char *src, const char *dst)
 {
 	char *buf = NULL;
@@ -600,6 +605,55 @@ bool plat_pty_alive(plat_pty_t *p, int *exit_code)
 		*exit_code = p->exit_code;
 	}
 	return !p->exited;
+}
+
+struct plat_task
+{
+	HANDLE thread;
+	void (*fn)(void *arg);
+	void *arg;
+};
+
+static DWORD WINAPI task_thread(LPVOID arg)
+{
+	plat_task_t *t = (plat_task_t *)arg;
+	t->fn(t->arg);
+	return 0;
+}
+
+plat_task_t *plat_task_start(void (*fn)(void *arg), void *arg)
+{
+	plat_task_t *t = calloc(1, sizeof(*t));
+	if(!t)
+	{
+		return NULL;
+	}
+	t->fn = fn;
+	t->arg = arg;
+	if(NULL == (t->thread = CreateThread(NULL, 0, task_thread, t, 0, NULL)))
+	{
+		free(t);
+		return NULL;
+	}
+	return t;
+}
+
+bool plat_task_done(plat_task_t *t)
+{
+	if(WAIT_OBJECT_0 != WaitForSingleObject(t->thread, 0))
+	{
+		return false;
+	}
+	CloseHandle(t->thread);
+	free(t);
+	return true;
+}
+
+void plat_task_join(plat_task_t *t)
+{
+	WaitForSingleObject(t->thread, INFINITE);
+	CloseHandle(t->thread);
+	free(t);
 }
 
 void plat_pty_close(plat_pty_t *p)

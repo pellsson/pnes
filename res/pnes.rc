@@ -1,0 +1,3 @@
+// The icon of the programs. GLFW gives its windows the icon resource of this name, and as the first icon of the
+// executable it is the one a file view shows for it. Made by res/regen_icon.py from res/iconfull.png.
+GLFW_ICON ICON "pnes.ico"

@@ -200,16 +200,16 @@ static bool test_state_files(const session_t *se, session_t *again, int id, int 
 	snprintf(bad, sizeof(bad), "%s/%s-damaged.pnessave", session_dir, se->rom_id);
 	snprintf(long_title, sizeof(long_title), "%s/%s-long.pnessave", session_dir, se->rom_id);
 
-	const bool says = pnes_savestate_info(bm, &info) && (PNES_SAVESTATE_VERSION == info.version) && (mark == info.frame) && info.has_rom
+	const bool says = pnes_savestate_info(bm, &info) && (3 == info.version) && (mark == info.frame) && info.has_rom
 		&& (0 == memcmp(info.rom_sha1, pnes->rom_sha1, sizeof(info.rom_sha1))) && (0 != info.saved_at)
-		&& (0 == strcmp(info.title, "self test \"with quotes\"")) && (0 == info.note[0]) && !info.snap && !info.log && !info.cmd;
+		&& (0 == strcmp(info.title, "self test \"with quotes\"")) && (0 == info.note[0]) && !info.snap && !info.log && !info.log2 && !info.cmd;
 	printf("%s: a bookmark says its frame, its ROM and its title\n", says ? "ok  " : "FAIL");
 	ok = ok && says;
 
 	ok = session_load_file(again, bm) && test_same("a bookmark loaded as a save state", ref, ref_lag, mark, again) && ok;
 
 	// Its inputs came along: the session goes back from there, and bookmarks on.
-	session_run_frame(again, 0x80);
+	session_run_frame(again, 0x80, 0);
 	const int id3 = session_bookmark_note(again, "made after loading one", "with a note for the AI");
 	char bm3[600];
 	session_bookmark_path(session_dir, se->rom_id, id3, bm3, sizeof(bm3));
@@ -260,7 +260,8 @@ static bool test_state_files(const session_t *se, session_t *again, int id, int 
 		{ "cut off in the header", 30, 0, 0, true },
 		{ "without its last byte", -1, 0, 0, true },
 		{ "another magic", 0, 0x53454E51, 4, false },
-		{ "a version from the future", 8, 4, 4, false },
+		{ "a version from the future", 8, 5, 4, false },
+		{ "a second controller it does not have", 8, 4, 4, false },
 		{ "more frames than there are", 12, 0xFFFFFFFF, 4, false },
 		{ "a few frames more than it holds", 12, 464, 4, false },
 		{ "no snapshot", 20, 0, 4, false },
@@ -303,6 +304,57 @@ static bool test_state_files(const session_t *se, session_t *again, int id, int 
 	remove(bad);
 	remove(long_title);
 	remove(bm3);
+	return ok;
+}
+
+// The second controller is in the movie as the first is: gone back over, kept in a save state, and what a save
+// state is rebuilt from. `se` is at `mark`, with a first controller only.
+static bool test_second_pad(session_t *se, u32 mark)
+{
+	const u32 end = mark + 90;
+	char path[600];
+	pnes_savestate_t info;
+	pnes_snapshot_t *ref = pnes_snapshot_create();
+	bool ok = (NULL != ref);
+
+	for(u32 f = mark; ok && (f < end); ++f)
+	{
+		session_run_frame(se, test_pad(f), (u8)((test_pad(f + 7) ^ 0x81) | 0x04));
+	}
+	pnes_snapshot_save(ref);
+	const u32 ref_lag = pnes->lag_frames;
+
+	ok = session_rewind(se, mark + 20) && ok;
+	for(u32 f = mark + 20; f < end; ++f)
+	{
+		session_run_frame(se, se->log[f], se->log2[f]);
+	}
+	ok = test_same("a second controller, gone back over and played again", ref, ref_lag, end, se) && ok;
+
+	const int id = session_bookmark(se, "two controllers");
+	session_bookmark_path(session_dir, se->rom_id, id, path, sizeof(path));
+	pnes_recording_t *rec = (id > 0) ? pnes_recording_load(path) : NULL;
+	const bool kept = rec && pnes_savestate_info(path, &info) && (PNES_SAVESTATE_VERSION == info.version) && (end == rec->num_frames) && rec->controllers[1]
+		&& (0 == memcmp(rec->controllers[0]->input_frame, se->log, end)) && (0 == memcmp(rec->controllers[1]->input_frame, se->log2, end))
+		&& (0 == rec->controllers[1]->input_frame[mark - 1]) && (0 != rec->controllers[1]->input_frame[mark]);
+	printf("%s: a save state with a second controller says so, and is the movie of both\n", kept ? "ok  " : "FAIL");
+	ok = ok && kept;
+	if(rec)
+	{
+		pnes_recording_free(rec);
+	}
+
+	// Rebuilt from its inputs: only with those of the second controller is it the same.
+	ok = session_save_slot(se, 5) && ok;
+	session_run_frame(se, 0, 0);
+	se->slots[4].stale = true;
+	ok = session_load_slot(se, 5) && test_same("a save state with a second controller rebuilt from its inputs", ref, ref_lag, end, se) && ok;
+
+	ok = session_rewind(se, mark) && ok;
+	remove(path);
+	snprintf(path, sizeof(path), "%s/%s-5.pnessave", session_dir, se->rom_id);
+	remove(path);
+	free(ref);
 	return ok;
 }
 
@@ -354,19 +406,19 @@ static int run_session_test(const char *rom, const char *dir)
 			pnes_snapshot_save(ref);
 			ref_lag = pnes->lag_frames;
 		}
-		session_run_frame(&se, test_pad(f));
+		session_run_frame(&se, test_pad(f), 0);
 	}
 
 	ok = session_rewind(&se, mark) && test_same("rewind 137 frames", ref, ref_lag, mark, &se) && ok;
 	ok = session_rewind(&se, mark - 1) && ok;
-	session_run_frame(&se, test_pad(mark - 1));
+	session_run_frame(&se, test_pad(mark - 1), 0);
 	ok = test_same("back one frame and forward again", ref, ref_lag, mark, &se) && ok;
 	ok = !session_rewind(&se, mark) && ok;
 
 	ok = session_save_slot(&se, 1) && ok;
 	for(u32 f = mark; f < (mark + 100); ++f)
 	{
-		session_run_frame(&se, (u8)(test_pad(f) ^ 0xC1));
+		session_run_frame(&se, (u8)(test_pad(f) ^ 0xC1), 0);
 	}
 	ok = session_load_slot(&se, 1) && test_same("save state", ref, ref_lag, mark, &se) && ok;
 	ok = session_rewind(&se, 200) && session_load_slot(&se, 1) && test_same("save state from further back", ref, ref_lag, mark, &se) && ok;
@@ -401,7 +453,7 @@ static int run_session_test(const char *rom, const char *dir)
 
 	for(u32 f = mark; f < reset_end; ++f)
 	{
-		session_run_frame(&se, test_pad(f));
+		session_run_frame(&se, test_pad(f), 0);
 	}
 	pnes_snapshot_save(plain);
 
@@ -410,7 +462,7 @@ static int run_session_test(const char *rom, const char *dir)
 	session_command(&se, SESSION_CMD_RESET);
 	for(u32 f = mark; f < reset_end; ++f)
 	{
-		session_run_frame(&se, test_pad(f));
+		session_run_frame(&se, test_pad(f), 0);
 	}
 	pnes_snapshot_save(ref_reset);
 	const u32 ref_reset_lag = pnes->lag_frames;
@@ -424,14 +476,14 @@ static int run_session_test(const char *rom, const char *dir)
 	ok = session_rewind(&se, mark + 7) && ok;
 	for(u32 f = mark + 7; f < reset_end; ++f)
 	{
-		session_run_frame(&se, test_pad(f));
+		session_run_frame(&se, test_pad(f), 0);
 	}
 	ok = test_same("rewind to after a reset, from before it", ref_reset, ref_reset_lag, reset_end, &se) && ok;
 
 	ok = session_save_slot(&se, 3) && ok;
 	for(u32 f = 0; f < 50; ++f)
 	{
-		session_run_frame(&se, 0x80);
+		session_run_frame(&se, 0x80, 0);
 	}
 	session_command(&se, SESSION_CMD_RESET);
 	ok = session_load_slot(&se, 3) && (0 == se.pending_cmd) && test_same("save state after a reset", ref_reset, ref_reset_lag, reset_end, &se) && ok;
@@ -439,7 +491,7 @@ static int run_session_test(const char *rom, const char *dir)
 	session_command(&se, SESSION_CMD_POWER);
 	for(u32 f = 0; f < idle; ++f)
 	{
-		session_run_frame(&se, 0);
+		session_run_frame(&se, 0, 0);
 	}
 	pnes_snapshot_save(ref_power);
 	const u32 ref_power_lag = pnes->lag_frames;
@@ -485,7 +537,7 @@ static int run_session_test(const char *rom, const char *dir)
 	}
 	ok = session_load_slot(&again, 1) && test_same("save state file", ref, ref_lag, mark, &again) && ok;
 	ok = !session_rewind(&again, mark - 10) && ok;
-	session_run_frame(&again, 0);
+	session_run_frame(&again, 0, 0);
 	ok = session_rewind(&again, mark) && test_same("rewind to a loaded save state", ref, ref_lag, mark, &again) && ok;
 
 	again.slots[0].stale = true;
@@ -506,6 +558,7 @@ static int run_session_test(const char *rom, const char *dir)
 		&& test_same("a movie with a reset and a power cycle, played on from", ref_power, ref_power_lag, reset_end + idle, &again) && ok;
 
 	ok = test_state_files(&se, &again, id, id2, ref, ref_lag, mark) && ok;
+	ok = test_second_pad(&again, mark) && ok;
 
 	free(ref);
 	free(ref_reset);

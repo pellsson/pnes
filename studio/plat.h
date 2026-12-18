@@ -23,6 +23,8 @@ bool plat_mkdir_p(const char *path);
 bool plat_remove_file(const char *path);
 bool plat_rmdir_rf(const char *path);
 bool plat_copy_file(const char *src, const char *dst);
+// To a name that is not taken. False, with the file where it was, if there is one of that name.
+bool plat_move_file(const char *src, const char *dst);
 bool plat_read_file(const char *path, char **out_buf, size_t *out_len);
 bool plat_write_file_atomic(const char *path, const void *data, size_t len);
 bool plat_getcwd(char *out, size_t size);
@@ -36,6 +38,13 @@ bool plat_open_dir(const char *path);
 // Takes `path` as a lock that lasts as long as the process does: the OS drops it when the process ends,
 // however it ends. False if another holder has it.
 bool plat_instance_lock(const char *path);
+
+// What takes a while runs on a thread of its own, so that the window goes on being one: fn(arg). NULL if there
+// was no thread to be had. It is asked whether it has ended, or waited for: after either it is gone.
+typedef struct plat_task plat_task_t;
+plat_task_t *plat_task_start(void (*fn)(void *arg), void *arg);
+bool plat_task_done(plat_task_t *t);
+void plat_task_join(plat_task_t *t);
 
 // Spawn a child command attached to a pseudo-terminal.
 // argv is NULL-terminated; env_kv is optional NULL-terminated array of "KEY=VALUE" strings.

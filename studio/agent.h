@@ -18,7 +18,8 @@ agent_kind_t;
 typedef enum studio_workflow
 {
 	WORKFLOW_SEARCH = 0,
-	WORKFLOW_IMPROVE
+	WORKFLOW_IMPROVE,
+	WORKFLOW_PLAYGROUND	// the game and the agent, and nothing asked of the agent: what it does is typed to it
 }
 studio_workflow_t;
 

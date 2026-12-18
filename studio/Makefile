@@ -3,7 +3,7 @@ OBJDIR=obj
 
 STUDIO_CORE=agent.c bookmarks.c config.c models.c activity_data.c session_store.c term.c
 STUDIO_UI=crt_intro.c term_render.c stats_view.c activity_view.c ui.c main.c
-EMU_SHARED=../pnesemu/emu_view.c ../pnesemu/session.c ../pnesemu/text_edit.c ../pnesemu/text_field.c
+EMU_SHARED=../pnesemu/emu_view.c ../pnesemu/emu_input.c ../pnesemu/session.c ../pnesemu/text_edit.c ../pnesemu/text_field.c
 
 DEFINES=
 INCLUDES=../libpnes ../pnesemu
@@ -11,6 +11,8 @@ INCLUDES=../libpnes ../pnesemu
 include ../build/make.platform
 
 ifeq ($(platform),windows)
+	# The icon of the executable, which its windows have too (res/pnes.rc).
+	ICON_RES=$(OBJDIR)/pnes.res
 	PLAT_SRC=plat_win.c
 	INCLUDES+=../thirdparty/raylib/include
 	LIBDIRS=../thirdparty/raylib/lib
@@ -29,7 +31,7 @@ STUDIO_TEST=$(OUTDIR)/studio-test$(EXE)
 
 CORE_OBJ=$(patsubst %.c,$(OBJDIR)/%$(OBJEXT),$(STUDIO_CORE) $(PLAT_SRC))
 UI_OBJ=$(patsubst %.c,$(OBJDIR)/%$(OBJEXT),$(STUDIO_UI))
-EMU_OBJ=$(OBJDIR)/emu_view$(OBJEXT) $(OBJDIR)/session$(OBJEXT) $(OBJDIR)/text_edit$(OBJEXT) $(OBJDIR)/text_field$(OBJEXT)
+EMU_OBJ=$(OBJDIR)/emu_view$(OBJEXT) $(OBJDIR)/emu_input$(OBJEXT) $(OBJDIR)/session$(OBJEXT) $(OBJDIR)/text_edit$(OBJEXT) $(OBJDIR)/text_field$(OBJEXT)
 TEST_OBJ=$(OBJDIR)/test_studio$(OBJEXT) $(OBJDIR)/test_text_edit$(OBJEXT) $(OBJDIR)/test_text_field$(OBJEXT)
 
 ALL_OBJ=$(CORE_OBJ) $(UI_OBJ) $(EMU_OBJ) $(TEST_OBJ)
@@ -48,13 +50,13 @@ test: $(STUDIO_TEST)
 
 $(ALL_OBJ): $(wildcard *.h) $(wildcard ../pnesemu/*.h) $(wildcard ../libpnes/*.h) ../libpnes/pnes.hybrid
 
-$(STUDIO_BIN): $(OBJDIR) $(CORE_OBJ) $(UI_OBJ) $(EMU_OBJ) $(OUTDIR)/$(LIBPNES)
+$(STUDIO_BIN): $(OBJDIR) $(CORE_OBJ) $(UI_OBJ) $(EMU_OBJ) $(ICON_RES) $(OUTDIR)/$(LIBPNES)
 	@echo Linking pnes-studio binary...
-	$(V)$(LD) $(CORE_OBJ) $(UI_OBJ) $(EMU_OBJ) $(LDFLAGS) $(LDDIRS) $(LIBS) $(OUTDIR)/$(LIBPNES) $(LDOUT)$@
+	$(V)$(LD) $(CORE_OBJ) $(UI_OBJ) $(EMU_OBJ) $(ICON_RES) $(LDFLAGS) $(LDDIRS) $(LIBS) $(OUTDIR)/$(LIBPNES) $(LDOUT)$@
 
-$(STUDIO_TEST): $(OBJDIR) $(CORE_OBJ) $(TEST_OBJ) $(OBJDIR)/session$(OBJEXT) $(OBJDIR)/text_edit$(OBJEXT) $(OBJDIR)/text_field$(OBJEXT) $(OUTDIR)/$(LIBPNES)
+$(STUDIO_TEST): $(OBJDIR) $(CORE_OBJ) $(TEST_OBJ) $(OBJDIR)/session$(OBJEXT) $(OBJDIR)/emu_input$(OBJEXT) $(OBJDIR)/text_edit$(OBJEXT) $(OBJDIR)/text_field$(OBJEXT) $(OUTDIR)/$(LIBPNES)
 	@echo Linking studio-test binary...
-	$(V)$(LD) $(CORE_OBJ) $(TEST_OBJ) $(OBJDIR)/session$(OBJEXT) $(OBJDIR)/text_edit$(OBJEXT) $(OBJDIR)/text_field$(OBJEXT) $(LDFLAGS) $(TEST_LIBS) $(OUTDIR)/$(LIBPNES) $(LDOUT)$@
+	$(V)$(LD) $(CORE_OBJ) $(TEST_OBJ) $(OBJDIR)/session$(OBJEXT) $(OBJDIR)/emu_input$(OBJEXT) $(OBJDIR)/text_edit$(OBJEXT) $(OBJDIR)/text_field$(OBJEXT) $(LDFLAGS) $(TEST_LIBS) $(OUTDIR)/$(LIBPNES) $(LDOUT)$@
 
 clean:
 	@echo Cleaning up studio build...
@@ -74,6 +76,14 @@ $(OBJDIR)/emu_view$(OBJEXT): ../pnesemu/emu_view.c
 	$(V)$(CC) $(CDEFS) $(CWARNFLAGS) $(INCS) $(CFLAGS) $(GENDEPS) $< $(COUT)$@ -c
 
 $(OBJDIR)/session$(OBJEXT): ../pnesemu/session.c
+	@echo Compiling $<
+	$(V)$(CC) $(CDEFS) $(CWARNFLAGS) $(INCS) $(CFLAGS) $(GENDEPS) $< $(COUT)$@ -c
+
+$(OBJDIR)/pnes.res: ../res/pnes.rc ../res/pnes.ico
+	@echo Compiling $<
+	$(V)rc.exe /nologo /i $(call make_path,../res) /fo $(call make_path,$@) $(call make_path,$<)
+
+$(OBJDIR)/emu_input$(OBJEXT): ../pnesemu/emu_input.c
 	@echo Compiling $<
 	$(V)$(CC) $(CDEFS) $(CWARNFLAGS) $(INCS) $(CFLAGS) $(GENDEPS) $< $(COUT)$@ -c
 

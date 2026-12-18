@@ -711,6 +711,11 @@ bool agent_install(const char *repo_root, agent_kind_t kind, char *err, size_t e
 
 void agent_build_prompt(studio_workflow_t wf, const char *rom_rel, const char *replay_rel, const char *goal, const studio_bookmark_list_t *bms, char *out, size_t out_size)
 {
+	if(WORKFLOW_PLAYGROUND == wf)
+	{
+		out[0] = 0;
+		return;
+	}
 	if(WORKFLOW_IMPROVE == wf)
 	{
 		size_t n = (size_t)snprintf(out, out_size,

@@ -86,6 +86,13 @@ static void fmt_size(u64 sz, char *out, size_t cap)
 	}
 }
 
+void tui_spinner(Vector2 at, float radius, Color col)
+{
+	const float turn = (float)(plat_get_ms() % 900) * (360.0f / 900.0f);
+	DrawRing(at, radius - 3.5f, radius, 0.0f, 360.0f, 48, Fade(col, 0.18f));
+	DrawRing(at, radius - 3.5f, radius, turn, turn + 96.0f, 24, col);
+}
+
 bool tui_key_repeat(int key, u64 *next_ms)
 {
 	const u64 now = plat_get_ms();
@@ -156,28 +163,79 @@ void tui_badge(float x, float y, const char *text, Color bg, Color fg, Font bold
 	DrawTextEx(bold, text, (Vector2){ x + 6.0f, y + 3.0f }, 13.0f, 0.0f, fg);
 }
 
+// The face of a button: lighter than what it is on, with a lit edge above and a shadow below, so that it is seen
+// to be one. Pushed in while the mouse holds it down.
+static void button_face(Rectangle r, Color accent, bool lit, bool enabled, bool held)
+{
+	const int x = (int)r.x, y = (int)r.y, w = (int)r.width, h = (int)r.height;
+	if(!enabled)
+	{
+		DrawRectangle(x, y, w, h, TUI_PANEL);
+		DrawRectangleLines(x, y, w, h, (Color){ 36, 44, 60, 255 });
+		return;
+	}
+	const Color face = lit ? (Color){ (unsigned char)(18 + (accent.r / 5)), (unsigned char)(22 + (accent.g / 5)), (unsigned char)(30 + (accent.b / 5)), 255 } : TUI_BUTTON;
+	if(held)
+	{
+		DrawRectangle(x, y, w, h, (Color){ (unsigned char)((face.r * 3) / 4), (unsigned char)((face.g * 3) / 4), (unsigned char)((face.b * 3) / 4), 255 });
+		DrawRectangle(x + 1, y + 1, w - 2, 2, (Color){ 0, 0, 0, 110 });
+	}
+	else
+	{
+		DrawRectangle(x, y, w, h, face);
+		DrawRectangle(x + 1, y + 1, w - 2, 1, (Color){ 255, 255, 255, 36 });
+		DrawRectangle(x + 1, y + h - 3, w - 2, 2, (Color){ 0, 0, 0, 96 });
+	}
+	DrawRectangleLines(x, y, w, h, lit ? accent : TUI_BUTTON_EDGE);
+}
+
 bool tui_action(Rectangle r, const char *key, const char *label, Font reg, Font bold, Color accent, bool focused, bool enabled)
 {
 	const bool hov = enabled && CheckCollisionPointRec(GetMousePosition(), r);
 	const bool lit = enabled && (hov || focused);
-	Color bg = lit ? (Color){ (unsigned char)(accent.r / 5), (unsigned char)(accent.g / 5), (unsigned char)(accent.b / 5), 255 } : TUI_PANEL;
-	Color border = !enabled ? (Color){ 36, 44, 60, 255 } : (lit ? accent : TUI_BORDER);
-	Color fg = !enabled ? TUI_MUTED : (lit ? TUI_BRIGHT : TUI_TEXT);
+	const bool held = hov && IsMouseButtonDown(MOUSE_BUTTON_LEFT);
+	const Color fg = !enabled ? TUI_MUTED : (lit ? TUI_BRIGHT : TUI_TEXT);
+	char kbuf[24] = "";
 
-	DrawRectangleRec(r, bg);
-	DrawRectangleLines((int)r.x, (int)r.y, (int)r.width, (int)r.height, border);
+	button_face(r, accent, lit, enabled, held);
 
-	float cx = r.x + 10.0f;
-	const float cy = r.y + ((r.height - 15.0f) * 0.5f);
+	// Its key and what it does, in the middle of it.
 	if(key && *key)
 	{
-		char kbuf[24];
 		snprintf(kbuf, sizeof(kbuf), "[%s]", key);
-		const Vector2 ksz = MeasureTextEx(bold, kbuf, 14.0f, 0.0f);
+	}
+	const float key_w = kbuf[0] ? (MeasureTextEx(bold, kbuf, 14.0f, 0.0f).x + 8.0f) : 0.0f;
+	const float label_w = MeasureTextEx(bold, label, 14.0f, 0.0f).x;
+	const float room = r.width - key_w - label_w;
+	float cx = r.x + ((room > 12.0f) ? (room * 0.5f) : 6.0f);
+	const float cy = r.y + ((r.height - 15.0f) * 0.5f) + (held ? 1.0f : 0.0f);
+	if(kbuf[0])
+	{
 		DrawTextEx(bold, kbuf, (Vector2){ cx, cy }, 14.0f, 0.0f, enabled ? accent : TUI_MUTED);
-		cx += ksz.x + 8.0f;
+		cx += key_w;
 	}
 	DrawTextEx(lit ? bold : reg, label, (Vector2){ cx, cy }, 14.0f, 0.0f, fg);
+	return hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+}
+
+bool tui_toggle(Rectangle r, const char *label, bool on, Font reg, Font bold, Color accent, bool enabled)
+{
+	const bool hov = enabled && CheckCollisionPointRec(GetMousePosition(), r);
+	const bool held = hov && IsMouseButtonDown(MOUSE_BUTTON_LEFT);
+	const float push = held ? 1.0f : 0.0f;
+	const float sw = 46.0f, sh = 18.0f;
+	const Rectangle track = { r.x + r.width - sw - 10.0f, r.y + ((r.height - sh) * 0.5f) + push, sw, sh };
+	const Rectangle knob = { on ? (track.x + sw - sh + 2.0f) : (track.x + 2.0f), track.y + 2.0f, sh - 4.0f, sh - 4.0f };
+	const Color dim = { (unsigned char)(accent.r / 3), (unsigned char)(accent.g / 3), (unsigned char)(accent.b / 3), 255 };
+
+	button_face(r, accent, hov, enabled, held);
+	DrawTextEx(hov ? bold : reg, label, (Vector2){ r.x + 10.0f, r.y + ((r.height - 15.0f) * 0.5f) + push }, 14.0f, 0.0f, !enabled ? TUI_MUTED : (hov ? TUI_BRIGHT : TUI_TEXT));
+
+	// The switch: over to the right and lit when on, with the word for it where the knob is not.
+	DrawRectangleRec(track, on ? dim : TUI_BG);
+	DrawRectangleLines((int)track.x, (int)track.y, (int)track.width, (int)track.height, on ? accent : TUI_BORDER);
+	DrawRectangleRec(knob, on ? accent : TUI_MUTED);
+	DrawTextEx(bold, on ? "ON" : "OFF", (Vector2){ on ? (track.x + 6.0f) : (track.x + sh + 2.0f), track.y + 3.0f }, 11.5f, 0.0f, on ? TUI_BRIGHT : TUI_MUTED);
 	return hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
 }
 
@@ -488,22 +546,21 @@ ui_picker_result_t ui_picker_draw(ui_picker_t *p, Rectangle r, const char *title
 
 	BeginScissorMode((int)list_r.x + 1, (int)list_r.y + 1, (int)inner_w + 2, (int)list_r.height - 2);
 	const Vector2 mp = GetMousePosition();
-	const bool mmoved = tui_mouse_moved();
 	for(int row_i = 0; (row_i < visible_rows) && ((p->scroll + row_i) < nvis); ++row_i)
 	{
 		const int vi = p->scroll + row_i;
 		const int ei = vis[vi];
 		const Rectangle row = { list_r.x + 2.0f, list_r.y + 2.0f + ((float)row_i * row_h), inner_w, row_h };
 		const bool hov = CheckCollisionPointRec(mp, row);
-		if(hov && (mmoved || IsMouseButtonPressed(MOUSE_BUTTON_LEFT)))
+		if(hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
 		{
 			p->cursor = vi;
 		}
 		const bool sel = (vi == p->cursor);
 
-		if(sel)
+		if(sel || hov)
 		{
-			DrawRectangleRec(row, TUI_SEL_BG);
+			DrawRectangleRec(row, sel ? TUI_SEL_BG : TUI_HOV_BG);
 		}
 
 		const bool is_parent = (-1 == ei);

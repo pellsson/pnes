@@ -1,5 +1,6 @@
 #include "activity_data.h"
 #include "plat.h"
+#include "session_store.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -90,6 +91,35 @@ static const char *find_obj_end(const char *ob)
 	return NULL;
 }
 
+// A movie or a picture is written down by its whole path. One that is not there (the session's directory was
+// moved, or was put in order since) is looked for by its name, where such files are now.
+static void find_media(const activity_data_t *ad, char *path, size_t size)
+{
+	const char *dirs[2] = { ad->findings_dir, ad->media_dir };
+	const char *name = path;
+	if((0 == path[0]) || plat_file_exists(path))
+	{
+		return;
+	}
+	for(const char *p = path; *p; ++p)
+	{
+		if(('/' == *p) || ('\\' == *p))
+		{
+			name = p + 1;
+		}
+	}
+	for(int i = 0; i < 2; ++i)
+	{
+		char at[1400];
+		snprintf(at, sizeof(at), "%s/%s", dirs[i], name);
+		if(plat_file_exists(at))
+		{
+			snprintf(path, size, "%s", at);
+			return;
+		}
+	}
+}
+
 static void parse_activity_json(activity_data_t *ad, const char *json)
 {
 	ad->num_items = 0;
@@ -114,6 +144,7 @@ static void parse_activity_json(activity_data_t *ad, const char *json)
 		jfind_str_in(p, cb, "kind", it->kind, sizeof(it->kind));
 		jfind_str_in(p, cb, "message", it->message, sizeof(it->message));
 		jfind_str_in(p, cb, "screenshot", it->screenshot, sizeof(it->screenshot));
+		find_media(ad, it->screenshot, sizeof(it->screenshot));
 		++ad->num_items;
 		p = cb + 1;
 	}
@@ -132,6 +163,15 @@ static void parse_findings_json(activity_data_t *ad, const char *json)
 	jfind_str_in(json, hdr_end, "time", ad->findings_time, sizeof(ad->findings_time));
 	jfind_str_in(json, hdr_end, "rom", ad->findings_rom, sizeof(ad->findings_rom));
 	jfind_str_in(json, hdr_end, "summary", ad->findings_summary, sizeof(ad->findings_summary));
+
+	s64 frames = 0;
+	ad->movie[0] = 0;
+	ad->original[0] = 0;
+	jfind_str_in(json, hdr_end, "movie", ad->movie, sizeof(ad->movie));
+	jfind_str_in(json, hdr_end, "original", ad->original, sizeof(ad->original));
+	ad->movie_frames = jfind_int_in(json, hdr_end, "movie_frames", &frames) ? (int)frames : 0;
+	ad->original_frames = jfind_int_in(json, hdr_end, "original_frames", &frames) ? (int)frames : 0;
+	find_media(ad, ad->movie, sizeof(ad->movie));
 
 	ad->num_findings = 0;
 	if(!arr) return;
@@ -162,6 +202,8 @@ static void parse_findings_json(activity_data_t *ad, const char *json)
 		jfind_str_in(p, cb, "description", f->description, sizeof(f->description));
 		jfind_str_in(p, cb, "fm2", f->fm2, sizeof(f->fm2));
 		jfind_str_in(p, cb, "screenshot", f->screenshot, sizeof(f->screenshot));
+		find_media(ad, f->fm2, sizeof(f->fm2));
+		find_media(ad, f->screenshot, sizeof(f->screenshot));
 		++ad->num_findings;
 		p = cb + 1;
 	}
@@ -171,9 +213,10 @@ void activity_data_init(activity_data_t *ad, const char *dir)
 {
 	memset(ad, 0, sizeof(*ad));
 	snprintf(ad->dir, sizeof(ad->dir), "%.1024s", dir);
-	snprintf(ad->activity_path, sizeof(ad->activity_path), "%.1024s/studio-activity.json", dir);
-	snprintf(ad->findings_path, sizeof(ad->findings_path), "%.1024s/studio-findings.json", dir);
-	snprintf(ad->media_dir, sizeof(ad->media_dir), "%.1024s/studio-media", dir);
+	studio_session_path(ad->dir, SESSION_LOGS, "activity.json", ad->activity_path, sizeof(ad->activity_path));
+	studio_session_path(ad->dir, SESSION_FINDINGS, "findings.json", ad->findings_path, sizeof(ad->findings_path));
+	studio_session_path(ad->dir, SESSION_ACTIVITY, NULL, ad->media_dir, sizeof(ad->media_dir));
+	studio_session_path(ad->dir, SESSION_FINDINGS, NULL, ad->findings_dir, sizeof(ad->findings_dir));
 }
 
 void activity_data_reset_files(activity_data_t *ad)

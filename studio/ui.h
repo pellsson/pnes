@@ -15,6 +15,8 @@
 #define TUI_SEL_BG		((Color){ 35, 48, 74, 255 })
 #define TUI_HOV_BG		((Color){ 28, 36, 54, 255 })
 #define TUI_TEXT_SEL	((Color){ 46, 84, 138, 255 })
+#define TUI_BUTTON		((Color){ 34, 42, 60, 255 })
+#define TUI_BUTTON_EDGE	((Color){ 78, 92, 122, 255 })
 #define TUI_BAR_BG		((Color){ 13, 16, 23, 255 })
 #define TUI_BORDER		((Color){ 54, 66, 90, 255 })
 #define TUI_BORDER_HI	((Color){ 125, 211, 252, 255 })
@@ -41,8 +43,13 @@ tui_hint_t;
 void tui_box(Rectangle r, const char *title, const char *right_title, Color border, Color title_col, Color fill, Font bold);
 void tui_hline(float x, float y, float w, Color col);
 void tui_badge(float x, float y, const char *text, Color bg, Color fg, Font bold);
+// A button: true when it is clicked. Its key is only shown: pressing it is the caller's to see.
 bool tui_action(Rectangle r, const char *key, const char *label, Font reg, Font bold, Color accent, bool focused, bool enabled);
+// A button for what is on or off, with a switch that shows which. True when it is clicked: flipping it is the caller's.
+bool tui_toggle(Rectangle r, const char *label, bool on, Font reg, Font bold, Color accent, bool enabled);
 void tui_footer(const tui_hint_t *hints, int count, Font reg, Font bold);
+// Something is being waited for: a ring with a part of it going round.
+void tui_spinner(Vector2 at, float radius, Color col);
 bool tui_key_repeat(int key, u64 *next_ms);
 bool tui_mouse_moved(void);
 

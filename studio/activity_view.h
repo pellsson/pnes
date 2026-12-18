@@ -5,6 +5,7 @@
 #include <emu_view.h>
 
 #include "activity_data.h"
+#include "plat.h"
 
 typedef struct activity_thumb
 {
@@ -53,6 +54,19 @@ typedef struct activity_view
 	u32 replay_start_frame;
 	int replay_hit_frame;
 	char replay_err[256];
+
+	// The movie the run made against the one it was made from, as pnes --diff plays them: over the tab, once
+	// both were gone through to where they differ. That takes a while, and is done on a thread.
+	bool diff_open;
+	bool diff_ready;	// there is something to play
+	bool diff_ok;		// what the thread says of it: whether it went well, and whether the movies are the same
+	bool diff_same;
+	plat_task_t *diff_task;
+	emu_view_t diff_emu;
+	char diff_rom[1024];
+	char diff_old[1024];
+	char diff_new[1024];
+	char diff_err[256];
 }
 activity_view_t;
 
@@ -60,6 +74,8 @@ void activity_view_init(activity_view_t *av, const char *dir);
 void activity_view_reset(activity_view_t *av);
 void activity_view_shutdown(activity_view_t *av);
 void activity_view_poll(activity_view_t *av);
+// Something of it is being made on a thread: it is not to be shut down under it.
+bool activity_view_busy(const activity_view_t *av);
 void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_path, Font font_reg, Font font_bold, bool allow_input);
 
 #endif

@@ -64,7 +64,7 @@ static u32 diff_frame(const emu_view_t *v, int i)
 	return (f < v->diff_now->end[i]) ? f : v->diff_now->end[i];
 }
 
-static void play_frame(emu_view_t *v, u8 pad)
+static void play_frame(emu_view_t *v, u8 pad, u8 pad2)
 {
 	if(v->diff_mode)
 	{
@@ -77,7 +77,7 @@ static void play_frame(emu_view_t *v, u8 pad)
 			continue;
 		}
 		pnes = v->consoles[i].inst;
-		session_run_frame(&v->consoles[i].session, pad);
+		session_run_frame(&v->consoles[i].session, pad, pad2);
 	}
 	++v->nes_fps;
 }
@@ -401,18 +401,106 @@ static bool diff_played(const emu_view_t *v)
 	return true;
 }
 
-static u8 read_pad(void)
+// How far a stick is pushed before it is a button that is down.
+#define STICK_DOWN	0.5f
+
+static bool stick_pushed(int pad, s32 button, float at_least)
+{
+	const float v = GetGamepadAxisMovement(pad, (button - EMU_STICK) / 2);
+	return (0 != ((button - EMU_STICK) & 1)) ? (v > at_least) : (v < -at_least);
+}
+
+static bool binding_down(const emu_binding_t *b)
+{
+	if(b->key && IsKeyDown(b->key))
+	{
+		return true;
+	}
+	if((0 == b->button) || !IsGamepadAvailable(b->pad))
+	{
+		return false;
+	}
+	return (b->button >= EMU_STICK) ? stick_pushed(b->pad, b->button, STICK_DOWN) : IsGamepadButtonDown(b->pad, b->button);
+}
+
+// What is down of what the keys and the controllers are bound to, and what of it was not a moment ago. Nothing
+// is, while the keyboard is someone else's.
+static void read_actions(emu_view_t *v, bool accept, bool down[EMU_ACTION_COUNT], bool pressed[EMU_ACTION_COUNT])
+{
+	for(int a = 0; a < EMU_ACTION_COUNT; ++a)
+	{
+		down[a] = accept && binding_down(emu_bindings + a);
+		pressed[a] = down[a] && !v->held[a];
+		v->held[a] = down[a];
+	}
+}
+
+// The byte of a controller: its eight buttons are bound in the order of its bits.
+static u8 pad_byte(const bool down[EMU_ACTION_COUNT], emu_action_t first)
 {
 	u8 pad = 0;
-	if(IsKeyDown(KEY_X))		pad |= 0x01;
-	if(IsKeyDown(KEY_Z))		pad |= 0x02;
-	if(IsKeyDown(KEY_A))		pad |= 0x04;
-	if(IsKeyDown(KEY_S))		pad |= 0x08;
-	if(IsKeyDown(KEY_UP))		pad |= 0x10;
-	if(IsKeyDown(KEY_DOWN))		pad |= 0x20;
-	if(IsKeyDown(KEY_LEFT))		pad |= 0x40;
-	if(IsKeyDown(KEY_RIGHT))	pad |= 0x80;
+	for(int i = 0; i < 8; ++i)
+	{
+		pad |= (u8)(down[first + i] ? (1u << i) : 0);
+	}
 	return pad;
+}
+
+// A key that is bound is its binding's: it is not also what it is without one.
+static bool key_is_bound(int key)
+{
+	for(int a = 0; a < EMU_ACTION_COUNT; ++a)
+	{
+		if(key == emu_bindings[a].key)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+bool emu_view_capture_binding(emu_binding_t *out)
+{
+	static bool pushed[EMU_GAMEPADS][EMU_STICK_END - EMU_STICK];
+	emu_binding_t got = { 0, 0, 0 };
+
+	// The first of what went down: a key before a button.
+	for(int key = GetKeyPressed(); key; key = GetKeyPressed())
+	{
+		got.key = got.key ? got.key : key;
+	}
+	for(int pad = 0; pad < EMU_GAMEPADS; ++pad)
+	{
+		if(!IsGamepadAvailable(pad))
+		{
+			continue;
+		}
+		for(int button = GAMEPAD_BUTTON_LEFT_FACE_UP; button <= GAMEPAD_BUTTON_RIGHT_THUMB; ++button)
+		{
+			if(IsGamepadButtonPressed(pad, button) && (0 == got.key) && (0 == got.button))
+			{
+				got.pad = pad;
+				got.button = button;
+			}
+		}
+		// A stick is chosen by pushing it further than it takes to hold it: one that only leans chooses nothing.
+		for(s32 way = EMU_STICK; way < EMU_STICK_END; ++way)
+		{
+			const bool is_pushed = stick_pushed(pad, way, 0.7f);
+			if(is_pushed && !pushed[pad][way - EMU_STICK] && (0 == got.key) && (0 == got.button))
+			{
+				got.pad = pad;
+				got.button = way;
+			}
+			pushed[pad][way - EMU_STICK] = is_pushed;
+		}
+	}
+	if(!out || ((0 == got.key) && (0 == got.button)))
+	{
+		return false;
+	}
+	*out = got;
+	return true;
 }
 
 static text_field_style_t name_style(const emu_view_t *v)
@@ -421,14 +509,15 @@ static text_field_style_t name_style(const emu_view_t *v)
 	return (text_field_style_t){ font, 14.5f, WHITE, (Color){ 46, 84, 138, 255 }, (Color){ 125, 211, 252, 255 } };
 }
 
-static bool key_repeats(int key, u64 now, u64 *next)
+// Something held goes on: once, then after a wait again and again.
+static bool repeats(bool pressed, bool down, u64 now, u64 *next)
 {
-	if(IsKeyPressed(key))
+	if(pressed)
 	{
 		*next = now + 300;
 		return true;
 	}
-	if(IsKeyDown(key) && (now >= *next))
+	if(down && (now >= *next))
 	{
 		*next = now + 16;
 		return true;
@@ -448,6 +537,7 @@ static void init_common(emu_view_t *v, int num_consoles, bool live, bool emulate
 		++v->grid_cols;
 	}
 	v->grid_rows = (num_consoles + v->grid_cols - 1) / v->grid_cols;
+	v->slot = 1;
 	v->next_fps = ev_get_ms();
 	v->last_time_at = (double)v->next_fps;
 }
@@ -500,7 +590,7 @@ bool emu_view_init_live(emu_view_t *v, const char *rom, bool emulate, const char
 
 	if(resume_path && !session_resume(&c->session, resume_path, resume_at))
 	{
-		set_err(err, err_size, "Unable to resume from %s (a movie of this ROM, one controller)", resume_path);
+		set_err(err, err_size, "Unable to resume from %s (a movie of this ROM)", resume_path);
 		emu_view_shutdown(v);
 		return false;
 	}
@@ -774,6 +864,7 @@ void emu_view_pause(emu_view_t *v)
 {
 	v->paused = true;
 	v->lock = (input_lock_t){ 0 };
+	v->lock2 = (input_lock_t){ 0 };
 }
 
 // A picture for a state that was loaded. Only a frame that runs draws one, so the frame after the state is run,
@@ -828,6 +919,7 @@ bool emu_view_load_state(emu_view_t *v, const char *path)
 	if(ok)
 	{
 		v->lock = (input_lock_t){ 0 };
+		v->lock2 = (input_lock_t){ 0 };
 		show_loaded(v);
 		snprintf(v->message, sizeof(v->message), "Loaded: frame %u", c->session.frame);
 	}
@@ -839,12 +931,37 @@ bool emu_view_load_state(emu_view_t *v, const char *path)
 	return ok;
 }
 
+// A save state of the slots, made or gone to, and said.
+static void use_slot(emu_view_t *v, int slot, bool save, u64 now)
+{
+	bool ok = true;
+	v->message_until = now + 2000;
+	if(v->diff_mode)
+	{
+		snprintf(v->message, sizeof(v->message), "No save states in a diff");
+		return;
+	}
+	for(int i = 0; i < v->num_consoles; ++i)
+	{
+		pnes = v->consoles[i].inst;
+		ok = (save ? session_save_slot(&v->consoles[i].session, slot) : session_load_slot(&v->consoles[i].session, slot)) && ok;
+		if(ok && !save && v->live)
+		{
+			show_loaded(v);
+		}
+	}
+	snprintf(v->message, sizeof(v->message), save ? (ok ? "Saved slot %d" : "Unable to save slot %d") : (ok ? "Loaded slot %d" : "Slot %d is empty"), slot);
+}
+
 void emu_view_update(emu_view_t *v, bool accept_input, bool own_sleep)
 {
 	const u64 now = ev_get_ms();
 	const double frame_time = (1000.0 / 60.0);
 	const bool shift = accept_input && (IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT));
-	const u8 held = (accept_input && v->live && !v->naming) ? read_pad() : 0;
+	bool down[EMU_ACTION_COUNT], pressed[EMU_ACTION_COUNT];
+	read_actions(v, accept_input && !v->naming, down, pressed);
+	const u8 held = v->live ? pad_byte(down, EMU_P1_A) : 0;
+	const u8 held2 = v->live ? pad_byte(down, EMU_P2_A) : 0;
 	bool do_step = false;
 	bool rewinding = false;
 	bool diff_space = false;
@@ -888,12 +1005,12 @@ void emu_view_update(emu_view_t *v, bool accept_input, bool own_sleep)
 	if(accept_input && v->naming)
 	{
 		const text_field_style_t st = name_style(v);
-		v->name_wait = v->name_wait && IsKeyDown(KEY_B);
+		v->name_wait = v->name_wait && binding_down(emu_bindings + EMU_BOOKMARK);
 		if(IsKeyPressed(KEY_TAB))
 		{
 			v->name_field ^= 1;
 		}
-		// The B that asked for the bookmark types nothing for as long as it is held.
+		// The key that asked for the bookmark types nothing for as long as it is held.
 		while(v->name_wait && GetCharPressed())
 		{
 		}
@@ -922,10 +1039,11 @@ void emu_view_update(emu_view_t *v, bool accept_input, bool own_sleep)
 	}
 	else if(accept_input)
 	{
-		if(IsKeyPressed(KEY_SPACE) && !diff_space && !diff_hold)
+		if(pressed[EMU_PAUSE] && !diff_space && !diff_hold)
 		{
 			v->paused = !v->paused;
 			v->lock = (input_lock_t){ 0 };
+			v->lock2 = (input_lock_t){ 0 };
 		}
 
 		if((IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL)) && IsKeyPressed(KEY_R))
@@ -942,35 +1060,22 @@ void emu_view_update(emu_view_t *v, bool accept_input, bool own_sleep)
 			v->message_until = now + 2000;
 		}
 
+		// F1 to F10 are the slots, each its own. What is bound to saving and loading is of the one used last.
 		for(int slot = 1; slot <= SESSION_SLOTS; ++slot)
 		{
-			if(!IsKeyPressed(KEY_F1 + slot - 1))
+			if(IsKeyPressed(KEY_F1 + slot - 1) && !key_is_bound(KEY_F1 + slot - 1))
 			{
-				continue;
+				v->slot = slot;
+				use_slot(v, slot, shift, now);
 			}
-			if(v->diff_mode)
-			{
-				snprintf(v->message, sizeof(v->message), "No save states in a diff");
-				v->message_until = now + 2000;
-				continue;
-			}
-
-			bool ok = true;
-			for(int i = 0; i < v->num_consoles; ++i)
-			{
-				pnes = v->consoles[i].inst;
-				ok = (shift ? session_save_slot(&v->consoles[i].session, slot) : session_load_slot(&v->consoles[i].session, slot)) && ok;
-				if(ok && !shift && v->live)
-				{
-					show_loaded(v);
-				}
-			}
-			snprintf(v->message, sizeof(v->message), shift ? (ok ? "Saved slot %d" : "Unable to save slot %d") : (ok ? "Loaded slot %d" : "Slot %d is empty"), slot);
-			v->message_until = now + 2000;
+		}
+		if(pressed[EMU_SAVE_STATE] || pressed[EMU_LOAD_STATE])
+		{
+			use_slot(v, v->slot, pressed[EMU_SAVE_STATE], now);
 		}
 
-		rewinding = !diff_hold && v->consoles[0].session.can_rewind && IsKeyDown(KEY_COMMA);
-		if(!diff_hold && key_repeats(KEY_COMMA, now, &v->rewind_next))
+		rewinding = !diff_hold && v->consoles[0].session.can_rewind && down[EMU_REWIND];
+		if(!diff_hold && repeats(pressed[EMU_REWIND], down[EMU_REWIND], now, &v->rewind_next))
 		{
 			const u32 back = shift ? 60 : 1;
 			for(int i = 0; !v->diff_mode && (i < v->num_consoles); ++i)
@@ -990,9 +1095,11 @@ void emu_view_update(emu_view_t *v, bool accept_input, bool own_sleep)
 			if(v->live)
 			{
 				input_lock_poll(&v->lock, held);
+				input_lock_poll(&v->lock2, held2);
 				if(IsKeyPressed(KEY_ESCAPE))
 				{
 					input_lock_clear(&v->lock, held);
+					input_lock_clear(&v->lock2, held2);
 					if(v->consoles[0].session.pending_cmd)
 					{
 						session_command(&v->consoles[0].session, 0);
@@ -1000,10 +1107,10 @@ void emu_view_update(emu_view_t *v, bool accept_input, bool own_sleep)
 					}
 				}
 			}
-			do_step = key_repeats(KEY_PERIOD, now, &v->step_next);
+			do_step = repeats(pressed[EMU_STEP], down[EMU_STEP], now, &v->step_next);
 		}
 
-		if(v->live && IsKeyPressed(KEY_B))
+		if(v->live && pressed[EMU_BOOKMARK])
 		{
 			v->naming = true;
 			v->name_wait = true;
@@ -1021,7 +1128,7 @@ void emu_view_update(emu_view_t *v, bool accept_input, bool own_sleep)
 	{
 		if(do_step && !v->naming && !rewinding && !diff_hold)
 		{
-			play_frame(v, input_lock_take(&v->lock));
+			play_frame(v, input_lock_take(&v->lock), input_lock_take(&v->lock2));
 		}
 		v->last_time_at = (double)now;
 		v->time_acc = 0.0;
@@ -1030,11 +1137,11 @@ void emu_view_update(emu_view_t *v, bool accept_input, bool own_sleep)
 			ev_sleep_ms(1);
 		}
 	}
-	else if(accept_input && IsKeyDown(KEY_F))
+	else if(down[EMU_FAST_FORWARD])
 	{
 		do
 		{
-			play_frame(v, held);
+			play_frame(v, held, held2);
 		}
 		while((ev_get_ms() - now) < 12);
 		v->last_time_at = (double)ev_get_ms();
@@ -1066,7 +1173,7 @@ void emu_view_update(emu_view_t *v, bool accept_input, bool own_sleep)
 
 	for(u32 f = 0; f < frames_to_run; ++f)
 	{
-		play_frame(v, held);
+		play_frame(v, held, held2);
 	}
 
 	if(v->diff_mode && (EMU_DIFF_PLAY == v->diff_state) && diff_played(v))
@@ -1110,7 +1217,7 @@ void emu_view_draw(emu_view_t *v, Rectangle viewport, bool show_hud)
 	}
 
 	const bool diff_hold = v->diff_mode && (EMU_DIFF_PLAY != v->diff_state);
-	const bool rewinding = !diff_hold && v->consoles[0].session.can_rewind && IsKeyDown(KEY_COMMA);
+	const bool rewinding = !diff_hold && v->consoles[0].session.can_rewind && v->held[EMU_REWIND];
 
 	for(int ci = 0; ci < v->num_consoles; ++ci)
 	{
@@ -1132,6 +1239,15 @@ void emu_view_draw(emu_view_t *v, Rectangle viewport, bool show_hud)
 			0.0f,
 			WHITE);
 
+		// Paused: said in the picture, where the eyes are.
+		if(v->paused && !diff_hold)
+		{
+			const float u = (pic_h < 360.0f) ? 2.0f : 3.0f;
+			DrawRectangleRec((Rectangle){ px + (4.0f * u), py + (4.0f * u), 13.0f * u, 13.0f * u }, (Color){ 13, 16, 23, 210 });
+			DrawRectangleRec((Rectangle){ px + (8.0f * u), py + (7.0f * u), 2.0f * u, 7.0f * u }, WHITE);
+			DrawRectangleRec((Rectangle){ px + (11.0f * u), py + (7.0f * u), 2.0f * u, 7.0f * u }, WHITE);
+		}
+
 		if(show_hud)
 		{
 			const float fs = 17.0f;
@@ -1140,7 +1256,7 @@ void emu_view_draw(emu_view_t *v, Rectangle viewport, bool show_hud)
 			const int hy = (int)(cy + avail_h) + 10;
 			const Font f_reg = v->font_reg.texture.id ? v->font_reg : GetFontDefault();
 			const Font f_bold = v->font_bold.texture.id ? v->font_bold : f_reg;
-			char frame_text[64], lag_text[64], input_text[32];
+			char frame_text[64], lag_text[64], input_text[48], one[9], two[9];
 			const char *lines[8];
 			Color colors[8];
 			int n = 0;
@@ -1163,20 +1279,14 @@ void emu_view_draw(emu_view_t *v, Rectangle viewport, bool show_hud)
 			lines[n] = lag_text;
 			colors[n++] = (Color){ 250, 179, 135, 255 };
 
-			if(v->live && v->paused)
-			{
-				const u8 cmd = c->session.pending_cmd;
-				memcpy(input_text, "Next: ", 6);
-				pnes_recording_buttons(input_text + 6, v->lock.locked);
-				if(cmd)
-				{
-					memcpy(input_text + 14, (cmd & SESSION_CMD_POWER) ? " +POWER" : " +RESET", 8);
-				}
-			}
-			else
-			{
-				pnes_recording_buttons(input_text, s->pad_input_0);
-			}
+			// The buttons of the frame, while paused those of the next one: the second controller's when it has any.
+			const bool next = v->live && v->paused;
+			const u8 cmd = next ? c->session.pending_cmd : 0;
+			const u8 pad2 = next ? v->lock2.locked : s->pad_input_1;
+			pnes_recording_buttons(one, next ? v->lock.locked : s->pad_input_0);
+			pnes_recording_buttons(two, pad2);
+			snprintf(input_text, sizeof(input_text), "%s%s%s%s%s", next ? "Next: " : "", one, pad2 ? "  2P " : "", pad2 ? two : "",
+				(0 == cmd) ? "" : ((cmd & SESSION_CMD_POWER) ? " +POWER" : " +RESET"));
 			lines[n] = input_text;
 			colors[n++] = (Color){ 125, 211, 252, 255 };
 

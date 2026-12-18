@@ -18,6 +18,50 @@ static void unload_thumbs(activity_view_t *av)
 	av->num_thumbs = 0;
 }
 
+// How long before and after a difference the two movies are played.
+#define DIFF_SECONDS	2.0
+
+// On a thread: both movies are run to every place they differ at.
+static void prepare_diff(void *arg)
+{
+	activity_view_t *av = (activity_view_t *)arg;
+	const char *movies[2] = { av->diff_old, av->diff_new };
+	av->diff_same = false;
+	av->diff_ok = emu_view_init_replays(&av->diff_emu, av->diff_rom, movies, 2, true, false, true, DIFF_SECONDS, &av->diff_same, av->diff_err, sizeof(av->diff_err));
+}
+
+// What the thread made is taken: to be played, or dropped when no one is waiting for it any more.
+static void settle_diff(activity_view_t *av)
+{
+	if(!av->diff_task || !plat_task_done(av->diff_task))
+	{
+		return;
+	}
+	av->diff_task = NULL;
+	av->diff_ready = av->diff_ok && !av->diff_same;
+	if(!av->diff_ok)
+	{
+		snprintf(av->replay_err, sizeof(av->replay_err), "Unable to play the movies against each other: %.180s", av->diff_err);
+		av->diff_open = false;
+	}
+	if(av->diff_ready && !av->diff_open)
+	{
+		emu_view_shutdown(&av->diff_emu);
+		av->diff_ready = false;
+	}
+}
+
+// Closed: at once when it is there to be closed. One that is still being made is left to be, and dropped when it is.
+static void close_diff(activity_view_t *av)
+{
+	av->diff_open = false;
+	if(av->diff_ready)
+	{
+		emu_view_shutdown(&av->diff_emu);
+		av->diff_ready = false;
+	}
+}
+
 static void stop_replay(activity_view_t *av)
 {
 	if(av->replay_open)
@@ -25,6 +69,24 @@ static void stop_replay(activity_view_t *av)
 		emu_view_shutdown(&av->replay_emu);
 		av->replay_open = false;
 	}
+}
+
+// Everything that plays is ended, and what is being made is waited for: nothing of it is left behind.
+static void stop_all(activity_view_t *av)
+{
+	stop_replay(av);
+	if(av->diff_task)
+	{
+		plat_task_join(av->diff_task);
+		av->diff_task = NULL;
+		av->diff_ready = av->diff_ok && !av->diff_same;
+	}
+	close_diff(av);
+}
+
+bool activity_view_busy(const activity_view_t *av)
+{
+	return NULL != av->diff_task;
 }
 
 void activity_view_init(activity_view_t *av, const char *dir)
@@ -36,7 +98,7 @@ void activity_view_init(activity_view_t *av, const char *dir)
 
 void activity_view_reset(activity_view_t *av)
 {
-	stop_replay(av);
+	stop_all(av);
 	unload_thumbs(av);
 	activity_data_reset_files(&av->data);
 	av->findings_scroll = 0.0f;
@@ -52,13 +114,14 @@ void activity_view_reset(activity_view_t *av)
 
 void activity_view_shutdown(activity_view_t *av)
 {
-	stop_replay(av);
+	stop_all(av);
 	unload_thumbs(av);
 }
 
 void activity_view_poll(activity_view_t *av)
 {
 	activity_data_poll(&av->data);
+	settle_diff(av);
 }
 
 static Texture2D *get_thumb(activity_view_t *av, const char *path)
@@ -570,6 +633,105 @@ static bool open_finding_replay(activity_view_t *av, const finding_item_t *f, co
 	return true;
 }
 
+static const char *file_name(const char *path)
+{
+	const char *name = path;
+	for(const char *p = path; *p; ++p)
+	{
+		if(('/' == *p) || ('\\' == *p))
+		{
+			name = p + 1;
+		}
+	}
+	return name;
+}
+
+// The whole movie the run made, on its own: from its first frame.
+static void open_movie_replay(activity_view_t *av, const char *rom_path, Font font_reg, Font font_bold)
+{
+	finding_item_t whole;
+	memset(&whole, 0, sizeof(whole));
+	snprintf(whole.fm2, sizeof(whole.fm2), "%s", av->data.movie);
+	snprintf(whole.title, sizeof(whole.title), "%.150s", file_name(av->data.movie));
+	snprintf(whole.description, sizeof(whole.description), "The whole movie as the run left it: %d frames.", av->data.movie_frames);
+	whole.start_frame = 0;
+	whole.hit_frame = -1;
+	open_finding_replay(av, &whole, rom_path, font_reg, font_bold);
+}
+
+// The movie the run made against the one it was made from. Both are gone through first, to every place they
+// differ at: on a thread, as that takes a while for a long movie. Asked for again while that is still going
+// on, it is the same that is waited for.
+static void open_movie_diff(activity_view_t *av, const char *rom_path)
+{
+	stop_replay(av);
+	av->replay_err[0] = 0;
+	av->diff_open = true;
+	if(av->diff_task || av->diff_ready)
+	{
+		return;
+	}
+	snprintf(av->diff_rom, sizeof(av->diff_rom), "%s", (rom_path && *rom_path) ? rom_path : av->data.findings_rom);
+	snprintf(av->diff_old, sizeof(av->diff_old), "%s", av->data.original);
+	snprintf(av->diff_new, sizeof(av->diff_new), "%s", av->data.movie);
+	av->diff_err[0] = 0;
+	if(NULL == (av->diff_task = plat_task_start(prepare_diff, av)))
+	{
+		snprintf(av->replay_err, sizeof(av->replay_err), "Unable to start going through the movies.");
+		av->diff_open = false;
+	}
+}
+
+// Over the tab: the two movies side by side, at the places they differ, as pnes --diff plays them.
+static void draw_movie_diff(activity_view_t *av, Rectangle rect, Font font_reg, Font font_bold, bool allow_input)
+{
+	const Rectangle box = { rect.x + 20.0f, rect.y + 16.0f, rect.width - 40.0f, rect.height - 32.0f };
+	const Rectangle close_r = { box.x + box.width - 172.0f, box.y + box.height - 44.0f, 160.0f, 32.0f };
+	char names[300];
+
+	DrawRectangleRec(rect, (Color){ 6, 8, 12, 215 });
+	snprintf(names, sizeof(names), "%.120s  |  %.120s", file_name(av->diff_old), file_name(av->diff_new));
+	tui_box(box, "OLD AGAINST NEW", names, TUI_BORDER_HI, TUI_GREEN, TUI_PANEL, font_bold);
+
+	const bool close_clicked = tui_action(close_r, "Esc", "Close", font_reg, font_bold, TUI_AMBER, false, allow_input);
+	if(close_clicked || (allow_input && IsKeyPressed(KEY_ESCAPE)))
+	{
+		close_diff(av);
+		return;
+	}
+
+	if(av->diff_ready)
+	{
+		const Rectangle emu_r = { box.x + 8.0f, box.y + 18.0f, box.width - 16.0f, box.height - 18.0f - 54.0f };
+		if(!av->diff_emu.textures_ready)
+		{
+			emu_view_set_fonts(&av->diff_emu, font_reg, font_bold);
+			emu_view_init_textures(&av->diff_emu);
+		}
+		emu_view_update(&av->diff_emu, allow_input, false);
+		DrawRectangleRec(emu_r, BLACK);
+		emu_view_draw(&av->diff_emu, emu_r, true);
+		draw_text_ellipsized(font_reg, "Space: play this difference    N: the next    B: the one before    Rewind and fast forward as in the game",
+			box.x + 14.0f, close_r.y + 9.0f, box.width - 200.0f, 13.0f, TUI_MUTED);
+		return;
+	}
+
+	const Vector2 mid = { box.x + (box.width * 0.5f), box.y + (box.height * 0.5f) };
+	if(av->diff_task)
+	{
+		const char *text = "Going through both movies, to every place they differ at...";
+		const Vector2 size = MeasureTextEx(font_bold, text, 15.0f, 0.0f);
+		tui_spinner((Vector2){ mid.x, mid.y - 34.0f }, 22.0f, TUI_GREEN);
+		DrawTextEx(font_bold, text, (Vector2){ mid.x - (size.x * 0.5f), mid.y + 6.0f }, 15.0f, 0.0f, TUI_BRIGHT);
+	}
+	else
+	{
+		const char *text = "The two movies are the same, input for input: there is nothing to play.";
+		const Vector2 size = MeasureTextEx(font_bold, text, 15.0f, 0.0f);
+		DrawTextEx(font_bold, text, (Vector2){ mid.x - (size.x * 0.5f), mid.y - 8.0f }, 15.0f, 0.0f, TUI_AMBER);
+	}
+}
+
 static void draw_inline_replay(activity_view_t *av, Rectangle rect, Font font_reg, Font font_bold, bool allow_input)
 {
 	DrawRectangleRec(rect, TUI_BG);
@@ -674,7 +836,7 @@ void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_pat
 
 	DrawRectangleRec(rect, TUI_BG);
 
-	const bool bg_input = allow_input && !av->img_popup_open;
+	const bool bg_input = allow_input && !av->img_popup_open && !av->diff_open;
 	bool opened_popup_this_frame = false;
 	const float pad = 16.0f;
 	const float w = rect.width - (pad * 2.0f);
@@ -747,19 +909,20 @@ void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_pat
 		const Color left_border = av->data.has_findings ? ((0 == av->active_pane) ? TUI_GREEN : TUI_BORDER_HI) : TUI_BORDER;
 		tui_box(left_r, "FINAL FINDINGS", rtag, left_border, av->data.has_findings ? TUI_GREEN : TUI_MUTED, TUI_PANEL, font_bold);
 
-		// Under the findings: their directory, which is the session's. The findings, the report, the movies and
-		// the pictures are written there as they come, so there is nothing to save, only somewhere to look.
+		// Under the findings: their directory, in the session's. The findings, the report, the movies and the
+		// pictures are written there as they come, so there is nothing to save, only somewhere to look.
 		const float foot_h = av->dir_shown ? 62.0f : 42.0f;
 		const Rectangle open_r = { left_r.x + 12.0f, left_r.y + left_r.height - foot_h, left_r.width - 24.0f, 30.0f };
 		if(tui_action(open_r, "O", "Open Findings Dir", font_reg, font_bold, TUI_GREEN, av->data.has_findings, bg_input)
 			|| (bg_input && IsKeyPressed(KEY_O)))
 		{
-			plat_open_dir(av->data.dir);
+			plat_mkdir_p(av->data.findings_dir);
+			plat_open_dir(av->data.findings_dir);
 			av->dir_shown = true;
 		}
 		if(av->dir_shown)
 		{
-			draw_path_tail(font_reg, av->data.dir, open_r.x + 2.0f, open_r.y + 36.0f, open_r.width - 4.0f, 12.5f, TUI_TEAL);
+			draw_path_tail(font_reg, av->data.findings_dir, open_r.x + 2.0f, open_r.y + 36.0f, open_r.width - 4.0f, 12.5f, TUI_TEAL);
 		}
 
 		if(!av->data.has_findings)
@@ -801,6 +964,49 @@ void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_pat
 				layout_wrapped_text(font_reg, av->data.findings_summary, sbox.width - 20.0f, 13.0f, true, sbox.x + 10.0f, sbox.y + 24.0f, sbox.y + sbox.height - 6.0f, TUI_BRIGHT);
 			}
 			fy += sbox_h + 12.0f;
+
+			// The whole movie, when the run made one: on its own, or against the one it was made from.
+			int play_movie = 0;
+			if(av->data.movie[0] && plat_file_exists(av->data.movie))
+			{
+				const bool has_old = av->data.original[0] && plat_file_exists(av->data.original);
+				const bool can_click = bg_input && CheckCollisionPointRec(GetMousePosition(), inner) && (0 == av->sb_drag_pane);
+				const Rectangle mr = { inner.x, fy, inner.width, 100.0f };
+				if(((mr.y + mr.height) >= inner.y) && (mr.y <= (inner.y + inner.height)))
+				{
+					const float badge_w = badge_width(font_bold, "THE MOVIE");
+					const int fewer = av->data.original_frames - av->data.movie_frames;
+					char line[400];
+					if(has_old && (0 != fewer))
+					{
+						snprintf(line, sizeof(line), "%d frames: %d %s than %.200s (%d).", av->data.movie_frames, (fewer > 0) ? fewer : -fewer,
+							(fewer > 0) ? "fewer" : "more", file_name(av->data.original), av->data.original_frames);
+					}
+					else if(has_old)
+					{
+						snprintf(line, sizeof(line), "%d frames, as many as %.200s.", av->data.movie_frames, file_name(av->data.original));
+					}
+					else
+					{
+						snprintf(line, sizeof(line), "%d frames.", av->data.movie_frames);
+					}
+					DrawRectangleRec(mr, TUI_BG);
+					DrawRectangleLines((int)mr.x, (int)mr.y, (int)mr.width, (int)mr.height, TUI_GREEN);
+					DrawRectangle((int)mr.x, (int)mr.y, 4, (int)mr.height, TUI_GREEN);
+					tui_badge(mr.x + 12.0f, mr.y + 10.0f, "THE MOVIE", TUI_SEL_BG, TUI_GREEN, font_bold);
+					draw_text_ellipsized(font_bold, file_name(av->data.movie), mr.x + 20.0f + badge_w, mr.y + 11.0f, mr.width - 32.0f - badge_w, 14.5f, TUI_BRIGHT);
+					draw_text_ellipsized(font_reg, line, mr.x + 12.0f, mr.y + 38.0f, mr.width - 24.0f, 12.5f, TUI_TEAL);
+					if(tui_action((Rectangle){ mr.x + 12.0f, mr.y + 62.0f, 250.0f, 28.0f }, "PLAY", "Old against New", font_reg, font_bold, TUI_GREEN, has_old, can_click && has_old))
+					{
+						play_movie = 2;
+					}
+					if(tui_action((Rectangle){ mr.x + 272.0f, mr.y + 62.0f, 190.0f, 28.0f }, "PLAY", "On its own", font_reg, font_bold, TUI_CYAN, false, can_click))
+					{
+						play_movie = 1;
+					}
+				}
+				fy += mr.height + 10.0f;
+			}
 
 			// Typed finding cards (dynamically sized so text never exits boxes)
 			int play_idx = -1;
@@ -898,6 +1104,14 @@ void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_pat
 			if(play_idx >= 0)
 			{
 				open_finding_replay(av, av->data.findings + play_idx, rom_path, font_reg, font_bold);
+			}
+			else if(1 == play_movie)
+			{
+				open_movie_replay(av, rom_path, font_reg, font_bold);
+			}
+			else if(2 == play_movie)
+			{
+				open_movie_diff(av, rom_path);
 			}
 		}
 	}
@@ -1008,5 +1222,9 @@ void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_pat
 	if(av->img_popup_open)
 	{
 		draw_image_popup(av, rect, font_reg, font_bold, allow_input && !opened_popup_this_frame);
+	}
+	if(av->diff_open)
+	{
+		draw_movie_diff(av, rect, font_reg, font_bold, allow_input);
 	}
 }

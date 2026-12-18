@@ -46,10 +46,29 @@ static void trim_crlf(char *s)
 	}
 }
 
+// "bind_<action>=<key>,<controller>,<button>": a line for an action there is, with a key and a button there are.
+static void load_binding(studio_config_t *cfg, const char *action, const char *val)
+{
+	int key = 0, pad = 0, button = 0;
+	if(3 != sscanf(val, "%d,%d,%d", &key, &pad, &button))
+	{
+		return;
+	}
+	const emu_binding_t b = { key, pad, button };
+	for(int a = 0; a < EMU_ACTION_COUNT; ++a)
+	{
+		if((0 == strcmp(action, emu_action_id((emu_action_t)a))) && emu_binding_valid(&b))
+		{
+			cfg->bindings[a] = b;
+		}
+	}
+}
+
 void config_load(studio_config_t *cfg)
 {
 	memset(cfg, 0, sizeof(*cfg));
 	resolve_config_path(cfg->config_path);
+	emu_bindings_default(cfg->bindings, 0, EMU_ACTION_COUNT);
 
 	FILE *fp = fopen(cfg->config_path, "rb");
 	if(!fp)
@@ -109,6 +128,10 @@ void config_load(studio_config_t *cfg)
 		{
 			cfg->keep_game_running = (0 != atoi(val));
 		}
+		else if(0 == strncmp(line, "bind_", 5))
+		{
+			load_binding(cfg, line + 5, val);
+		}
 	}
 	fclose(fp);
 }
@@ -131,6 +154,8 @@ void config_dir(const studio_config_t *cfg, char *out, size_t out_size)
 
 bool config_save(const studio_config_t *cfg)
 {
+	enum { CAP = 8192 };
+
 	if(!cfg || !cfg->config_path[0])
 	{
 		return false;
@@ -139,8 +164,12 @@ bool config_save(const studio_config_t *cfg)
 	config_dir(cfg, dir, sizeof(dir));
 	plat_mkdir_p(dir);
 
-	char buf[3072];
-	const int n = snprintf(buf, sizeof(buf),
+	char *buf = malloc(CAP);
+	if(!buf)
+	{
+		return false;
+	}
+	int n = snprintf(buf, CAP,
 		"# pnes-studio user configuration\n"
 		"last_dir=%s\n"
 		"default_agent=%s\n"
@@ -156,9 +185,14 @@ bool config_save(const studio_config_t *cfg)
 		cfg->agent_model[1], cfg->agent_effort[1],
 		cfg->agent_model[2], cfg->agent_effort[2],
 		cfg->keep_game_running ? 1 : 0);
-	if((n <= 0) || ((size_t)n >= sizeof(buf)))
+	bool ok = (n > 0) && (n < CAP);
+	for(int a = 0; ok && (a < EMU_ACTION_COUNT); ++a)
 	{
-		return false;
+		const emu_binding_t *b = cfg->bindings + a;
+		n += snprintf(buf + n, (size_t)(CAP - n), "bind_%s=%d,%d,%d\n", emu_action_id((emu_action_t)a), (int)b->key, (int)b->pad, (int)b->button);
+		ok = (n < CAP);
 	}
-	return plat_write_file_atomic(cfg->config_path, buf, (size_t)n);
+	ok = ok && plat_write_file_atomic(cfg->config_path, buf, (size_t)n);
+	free(buf);
+	return ok;
 }

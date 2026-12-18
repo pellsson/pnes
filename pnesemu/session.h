@@ -23,6 +23,7 @@ typedef struct session_slot
 	u32 replay_frame;
 	pnes_snapshot_t *snap;
 	u8 *log;
+	u8 *log2;
 	u8 *cmd;
 }
 session_slot_t;
@@ -33,7 +34,8 @@ typedef struct session
 	bool emulate;
 	bool can_rewind;
 	u32 frame;
-	u8 *log;
+	u8 *log;	// the controller byte of every frame so far, the second controller's, and the command
+	u8 *log2;
 	u8 *cmd;
 	u32 log_cap;
 	u8 pending_cmd;
@@ -59,7 +61,7 @@ bool session_init(session_t *s, bool live, bool emulate);
 void session_free(session_t *s);
 bool session_rom_id(const char *rom_path, char out_hex[41]);
 
-void session_run_frame(session_t *s, u8 pad);
+void session_run_frame(session_t *s, u8 pad, u8 pad2);
 
 // Reset or power cycle with the next frame that runs: part of the movie, as an input is. 0 takes it back.
 void session_command(session_t *s, u8 cmd);

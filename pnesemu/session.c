@@ -80,6 +80,13 @@ static bool log_reserve(session_t *s, u32 frames)
 	}
 	s->log = n;
 
+	if(NULL == (n = realloc(s->log2, cap)))
+	{
+		return false;
+	}
+	s->log2 = n;
+	memset(s->log2 + s->log_cap, 0, cap - s->log_cap);
+
 	if(NULL == (n = realloc(s->cmd, cap)))
 	{
 		return false;
@@ -127,6 +134,7 @@ static void run_to(session_t *s, u32 frame)
 		{
 			apply_cmd(s->cmd[s->frame]);
 			pnes_set_input(0, s->log[s->frame]);
+			pnes_set_input(1, s->log2[s->frame]);
 		}
 		run(s);
 	}
@@ -167,7 +175,7 @@ static void slot_path(const session_t *s, int slot, char *out, size_t size)
 }
 
 // A state of this ROM as a file: the snapshot, and the inputs up to its frame.
-static bool state_write(const char *path, u32 frame, u32 lag, const pnes_snapshot_t *snap, const u8 *log, const u8 *cmd, const char *title, const char *note)
+static bool state_write(const char *path, u32 frame, u32 lag, const pnes_snapshot_t *snap, const u8 *log, const u8 *log2, const u8 *cmd, const char *title, const char *note)
 {
 	pnes_savestate_t st;
 
@@ -180,6 +188,7 @@ static bool state_write(const char *path, u32 frame, u32 lag, const pnes_snapsho
 	st.snap_size = snap->size;
 	st.snap = (u8 *)snap->data;
 	st.log = (u8 *)log;
+	st.log2 = (u8 *)log2;
 	st.cmd = (u8 *)cmd;
 	return pnes_savestate_write(path, &st);
 }
@@ -225,8 +234,10 @@ static bool state_read(const session_t *s, const char *path, session_slot_t *sl)
 	sl->lag = st->lag;
 	sl->snap = snap;
 	sl->log = st->log;
+	sl->log2 = st->log2;
 	sl->cmd = st->cmd;
 	st->log = NULL;
+	st->log2 = NULL;
 	st->cmd = NULL;
 	pnes_savestate_free(st);
 	return true;
@@ -239,7 +250,7 @@ static bool slot_write(const session_t *s, int slot)
 
 	make_dir(session_dir);
 	slot_path(s, slot, path, sizeof(path));
-	return state_write(path, sl->frame, sl->lag, sl->snap, sl->log, sl->cmd, NULL, NULL);
+	return state_write(path, sl->frame, sl->lag, sl->snap, sl->log, sl->log2, sl->cmd, NULL, NULL);
 }
 
 static void slot_read(session_t *s, int slot)
@@ -301,6 +312,7 @@ void session_free(session_t *s)
 		return;
 	}
 	free(s->log);
+	free(s->log2);
 	free(s->cmd);
 	free(s->power_on);
 	for(u32 i = 0; i < SESSION_MAX_CHUNKS; ++i)
@@ -311,6 +323,7 @@ void session_free(session_t *s)
 	{
 		free(s->slots[i].snap);
 		free(s->slots[i].log);
+		free(s->slots[i].log2);
 		free(s->slots[i].cmd);
 	}
 	memset(s, 0, sizeof(*s));
@@ -362,7 +375,7 @@ bool session_rom_id(const char *rom_path, char out_hex[41])
 	return true;
 }
 
-void session_run_frame(session_t *s, u8 pad)
+void session_run_frame(session_t *s, u8 pad, u8 pad2)
 {
 	if(s->live)
 	{
@@ -371,10 +384,12 @@ void session_run_frame(session_t *s, u8 pad)
 			pnes_fatal("Out of memory for the input log\n");
 		}
 		s->log[s->frame] = pad;
+		s->log2[s->frame] = pad2;
 		s->cmd[s->frame] = s->pending_cmd;
 		s->pending_cmd = 0;
 		apply_cmd(s->cmd[s->frame]);
 		pnes_set_input(0, pad);
+		pnes_set_input(1, pad2);
 	}
 	run(s);
 }
@@ -467,7 +482,7 @@ bool session_save_slot(session_t *s, int slot)
 	}
 
 	session_slot_t *sl = &s->slots[slot - 1];
-	u8 *log = NULL, *cmd = NULL;
+	u8 *log = NULL, *log2 = NULL, *cmd = NULL;
 
 	if(!sl->snap && (NULL == (sl->snap = pnes_snapshot_create())))
 	{
@@ -476,20 +491,25 @@ bool session_save_slot(session_t *s, int slot)
 	if(s->live)
 	{
 		log = malloc(s->frame ? s->frame : 1);
+		log2 = malloc(s->frame ? s->frame : 1);
 		cmd = malloc(s->frame ? s->frame : 1);
-		if(!log || !cmd)
+		if(!log || !log2 || !cmd)
 		{
 			free(log);
+			free(log2);
 			free(cmd);
 			return false;
 		}
 		memcpy(log, s->log, s->frame);
+		memcpy(log2, s->log2, s->frame);
 		memcpy(cmd, s->cmd, s->frame);
 	}
 
 	free(sl->log);
+	free(sl->log2);
 	free(sl->cmd);
 	sl->log = log;
+	sl->log2 = log2;
 	sl->cmd = cmd;
 	sl->used = true;
 	sl->stale = false;
@@ -512,12 +532,13 @@ static bool load_state(session_t *s, const session_slot_t *sl)
 
 		u32 same = 0;
 		const u32 n = (sl->frame < s->frame) ? sl->frame : s->frame;
-		while((same < n) && (s->log[same] == sl->log[same]) && (s->cmd[same] == sl->cmd[same]))
+		while((same < n) && (s->log[same] == sl->log[same]) && (s->log2[same] == sl->log2[same]) && (s->cmd[same] == sl->cmd[same]))
 		{
 			++same;
 		}
 		drop_snaps_after(s, same);
 		memcpy(s->log, sl->log, sl->frame);
+		memcpy(s->log2, sl->log2, sl->frame);
 		memcpy(s->cmd, sl->cmd, sl->frame);
 		s->pending_cmd = 0;
 	}
@@ -563,7 +584,7 @@ bool session_save_file(const session_t *s, const char *path, const char *title, 
 		return false;
 	}
 	pnes_snapshot_save(snap);
-	const bool ok = state_write(path, s->frame, pnes->lag_frames, snap, s->log, s->cmd, title, note);
+	const bool ok = state_write(path, s->frame, pnes->lag_frames, snap, s->log, s->log2, s->cmd, title, note);
 	free(snap);
 	return ok;
 }
@@ -579,6 +600,7 @@ bool session_load_file(session_t *s, const char *path)
 	const bool ok = load_state(s, &sl);
 	free(sl.snap);
 	free(sl.log);
+	free(sl.log2);
 	free(sl.cmd);
 	return ok;
 }
@@ -677,7 +699,7 @@ bool session_resume(session_t *s, const char *movie, s64 frames)
 	for(u32 f = 0; ok && (f < n); ++f)
 	{
 		const u8 cmd = rec->commands ? rec->commands->input_frame[f] : 0;
-		ok = (0 == (cmd & ~(SESSION_CMD_RESET | SESSION_CMD_POWER))) && !(rec->controllers[1] && rec->controllers[1]->input_frame[f]);
+		ok = (0 == (cmd & ~(SESSION_CMD_RESET | SESSION_CMD_POWER)));
 	}
 
 	if(ok)
@@ -689,6 +711,14 @@ bool session_resume(session_t *s, const char *movie, s64 frames)
 		else
 		{
 			memset(s->log, 0, n);
+		}
+		if(rec->controllers[1])
+		{
+			memcpy(s->log2, rec->controllers[1]->input_frame, n);
+		}
+		else
+		{
+			memset(s->log2, 0, n);
 		}
 		if(rec->commands)
 		{

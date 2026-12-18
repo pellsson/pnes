@@ -550,15 +550,23 @@ def test_stats(data):
     check(len(af["items"]) == 1 and af["items"][0]["kind"] == "searching" and os.path.exists(af["items"][0]["screenshot"]), "studio-activity.json + PNG created")
     check("requires a non-negative integer start_frame" in c.err("report_findings", summary="bad", findings=[{"type": "input_sequence", "title": "x", "description": "y", "branch": 0}]),
           "input_sequence validates start_frame")
-    f_reply = c.call("report_findings", summary="Found a clip and ruled out a skip.", findings=[
+    found = [
         {"type": "input_sequence", "title": "Test jump", "description": "Clears obstacle early", "branch": 0, "start_frame": 300, "hit_frame": 330, "verified": True},
         {"type": "dead_end", "title": "Ceiling zip", "description": "Collision check prevents entry"},
-    ])
-    check("2 items" in f_reply, "report_findings recorded: %s" % f_reply)
+        {"type": "improvement", "title": "Earlier jump", "description": "Two frames", "branch": 0, "start_frame": 300, "frames_saved": 2},
+    ]
+    # A movie that was improved is reported whole.
+    check("movie_branch" in c.err("report_findings", summary="Faster.", findings=found), "an improved movie has to come with its findings")
+    check("movie_branch must be integer" in c.err("report_findings", summary="Faster.", findings=found, movie_branch="0")
+          and "number of a branch" in c.err("report_findings", summary="Faster.", findings=found, movie_branch=-1), "as the number of a branch")
+    f_reply = c.call("report_findings", summary="Found a clip and ruled out a skip.", findings=found, movie_branch=0)
+    check("3 items" in f_reply and "happylee-smbwarpless-improved.fm2" in f_reply, "report_findings recorded: %s" % f_reply)
     with open(os.path.join(data, "studio-findings.json")) as f:
         ff = json.load(f)
-    check(len(ff["findings"]) == 2 and ff["findings"][0]["start_frame"] == 300 and os.path.exists(ff["findings"][0]["fm2"]) and os.path.exists(ff["findings"][0]["screenshot"]),
+    check(len(ff["findings"]) == 3 and ff["findings"][0]["start_frame"] == 300 and os.path.exists(ff["findings"][0]["fm2"]) and os.path.exists(ff["findings"][0]["screenshot"]),
           "studio-findings.json + fm2 + png exported")
+    check(os.path.basename(ff["movie"]) == "happylee-smbwarpless-improved.fm2" and os.path.exists(ff["movie"]) and os.path.samefile(ff["original"], os.path.join(ROOT, MOVIE))
+          and ff["movie_frames"] == ff["original_frames"] > 60000, "the whole movie is one of the findings, with what it was made from: %s" % {k: ff[k] for k in ff if k != "findings"})
     check("already been called" in c.err("report_findings", summary="again", findings=[]), "report_findings refuses second call")
     c.close()
 
@@ -621,10 +629,9 @@ def test_studio_session(tmp):
                                                          {"antigravity.google/root_conversation_id": "x" * 200})), "no id, and nothing that is not one")
 
     sd = os.path.join(tmp, "studio-session")
-    env = {"PNES_TAS_SESSION_DIR": sd,
-           "PNES_TAS_STATS_FILE": os.path.join(sd, "studio-stats.json"), "PNES_TAS_LIVE_STATS": os.path.join(sd, "studio-live.json"),
-           "PNES_TAS_ACTIVITY_FILE": os.path.join(sd, "studio-activity.json"), "PNES_TAS_FINDINGS_FILE": os.path.join(sd, "studio-findings.json"),
-           "PNES_TAS_MEDIA_DIR": os.path.join(sd, "studio-media")}
+    # Only the session's directory is given: where what is in it, is the server's to know (studio/session_store.h).
+    env = {"PNES_TAS_SESSION_DIR": sd, "PNES_TAS_STATS_FILE": None, "PNES_TAS_LIVE_STATS": None, "PNES_TAS_ACTIVITY_FILE": None,
+           "PNES_TAS_FINDINGS_FILE": None, "PNES_TAS_MEDIA_DIR": None}
     data = os.path.join(tmp, "datasession")
 
     def with_meta(c, meta, tool_, **args):
@@ -642,13 +649,17 @@ def test_studio_session(tmp):
     check(read_json(sd, "studio-mcp-state.json") == {"rom": ROM, "fm2": MOVIE, "threads": None}, "what was loaded is written down")
     c.call("seek", frame=330)
     check("#1" in c.call("report_progress", kind="searching", message="first", frame=330), "the first of the activity")
-    with open(os.path.join(sd, "report.md")) as f:
+    with open(os.path.join(sd, "findings", "report.md")) as f:
         report = f.read()
-    check("No findings reported yet" in report and "**searching** (f330): first (`studio-media/prog-1.png`)" in report, "the report is written as the activity comes: %s" % report)
+    check("No findings reported yet" in report and "**searching** (f330): first (`../logs/activity/prog-1.png`)" in report, "the report is written as the activity comes: %s" % report)
+    check(os.path.exists(os.path.join(sd, "logs", "activity", "prog-1.png")) and os.path.exists(os.path.join(sd, "logs", "activity.json")),
+          "the activity and its pictures are with the logs")
 
-    # A session writes in its own directory, and nowhere else.
+    # A session writes in its own directory, and nowhere else: what a tool is given a path for, with its findings.
     text = c.call("export_fm2", path="out/run.fm2")
-    check(os.path.exists(os.path.join(sd, "out", "run.fm2")) and "run.fm2" in text, "a path given to a tool is inside the session: %s" % text)
+    check(os.path.exists(os.path.join(sd, "findings", "out", "run.fm2")) and "run.fm2" in text, "a path given to a tool is with the findings: %s" % text)
+    check({"findings", "logs"} <= set(os.listdir(sd)) <= {"findings", "logs", "temp", "studio-agent.json", "studio-mcp-state.json"},
+          "next to its directories a session has only what its server carries on from: %s" % os.listdir(sd))
     check("its own directory only" in c.err("export_fm2", path="../escaped.fm2") and "its own directory only" in c.err("export_fm2", path=os.path.join(tmp, "escaped.fm2"))
           and "its own directory only" in c.err("screenshot", path="../../escaped.png") and not os.path.exists(os.path.join(tmp, "escaped.fm2")),
           "and one that leads out of it is refused")
@@ -656,17 +667,18 @@ def test_studio_session(tmp):
     c.close()
 
     # What a server killed in the middle of a search leaves behind.
-    stats = read_json(sd, "studio-stats.json")
+    stats = read_json(sd, "logs", "stats.json")
     stats.update(active_tool="search_status", active_since=time.time())
-    with open(os.path.join(sd, "studio-stats.json"), "w") as f:
+    with open(os.path.join(sd, "logs", "stats.json"), "w") as f:
         json.dump(stats, f)
-    with open(os.path.join(sd, "studio-live.json"), "w") as f:
+    os.makedirs(os.path.join(sd, "temp"), exist_ok=True)
+    with open(os.path.join(sd, "temp", "live.json"), "w") as f:
         json.dump({"active": True, "kind": "search_start"}, f)
 
     c = Client(data, env)
     check(c.rpc("ping")["result"] == {}, "the server of a session opened again")
-    stats = read_json(sd, "studio-stats.json")
-    check(stats["active_tool"] == "" and read_json(sd, "studio-live.json")["active"] is False, "a tool that was cut off is not shown as running")
+    stats = read_json(sd, "logs", "stats.json")
+    check(stats["active_tool"] == "" and read_json(sd, "temp", "live.json")["active"] is False, "a tool that was cut off is not shown as running")
     check(stats["session_frames"] == before["session"] and stats["rom"] == ROM, "the count is as it was left: %s" % stats)
     text = with_meta(c, {"antigravity.google/root_conversation_id": agy_id}, "status")
     check(text.startswith("Note: the pnes engine was restarted") and "%s with %s was loaded again" % (ROM, MOVIE) in text and "No ROM loaded" not in text,
@@ -674,12 +686,15 @@ def test_studio_session(tmp):
     check(read_json(sd, "studio-agent.json")["session_id"] == agy_id, "the id of the conversation that goes on with it")
     check("Note:" not in c.call("status"), "told once")
     check("#2" in c.call("report_progress", kind="progress", message="second", screenshot=False), "the activity goes on")
-    check([e["message"] for e in read_json(sd, "studio-activity.json")["items"]] == ["first", "second"], "with what was there before")
+    check([e["message"] for e in read_json(sd, "logs", "activity.json")["items"]] == ["first", "second"], "with what was there before")
     after = stat_rows(c.call("stats"))
     check(after["session"] >= before["session"] >= 330 and tool_calls(after) > tool_calls(before), "the count goes on: %s after %s" % (after, before))
-    check("1 item" in c.call("report_findings", summary="Nothing there.", findings=[{"type": "dead_end", "title": "Wall", "description": "Solid."}]), "findings")
-    with open(os.path.join(sd, "report.md")) as f:
+    check("1 item" in c.call("report_findings", summary="Nothing there.", findings=[{"type": "dead_end", "title": "Wall", "description": "Solid."}], movie_branch=0), "findings")
+    check(os.path.exists(os.path.join(sd, "findings", "findings.json")), "the findings are with the findings")
+    with open(os.path.join(sd, "findings", "report.md")) as f:
         report = f.read()
+    check(os.path.exists(os.path.join(sd, "findings", "happylee-smbwarpless-improved.fm2")) and "## The movie" in report
+          and "`happylee-smbwarpless-improved.fm2`" in report and "--replay" in report and "--diff" in report, "the whole movie is with them, and the report says how to play it: %s" % report)
     check("## Summary" in report and "Nothing there." in report and "### 1. [dead_end] Wall" in report and "**progress** (f" in report and "second" in report,
           "the report has the findings, and the activity of both servers: %s" % report)
     c.close()

@@ -5,6 +5,7 @@
 #include <pnes.h>
 #include <recording.h>
 
+#include "emu_input.h"
 #include "session.h"
 #include "text_edit.h"
 
@@ -57,7 +58,10 @@ typedef struct emu_view
 	bool paused;
 	bool textures_ready;
 
+	bool held[EMU_ACTION_COUNT]; // what of the bindings was down when they were last looked at
 	input_lock_t lock;
+	input_lock_t lock2; // the second controller's
+	int slot; // the save state of the slots that was last used: the one "save state" and "load state" are of
 	double time_acc;
 	double last_time_at;
 	u64 next_fps;
@@ -117,6 +121,10 @@ bool emu_view_restart_replay(emu_view_t *v);
 
 // Pause, as space does: nothing runs until space or a frame step.
 void emu_view_pause(emu_view_t *v);
+
+// The key or the controller button that went down since the last call, as a binding that has the one or the
+// other: for a binding that is being chosen. With NULL nothing is told, and what is down by now is not chosen.
+bool emu_view_capture_binding(emu_binding_t *out);
 
 // The live console as a save state file, and a save state file as the live console: where it was, with the
 // inputs that led there (session_save_file, session_load_file). Loading says how it went in the message.
