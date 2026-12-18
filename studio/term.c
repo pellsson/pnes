@@ -387,11 +387,11 @@ static void handle_sgr(term_state_t *t)
 		else if(4 == p)  t->attr |= TERM_ATTR_UNDERLINE;
 		else if(7 == p)  t->attr |= TERM_ATTR_INVERSE;
 		else if(9 == p)  t->attr |= TERM_ATTR_STRIKE;
-		else if(22 == p) t->attr &= (u16)~(TERM_ATTR_BOLD | TERM_ATTR_DIM);
-		else if(23 == p) t->attr &= (u16)~TERM_ATTR_ITALIC;
-		else if(24 == p) t->attr &= (u16)~TERM_ATTR_UNDERLINE;
-		else if(27 == p) t->attr &= (u16)~TERM_ATTR_INVERSE;
-		else if(29 == p) t->attr &= (u16)~TERM_ATTR_STRIKE;
+		else if(22 == p) t->attr &= (u16)(~(TERM_ATTR_BOLD | TERM_ATTR_DIM) & 0xFFFFu);
+		else if(23 == p) t->attr &= (u16)(~TERM_ATTR_ITALIC & 0xFFFFu);
+		else if(24 == p) t->attr &= (u16)(~TERM_ATTR_UNDERLINE & 0xFFFFu);
+		else if(27 == p) t->attr &= (u16)(~TERM_ATTR_INVERSE & 0xFFFFu);
+		else if(29 == p) t->attr &= (u16)(~TERM_ATTR_STRIKE & 0xFFFFu);
 		else if((p >= 30) && (p <= 37)) t->fg = k_ansi16[p - 30];
 		else if(39 == p) t->fg = TERM_DEFAULT_FG;
 		else if((p >= 40) && (p <= 47)) t->bg = k_ansi16[p - 40];

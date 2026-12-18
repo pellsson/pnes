@@ -1409,7 +1409,7 @@ static void screen_mode(app_state_t *app)
 	const Rectangle menu_box = { 24.0f, y, w, 170.0f };
 	tui_box(menu_box, "CHOOSE WORKFLOW", "select a task", TUI_BORDER_HI, TUI_CYAN, TUI_PANEL, app->tr.font_bold);
 
-	static const struct { const char *title; const char *skill; const char *summary; Color accent; } modes[2] = {
+	const struct { const char *title; const char *skill; const char *summary; Color accent; } modes[2] = {
 		{ "Search for Glitches & Strategies", "/pnes-search", "Play in the embedded NES emulator, drop bookmarks (B), then let the AI search every spot.", TUI_CYAN },
 		{ "Improve a TAS Movie", "/pnes-improve-tas", "Pick a ROM + FM2/BK2 replay; the AI maps the game, triages segments, and finds frame saves.", TUI_GREEN }
 	};
@@ -2582,8 +2582,9 @@ int main(int argc, const char *argv[])
 		}
 	}
 
-	for(int i = 1; i < argc; ++i)
+	if(argc > 1)
 	{
+		int i = 1;
 		if((0 == strcmp(argv[i], "--help")) || (0 == strcmp(argv[i], "-h")))
 		{
 			printf("Usage: %s [--install claude|agy|codex] [--clean-agent]\n", argv[0]);
