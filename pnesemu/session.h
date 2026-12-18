@@ -53,6 +53,8 @@ typedef struct session
 session_t;
 
 extern const char *session_dir;
+// Where bookmarks go, when that is not session_dir.
+extern const char *session_bookmark_dir;
 
 bool session_init(session_t *s, bool live, bool emulate);
 void session_free(session_t *s);

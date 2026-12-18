@@ -187,7 +187,8 @@ static void test_bookmarks_and_agent(void)
 	snprintf(p, sizeof(p), "%s/.codex/config.toml", root);
 	{
 		char *txt = NULL;
-		check(plat_read_file(p, &txt, NULL) && (NULL != strstr(txt, "env_vars = [\"PNES_TAS_SESSION_DIR\", ")) && (NULL != strstr(txt, "\"PNES_TAS_MEDIA_DIR\"]")),
+		check(plat_read_file(p, &txt, NULL) && (NULL != strstr(txt, "env_vars = [\"PNES_TAS_SESSION_DIR\", ")) && (NULL != strstr(txt, "\"PNES_TAS_BOOKMARKS\", "))
+			&& (NULL != strstr(txt, "\"PNES_STUDIO_PLAYGROUND\"]")),
 			"codex is told which variables its MCP server is to get");
 		free(txt);
 	}
@@ -217,6 +218,14 @@ static void test_bookmarks_and_agent(void)
 	check(bookmarks_load(&bms, save_dir, rom_id) && (2 == bms.count) && (420 == bms.items[0].frame)
 		&& (0 == strcmp(bms.items[0].text, "pipe \"clip\"")) && (0 == strcmp(bms.items[0].note, "clip into pipe wall")),
 		"bookmarks_load parses title and AI message");
+	// Bookmarks are of the directory they are kept in: a session's. Another directory has none of them.
+	{
+		char other[640];
+		studio_bookmark_list_t none;
+		snprintf(other, sizeof(other), "%s/other-session", root);
+		check(plat_mkdir_p(other) && bookmarks_load(&none, other, rom_id) && (0 == none.count), "another directory has no bookmarks of this ROM");
+		check(!bookmarks_delete_id(other, rom_id, 1) && bookmarks_load(&bms, save_dir, rom_id) && (2 == bms.count), "and deleting there takes none from here");
+	}
 	check(bookmarks_delete_id(save_dir, rom_id, 1), "bookmarks_delete_id");
 	check(bookmarks_load(&bms, save_dir, rom_id) && (1 == bms.count) && (2 == bms.items[0].id)
 		&& (0 == strcmp(bms.items[0].note, "zip right through block")), "bookmark 1 removed and bookmark 2 note preserved");
@@ -485,6 +494,31 @@ static void test_sessions(void)
 	snprintf(c.replay_rel, sizeof(c.replay_rel), "../movies/run.fm2");
 	check(studio_session_create(root, &c) && (0 != strcmp(c.dir, a.dir)), "a second session has its own directory");
 	check(studio_session_load(c.dir, &b) && (WORKFLOW_IMPROVE == b.workflow) && (0 == strcmp(b.replay_rel, "../movies/run.fm2")) && (0 == b.goal[0]), "a movie and no goal");
+
+	// A session that was given a name, and is being set up: no agent was started on it yet.
+	const char *name = "1-2 pipe \"clip\", {\"goal\": \"x\"}";
+	studio_session_t d;
+	memset(&d, 0, sizeof(d));
+	snprintf(d.name, sizeof(d.name), "%s", name);
+	snprintf(d.agent, sizeof(d.agent), "claude");
+	snprintf(d.effort, sizeof(d.effort), "high");
+	snprintf(d.effort_name, sizeof(d.effort_name), "High");
+	d.workflow = WORKFLOW_SEARCH;
+	d.setup = true;
+	snprintf(d.rom_path, sizeof(d.rom_path), "%s", a.rom_path);
+	snprintf(d.goal, sizeof(d.goal), "%s", goal);
+	check(studio_session_create(root, &d) && (NULL != strstr(d.id, "-1-2-pipe-clip-goal-x")), "a named session is a directory named for its name");
+	check(studio_session_load(d.dir, &b) && (0 == strcmp(b.name, name)) && b.setup && (0 == strcmp(b.effort, "high")) && (0 == strcmp(b.effort_name, "High"))
+		&& (0 == strcmp(b.goal, goal)), "its name, that it is being set up, and what it is to be started with");
+	d.setup = false;
+	check(studio_session_save(&d) && studio_session_load(d.dir, &b) && !b.setup && (0 == strcmp(b.name, name)), "started: no longer being set up");
+	check(studio_session_load(a.dir, &b) && !b.setup && (0 == b.name[0]) && (0 == b.effort[0]), "a session without a name is not being set up either");
+	// A session.json of before sessions had names: one that was started.
+	snprintf(p, sizeof(p), "%s/session.json", d.dir);
+	const char *old_json = "{\n\t\"version\": 1,\n\t\"id\": \"old\",\n\t\"agent\": \"claude\",\n\t\"rom_path\": \"/roms/x.nes\",\n\t\"goal\": \"g\"\n}\n";
+	check(plat_write_file_atomic(p, old_json, strlen(old_json)) && studio_session_load(d.dir, &b) && !b.setup && (0 == b.name[0]) && (0 == strcmp(b.goal, "g")),
+		"a session of before names: started, without a name");
+	check(studio_session_delete(&d) && !plat_dir_exists(d.dir), "delete the named session");
 
 	// The agent's id for the conversation: the one studio chose, unless the agent told the MCP server its own.
 	char id[128], uuid[37], uuid2[37];

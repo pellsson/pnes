@@ -6,17 +6,21 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-// A studio session is a directory. session.json in it is studio's: what was asked of which agent. Everything
-// else there is written by the agent's MCP server as the session runs (activity, findings, media, stats, and
-// the agent CLI's own id for the conversation), so nothing has to be copied to keep a session or to open one.
+// A studio session is a directory. session.json in it is studio's: what was asked of which agent. The bookmarks
+// made in the session are there too, written by the game as they are made. Everything else is written by the
+// agent's MCP server as the session runs (activity, findings, media, stats, and the agent CLI's own id for the
+// conversation), so nothing has to be copied to keep a session or to open one.
 typedef struct studio_session
 {
-	char id[128];			// the directory's name: <YYYYMMDD-HHMMSS>-<rom>
+	char id[128];			// the directory's name: <YYYYMMDD-HHMMSS>-<name, or the rom without one>
 	char dir[1280];
+	char name[96];			// what the user called it: may be empty
 	char created[24];		// YYYY-MM-DD HH:MM:SS
 	char updated[24];
 	char agent[16];			// agent_info_t.id
 	char model[128];
+	char effort[32];		// what the agent is started with, and what that is called
+	char effort_name[32];
 	studio_workflow_t workflow;
 	char rom_path[1024];
 	char rom_rel[1024];
@@ -25,6 +29,7 @@ typedef struct studio_session
 	char replay_rel[1024];
 	char goal[1024];
 	char native_id[128];	// the agent CLI's id for the conversation, where studio chose it (Claude)
+	bool setup;				// it has its bookmarks, but no agent was started on it yet
 	bool has_findings;		// not in session.json: whether findings were reported
 }
 studio_session_t;

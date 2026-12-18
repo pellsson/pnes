@@ -26,6 +26,7 @@ SAVE = os.environ.get("PNES_TAS_SAVE", os.path.join(ROOT, "save"))
 # The directory of a pnes-studio session, which can be closed and opened again. With it set, what a session shows is
 # kept there, and a server carries on from what the one before it left. Without it nothing is read back.
 SESSION_DIR = os.environ.get("PNES_TAS_SESSION_DIR", "")
+BOOKMARKS = os.environ.get("PNES_TAS_BOOKMARKS", SAVE)  # pnes-studio keeps a session's bookmarks with the session
 STATS_FILE = os.environ.get("PNES_TAS_STATS_FILE", os.path.join(SESSION_DIR or SAVE, "studio-stats.json"))
 LIVE_STATS_FILE = os.environ.get("PNES_TAS_LIVE_STATS", os.path.join(SESSION_DIR or SAVE, "studio-live.json"))
 ACTIVITY_FILE = os.environ.get("PNES_TAS_ACTIVITY_FILE", os.path.join(SESSION_DIR or SAVE, "studio-activity.json"))
@@ -1220,7 +1221,7 @@ def t_play(a):
 def bookmarks_path():
     if not S.sha1:
         raise ToolError("no ROM loaded")
-    return os.path.join(SAVE, "%s-bookmarks.jsonl" % S.sha1)
+    return os.path.join(BOOKMARKS, "%s-bookmarks.jsonl" % S.sha1)
 
 
 def read_bookmarks():
@@ -1252,7 +1253,8 @@ def fmt_bookmark_text(m):
 def t_bookmark_list(a):
     marks = read_bookmarks()
     if not marks:
-        return "No bookmarks for this ROM. They are made in the pnes window (play), with B."
+        return ("No bookmarks in this session. They are made in pnes-studio's Playground tab (Alt+4), with B." if STUDIO_PLAYGROUND
+                else "No bookmarks for this ROM. They are made in the pnes window (play), with B.")
     return "\n".join("#%d  frame %d, lag %d  [%s]  %s" % (m["id"], m["frame"], m["lag"], m["time"], fmt_bookmark_text(m)) for m in marks)
 
 
@@ -1269,7 +1271,7 @@ def t_bookmark_import(a):
     lines = []
     for m in marks:
         try:
-            r = S.engine.call("branch_import", path=os.path.join(SAVE, m["fm2"]))
+            r = S.engine.call("branch_import", path=os.path.join(BOOKMARKS, m["fm2"]))
         except ToolError as e:
             lines.append("#%d: not imported: %s" % (m["id"], e))
             continue
@@ -1299,7 +1301,7 @@ def t_bookmark_delete(a):
         raise ToolError("unable to rewrite the bookmarks (is the window writing one?): %s" % e)
     for m in gone:
         try:
-            os.remove(os.path.join(SAVE, m["fm2"]))
+            os.remove(os.path.join(BOOKMARKS, m["fm2"]))
         except OSError:
             pass
     return "Deleted %d bookmark%s." % (len(gone), "" if len(gone) == 1 else "s")

@@ -132,6 +132,13 @@ typedef struct app_state
 	bool confirm_delete;
 	studio_session_t sess;
 	bool sess_open;
+	// A search session is made when its ROM is picked, so that its bookmarks are kept in it from the first one
+	// on. Until its agent is started it is a draft: one that is being set up.
+	bool draft;
+	bool naming_session;
+	char new_name[96];
+	int new_name_len;
+	u64 name_bs_ms;
 	bool resumed; // the agent was started to carry on its conversation, not on the session's prompt
 	bool typed_to; // something was typed to the agent since it was started
 	u64 launch_ms;
@@ -355,6 +362,19 @@ static void stop_emu(app_state_t *app)
 	app->game_shown = false;
 }
 
+// The bookmarks of the session at hand, which are kept in its directory. Without a session there are none.
+static void load_bookmarks(app_state_t *app)
+{
+	if(app->sess.dir[0] && app->rom_id[0])
+	{
+		bookmarks_load(&app->bookmarks, app->sess.dir, app->rom_id);
+	}
+	else
+	{
+		app->bookmarks.count = 0;
+	}
+}
+
 // Kept while it is of the selected ROM: the play setup and the Playground are the same console.
 static bool ensure_game(app_state_t *app, bool start_paused)
 {
@@ -365,6 +385,7 @@ static bool ensure_game(app_state_t *app, bool start_paused)
 
 	stop_emu(app);
 	session_dir = app->save_dir;
+	session_bookmark_dir = app->sess.dir;
 	char err[160] = { 0 };
 	if(!emu_view_init_live(&app->emu, app->rom_path, true, NULL, -1, err, sizeof(err)))
 	{
@@ -404,7 +425,7 @@ static void tick_game(app_state_t *app)
 	}
 	if(shown && !app->game_shown)
 	{
-		bookmarks_load(&app->bookmarks, app->save_dir, app->rom_id);
+		load_bookmarks(app);
 	}
 	app->game_shown = shown;
 }
@@ -479,7 +500,7 @@ static bool start_workspace(app_state_t *app, bool resume)
 	agent_build_argv(agent, app->repo_root, app->sess.model, app->launch_effort, prompt, &launch, argv, storage);
 	chat_log_open(app, argv);
 
-	char env_stats[1152], env_live[1152], env_save[1152], env_act[1152], env_find[1152], env_media[1152], env_session[1320];
+	char env_stats[1152], env_live[1152], env_save[1152], env_act[1152], env_find[1152], env_media[1152], env_session[1320], env_marks[1320];
 	snprintf(env_stats, sizeof(env_stats), "PNES_TAS_STATS_FILE=%s", app->stats.stats_path);
 	snprintf(env_live, sizeof(env_live), "PNES_TAS_LIVE_STATS=%s", app->stats.live_path);
 	snprintf(env_save, sizeof(env_save), "PNES_TAS_SAVE=%s", app->save_dir);
@@ -487,8 +508,9 @@ static bool start_workspace(app_state_t *app, bool resume)
 	snprintf(env_find, sizeof(env_find), "PNES_TAS_FINDINGS_FILE=%s", app->activity.data.findings_path);
 	snprintf(env_media, sizeof(env_media), "PNES_TAS_MEDIA_DIR=%s", app->activity.data.media_dir);
 	snprintf(env_session, sizeof(env_session), "PNES_TAS_SESSION_DIR=%s", app->sess.dir);
+	snprintf(env_marks, sizeof(env_marks), "PNES_TAS_BOOKMARKS=%s", app->sess.dir);
 	const char *env_kv[] = {
-		env_stats, env_live, env_save, env_act, env_find, env_media, env_session,
+		env_stats, env_live, env_save, env_act, env_find, env_media, env_session, env_marks,
 		"PNES_STUDIO_PLAYGROUND=1",
 		"CLAUDE_CODE_DISABLE_AUTO_MEMORY=1",
 		NULL
@@ -530,8 +552,33 @@ static void refresh_sessions(app_state_t *app)
 	}
 }
 
+// Leaves the session that is being set up. With bookmarks it stays in the list, to be carried on with: they are
+// someone's work. Without any there is nothing in it.
+static void leave_draft(app_state_t *app)
+{
+	if(!app->draft)
+	{
+		return;
+	}
+	app->draft = false;
+	stop_emu(app);
+	load_bookmarks(app);
+	if(app->bookmarks.count > 0)
+	{
+		snprintf(app->sess.goal, sizeof(app->sess.goal), "%s", app->goal);
+		studio_session_save(&app->sess);
+	}
+	else
+	{
+		studio_session_delete(&app->sess);
+	}
+	memset(&app->sess, 0, sizeof(app->sess));
+	app->bookmarks.count = 0;
+}
+
 static void goto_sessions(app_state_t *app)
 {
+	leave_draft(app);
 	refresh_sessions(app);
 	app->confirm_delete = false;
 	app->screen = SCREEN_SESSIONS;
@@ -559,16 +606,18 @@ static void close_to_sessions(app_state_t *app)
 	app->sess_cursor = (app->num_sessions > 0) ? 1 : 0;
 }
 
-// A session for what the screens up to here chose, and its agent started on it.
-static bool launch_new_session(app_state_t *app)
+// What the screens up to here chose, as the session's.
+static void fill_session(const app_state_t *app, studio_session_t *s)
 {
-	studio_session_t *s = &app->sess;
-	memset(s, 0, sizeof(*s));
+	snprintf(s->name, sizeof(s->name), "%s", app->new_name);
 	snprintf(s->agent, sizeof(s->agent), "%s", app->agents[app->selected_agent].id);
 	snprintf(s->model, sizeof(s->model), "%s", app->launch_model);
+	snprintf(s->effort, sizeof(s->effort), "%s", app->launch_effort);
+	snprintf(s->effort_name, sizeof(s->effort_name), "%s", app->launch_effort_name);
 	s->workflow = app->workflow;
 	snprintf(s->rom_path, sizeof(s->rom_path), "%s", app->rom_path);
 	snprintf(s->rom_rel, sizeof(s->rom_rel), "%s", app->rom_rel);
+	snprintf(s->rom_id, sizeof(s->rom_id), "%s", app->rom_id);
 	if(WORKFLOW_IMPROVE == app->workflow)
 	{
 		snprintf(s->replay_path, sizeof(s->replay_path), "%s", app->replay_path);
@@ -576,11 +625,45 @@ static bool launch_new_session(app_state_t *app)
 	}
 	else
 	{
-		snprintf(s->rom_id, sizeof(s->rom_id), "%s", app->rom_id);
 		snprintf(s->goal, sizeof(s->goal), "%s", app->goal);
 	}
+}
+
+// The session of a search, made as soon as its ROM is known: a new one, with a game of its own and no bookmarks.
+static bool begin_draft(app_state_t *app)
+{
+	leave_draft(app);
+	stop_emu(app);
+
+	studio_session_t *s = &app->sess;
+	memset(s, 0, sizeof(*s));
+	fill_session(app, s);
+	s->setup = true;
 	if(!studio_session_create(app->sessions_root, s))
 	{
+		memset(s, 0, sizeof(*s));
+		snprintf(app->banner_err, sizeof(app->banner_err), "Unable to create a session in %.180s", app->sessions_root);
+		return false;
+	}
+	app->draft = true;
+	load_bookmarks(app);
+	return true;
+}
+
+// The agent started on what the screens up to here chose: in the session that was being set up, or in a new one.
+static bool launch_new_session(app_state_t *app)
+{
+	studio_session_t *s = &app->sess;
+	const bool was_draft = app->draft;
+	if(!was_draft)
+	{
+		memset(s, 0, sizeof(*s));
+	}
+	fill_session(app, s);
+	s->setup = false;
+	if(!was_draft && !studio_session_create(app->sessions_root, s))
+	{
+		memset(s, 0, sizeof(*s));
 		snprintf(app->banner_err, sizeof(app->banner_err), "Unable to create a session in %.180s", app->sessions_root);
 		return false;
 	}
@@ -588,10 +671,21 @@ static bool launch_new_session(app_state_t *app)
 	{
 		char err[sizeof(app->banner_err)];
 		snprintf(err, sizeof(err), "%s", app->banner_err);
-		studio_session_delete(s); // nothing ever ran in it
+		if(was_draft)
+		{
+			// Its bookmarks are still there: it goes on being set up.
+			s->setup = true;
+			studio_session_save(s);
+		}
+		else
+		{
+			studio_session_delete(s); // nothing ever ran in it
+			memset(s, 0, sizeof(*s));
+		}
 		snprintf(app->banner_err, sizeof(app->banner_err), "%s", err);
 		return false;
 	}
+	app->draft = false;
 	return true;
 }
 
@@ -641,23 +735,39 @@ static bool resume_session(app_state_t *app, const studio_session_t *picked)
 		return false;
 	}
 
+	stop_emu(app);
 	app->sess = *picked;
 	app->workflow = picked->workflow;
+	snprintf(app->new_name, sizeof(app->new_name), "%s", picked->name);
+	app->new_name_len = (int)strlen(app->new_name);
 	snprintf(app->launch_model, sizeof(app->launch_model), "%s", picked->model);
 	app->launch_effort[0] = 0;
 	app->launch_effort_name[0] = 0;
 	snprintf(app->rom_path, sizeof(app->rom_path), "%s", picked->rom_path);
 	snprintf(app->rom_rel, sizeof(app->rom_rel), "%s", picked->rom_rel);
 	snprintf(app->rom_id, sizeof(app->rom_id), "%s", picked->rom_id);
+	if(0 == app->rom_id[0])
+	{
+		session_rom_id(app->rom_path, app->rom_id); // a session of before its bookmarks were its own
+	}
 	snprintf(app->replay_path, sizeof(app->replay_path), "%s", picked->replay_path);
 	snprintf(app->replay_rel, sizeof(app->replay_rel), "%s", picked->replay_rel);
 	snprintf(app->goal, sizeof(app->goal), "%s", picked->goal);
 	app->goal_len = (int)strlen(app->goal);
 	// For the prompt, should the agent have to start over.
-	app->bookmarks.count = 0;
-	if(app->rom_id[0])
+	load_bookmarks(app);
+
+	if(picked->setup && (WORKFLOW_SEARCH == picked->workflow))
 	{
-		bookmarks_load(&app->bookmarks, app->save_dir, app->rom_id);
+		// No agent was started on it yet: back to its bookmarks, with what it is to be started with.
+		snprintf(app->launch_effort, sizeof(app->launch_effort), "%s", picked->effort);
+		snprintf(app->launch_effort_name, sizeof(app->launch_effort_name), "%s", picked->effort_name);
+		app->draft = true;
+		app->bm_cursor = 0;
+		app->bm_scroll = 0;
+		app->banner_err[0] = 0;
+		app->screen = SCREEN_BOOKMARKS;
+		return true;
 	}
 	return start_workspace(app, true);
 }
@@ -782,10 +892,11 @@ static void screen_sessions(app_state_t *app)
 	const float w = (float)GetScreenWidth();
 	const float h = (float)GetScreenHeight();
 	const int rows = app->num_sessions + 1;
+	const bool modal = app->confirm_delete || app->naming_session;
 	int open_row = -1;
 	int delete_row = -1;
 
-	if(!app->confirm_delete)
+	if(!modal)
 	{
 		if(tui_key_repeat(KEY_DOWN, &app->nav_repeat_ms) && ((app->sess_cursor + 1) < rows))
 		{
@@ -821,7 +932,7 @@ static void screen_sessions(app_state_t *app)
 	const float row_h = 46.0f;
 	int vis = (int)(list_r.height / row_h);
 	if(vis < 1) vis = 1;
-	if(!app->confirm_delete && CheckCollisionPointRec(GetMousePosition(), list_r))
+	if(!modal && CheckCollisionPointRec(GetMousePosition(), list_r))
 	{
 		const float wh = GetMouseWheelMove();
 		if(0.0f != wh) app->sess_scroll -= (wh > 0.0f) ? 2 : -2;
@@ -841,7 +952,7 @@ static void screen_sessions(app_state_t *app)
 	for(int i = app->sess_scroll; (i < rows) && ((i - app->sess_scroll) < vis); ++i)
 	{
 		const Rectangle row = { list_r.x + 2.0f, list_r.y + 2.0f + ((float)(i - app->sess_scroll) * row_h), list_r.width - 4.0f, row_h - 2.0f };
-		const bool hov = !app->confirm_delete && CheckCollisionPointRec(mp, row);
+		const bool hov = !modal && CheckCollisionPointRec(mp, row);
 		if(hov && (mmoved || IsMouseButtonPressed(MOUSE_BUTTON_LEFT)))
 		{
 			app->sess_cursor = i;
@@ -852,7 +963,7 @@ static void screen_sessions(app_state_t *app)
 		if(0 == i)
 		{
 			DrawTextEx(app->tr.font_bold, sel ? "> + New Session" : "  + New Session", (Vector2){ row.x + 6.0f, row.y + 5.0f }, 14.5f, 0.0f, sel ? TUI_GREEN : TUI_TEXT);
-			DrawTextEx(app->tr.font_reg, "    choose an agent, a workflow and a ROM", (Vector2){ row.x + 6.0f, row.y + 24.0f }, 12.5f, 0.0f, TUI_MUTED);
+			DrawTextEx(app->tr.font_reg, "    name it, then choose an agent, a workflow and a ROM", (Vector2){ row.x + 6.0f, row.y + 24.0f }, 12.5f, 0.0f, TUI_MUTED);
 			if(hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
 			{
 				open_row = 0;
@@ -865,30 +976,39 @@ static void screen_sessions(app_state_t *app)
 		const agent_info_t *agent = agent_parse_id(ss->agent, &kind) ? (app->agents + kind) : NULL;
 		const bool usable = agent && agent->found;
 
-		char head[420];
-		snprintf(head, sizeof(head), "%s %-16.16s  %-13.13s %-8s %.200s", sel ? ">" : " ", ss->updated[0] ? ss->updated : ss->created,
-			agent ? agent->display_name : ss->agent, (WORKFLOW_IMPROVE == ss->workflow) ? "IMPROVE" : "SEARCH", path_basename(ss->rom_path));
-		DrawTextEx(sel ? app->tr.font_bold : app->tr.font_reg, head, (Vector2){ row.x + 6.0f, row.y + 5.0f }, 13.5f, 0.0f, usable ? (sel ? TUI_BRIGHT : TUI_TEXT) : TUI_MUTED);
+		// By its name. One that was not given a name goes by its ROM.
+		char head[140];
+		snprintf(head, sizeof(head), "%s %.120s", sel ? ">" : " ", ss->name[0] ? ss->name : path_basename(ss->rom_path));
+		DrawTextEx(sel ? app->tr.font_bold : app->tr.font_reg, head, (Vector2){ row.x + 6.0f, row.y + 5.0f }, 14.0f, 0.0f, usable ? (sel ? TUI_BRIGHT : TUI_TEXT) : TUI_MUTED);
 
-		char what[300], sub[340];
+		char what[300], sub[480];
 		if(WORKFLOW_IMPROVE == ss->workflow)
 		{
 			snprintf(what, sizeof(what), "movie %.200s", path_basename(ss->replay_path));
+		}
+		else if(ss->setup && !ss->goal[0])
+		{
+			snprintf(what, sizeof(what), "being set up: no agent was started on it yet");
 		}
 		else
 		{
 			one_line(ss->goal[0] ? ss->goal : "(no goal given)", what, sizeof(what));
 		}
-		snprintf(sub, sizeof(sub), "                    %s", what);
+		snprintf(sub, sizeof(sub), "    %-16.16s  %-13.13s %-8s %.48s  -  %s", ss->updated[0] ? ss->updated : ss->created,
+			agent ? agent->display_name : ss->agent, (WORKFLOW_IMPROVE == ss->workflow) ? "IMPROVE" : "SEARCH", path_basename(ss->rom_path), what);
 		DrawTextEx(app->tr.font_reg, sub, (Vector2){ row.x + 6.0f, row.y + 24.0f }, 12.5f, 0.0f, (usable && (ss->goal[0] || ss->replay_path[0])) ? TUI_TEAL : TUI_MUTED);
 
 		const Rectangle xbtn = { row.x + row.width - 80.0f, row.y + 9.0f, 72.0f, 26.0f };
 		DrawRectangle((int)(xbtn.x - 110.0f), (int)row.y, (int)(row.width - (xbtn.x - 110.0f - row.x)), (int)row.height, sel ? TUI_SEL_BG : ((0 == (i & 1)) ? TUI_PANEL : TUI_BG));
-		if(ss->has_findings)
+		if(ss->setup)
+		{
+			tui_badge(xbtn.x - 100.0f, row.y + 12.0f, "SETUP", TUI_PANEL, TUI_AMBER, app->tr.font_bold);
+		}
+		else if(ss->has_findings)
 		{
 			tui_badge(xbtn.x - 100.0f, row.y + 12.0f, "FINDINGS", (Color){ 18, 62, 46, 255 }, TUI_GREEN, app->tr.font_bold);
 		}
-		if(tui_action(xbtn, "D", "Del", app->tr.font_reg, app->tr.font_bold, TUI_RED, false, !app->confirm_delete))
+		if(tui_action(xbtn, "D", "Del", app->tr.font_reg, app->tr.font_bold, TUI_RED, false, !modal))
 		{
 			delete_row = i;
 		}
@@ -906,8 +1026,14 @@ static void screen_sessions(app_state_t *app)
 	}
 	else if(0 == open_row)
 	{
+		// The key that asked for it is not the first letter of its name.
 		app->banner_err[0] = 0;
-		app->screen = SCREEN_AGENT;
+		app->naming_session = true;
+		app->new_name[0] = 0;
+		app->new_name_len = 0;
+		while(GetCharPressed())
+		{
+		}
 		return;
 	}
 	else if(open_row > 0)
@@ -933,7 +1059,14 @@ static void screen_sessions(app_state_t *app)
 		tui_box(mr, "DELETE SESSION?", "confirm", TUI_RED, TUI_RED, TUI_PANEL, app->tr.font_bold);
 
 		char line[200];
-		snprintf(line, sizeof(line), "%.19s  %.60s", ss->created, path_basename(ss->rom_path));
+		if(ss->name[0])
+		{
+			snprintf(line, sizeof(line), "%.60s", ss->name);
+		}
+		else
+		{
+			snprintf(line, sizeof(line), "%.19s  %.60s", ss->created, path_basename(ss->rom_path));
+		}
 		DrawTextEx(app->tr.font_bold, line, (Vector2){ mr.x + 20.0f, mr.y + 30.0f }, 14.5f, 0.0f, TUI_BRIGHT);
 		DrawTextEx(app->tr.font_reg, "Its activity, findings, movies, statistics and chat logs are removed.", (Vector2){ mr.x + 20.0f, mr.y + 56.0f }, 13.5f, 0.0f, TUI_MUTED);
 		DrawTextEx(app->tr.font_reg, "Results saved to results/ and the agent's own history are kept.", (Vector2){ mr.x + 20.0f, mr.y + 76.0f }, 13.5f, 0.0f, TUI_MUTED);
@@ -959,6 +1092,59 @@ static void screen_sessions(app_state_t *app)
 	else
 	{
 		app->confirm_delete = false;
+	}
+
+	if(app->naming_session)
+	{
+		enum { SESSION_NAME_MAX = 60 };
+		DrawRectangle(0, 0, (int)w, (int)h, (Color){ 6, 8, 12, 190 });
+		const float mw = 640.0f, mh = 178.0f;
+		const Rectangle mr = { (w - mw) * 0.5f, (h - mh) * 0.5f, mw, mh };
+		tui_box(mr, "NEW SESSION", "name", TUI_CYAN, TUI_CYAN, TUI_PANEL, app->tr.font_bold);
+		DrawTextEx(app->tr.font_bold, "What is this session to be called?", (Vector2){ mr.x + 20.0f, mr.y + 28.0f }, 14.5f, 0.0f, TUI_BRIGHT);
+		DrawTextEx(app->tr.font_reg, "It is listed under its name. Without one it goes by its ROM.", (Vector2){ mr.x + 20.0f, mr.y + 50.0f }, 13.0f, 0.0f, TUI_MUTED);
+
+		const bool ctrl = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
+		for(int ch = GetCharPressed(); ch; ch = GetCharPressed())
+		{
+			if(!ctrl && (ch >= 0x20) && (ch < 0x7F) && (app->new_name_len < SESSION_NAME_MAX))
+			{
+				app->new_name[app->new_name_len++] = (char)ch;
+				app->new_name[app->new_name_len] = 0;
+			}
+		}
+		if(tui_key_repeat(KEY_BACKSPACE, &app->name_bs_ms) && (app->new_name_len > 0))
+		{
+			app->new_name[--app->new_name_len] = 0;
+		}
+
+		const Rectangle edit_r = { mr.x + 20.0f, mr.y + 76.0f, mw - 40.0f, 34.0f };
+		DrawRectangleRec(edit_r, TUI_BG);
+		DrawRectangleLines((int)edit_r.x, (int)edit_r.y, (int)edit_r.width, (int)edit_r.height, TUI_CYAN);
+		DrawTextEx(app->tr.font_reg, app->new_name, (Vector2){ edit_r.x + 10.0f, edit_r.y + 9.0f }, 15.0f, 0.0f, TUI_BRIGHT);
+		if(0 == ((plat_get_ms() / 500) & 1))
+		{
+			const float tw = app->new_name_len ? MeasureTextEx(app->tr.font_reg, app->new_name, 15.0f, 0.0f).x : 0.0f;
+			DrawRectangle((int)(edit_r.x + 10.0f + tw), (int)(edit_r.y + 9.0f), 2, 15, TUI_CYAN);
+		}
+
+		const bool do_cancel = IsKeyPressed(KEY_ESCAPE)
+			|| tui_action((Rectangle){ mr.x + 20.0f, mr.y + mh - 52.0f, 170.0f, 36.0f }, "Esc", "Cancel", app->tr.font_reg, app->tr.font_bold, TUI_AMBER, false, true);
+		const bool do_go = !do_cancel && (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER)
+			|| tui_action((Rectangle){ mr.x + mw - 236.0f, mr.y + mh - 52.0f, 216.0f, 36.0f }, "Enter", "Continue ->", app->tr.font_reg, app->tr.font_bold, TUI_GREEN, true, true));
+		if(do_cancel)
+		{
+			app->naming_session = false;
+		}
+		else if(do_go)
+		{
+			while((app->new_name_len > 0) && (' ' == app->new_name[app->new_name_len - 1]))
+			{
+				app->new_name[--app->new_name_len] = 0;
+			}
+			app->naming_session = false;
+			app->screen = SCREEN_AGENT;
+		}
 	}
 }
 
@@ -1380,7 +1566,9 @@ static void screen_model(app_state_t *app)
 
 static void launch_mode(app_state_t *app, int idx)
 {
+	leave_draft(app);
 	stop_emu(app);
+	app->bookmarks.count = 0;
 	app->workflow = (0 == idx) ? WORKFLOW_SEARCH : WORKFLOW_IMPROVE;
 	app->goal[0] = 0;
 	app->goal_len = 0;
@@ -1502,11 +1690,15 @@ static void screen_pick_rom(app_state_t *app)
 			snprintf(app->banner_err, sizeof(app->banner_err), "Unable to read ROM file: %.200s", app->rom_path);
 			return;
 		}
-		bookmarks_load(&app->bookmarks, app->save_dir, app->rom_id);
+		app->bookmarks.count = 0;
 		app->bm_cursor = 0;
 		app->bm_scroll = 0;
 		if(WORKFLOW_SEARCH == app->workflow)
 		{
+			if(!begin_draft(app))
+			{
+				return;
+			}
 			app->screen = SCREEN_BOOKMARKS;
 		}
 		else
@@ -1591,6 +1783,22 @@ static void enter_goal_screen(app_state_t *app)
 	app->screen = SCREEN_GOAL;
 }
 
+// Back from the bookmarks. A session that has some is kept, and is the first of the list; one without is not a
+// session yet, and it is its ROM that is chosen again.
+static void bookmarks_back(app_state_t *app)
+{
+	app->banner_err[0] = 0;
+	if(app->bookmarks.count > 0)
+	{
+		goto_sessions(app);
+		app->sess_cursor = (app->num_sessions > 0) ? 1 : 0;
+		return;
+	}
+	leave_draft(app);
+	ui_picker_open(&app->picker, picker_start_dir(app));
+	app->screen = SCREEN_PICK_ROM;
+}
+
 static void screen_bookmarks(app_state_t *app)
 {
 	char crumb[256];
@@ -1608,9 +1816,7 @@ static void screen_bookmarks(app_state_t *app)
 
 	if(IsKeyPressed(KEY_ESCAPE))
 	{
-		app->banner_err[0] = 0;
-		ui_picker_open(&app->picker, picker_start_dir(app));
-		app->screen = SCREEN_PICK_ROM;
+		bookmarks_back(app);
 		return;
 	}
 	if(IsKeyPressed(KEY_P))
@@ -1630,15 +1836,15 @@ static void screen_bookmarks(app_state_t *app)
 	}
 	if(IsKeyPressed(KEY_C) && (app->bookmarks.count > 0))
 	{
-		bookmarks_delete_all(app->save_dir, app->rom_id);
-		bookmarks_load(&app->bookmarks, app->save_dir, app->rom_id);
+		bookmarks_delete_all(app->sess.dir, app->rom_id);
+		load_bookmarks(app);
 		app->bm_cursor = 0;
 		app->bm_scroll = 0;
 	}
 	if(IsKeyPressed(KEY_D) && (app->bookmarks.count > 0) && (app->bm_cursor < app->bookmarks.count))
 	{
-		bookmarks_delete_id(app->save_dir, app->rom_id, app->bookmarks.items[app->bm_cursor].id);
-		bookmarks_load(&app->bookmarks, app->save_dir, app->rom_id);
+		bookmarks_delete_id(app->sess.dir, app->rom_id, app->bookmarks.items[app->bm_cursor].id);
+		load_bookmarks(app);
 		if(app->bm_cursor >= app->bookmarks.count) app->bm_cursor = (app->bookmarks.count > 0) ? (app->bookmarks.count - 1) : 0;
 	}
 
@@ -1650,7 +1856,7 @@ static void screen_bookmarks(app_state_t *app)
 	if(0 == app->bookmarks.count)
 	{
 		DrawTextEx(app->tr.font_reg,
-			"  No bookmarks yet for this ROM.\n\n  Press [P] or [Enter] to launch the embedded emulator, play to the spots\n  you want to investigate, and press [B] to drop a bookmark (Title + Message for AI).",
+			"  No bookmarks yet in this session.\n\n  Press [P] or [Enter] to launch the embedded emulator, play to the spots\n  you want to investigate, and press [B] to drop a bookmark (Title + Message for AI).",
 			(Vector2){ list_r.x + 14.0f, list_r.y + 20.0f }, 14.0f, 0.0f, TUI_MUTED);
 	}
 	else
@@ -1712,26 +1918,25 @@ static void screen_bookmarks(app_state_t *app)
 		EndScissorMode();
 		if(del_id >= 0)
 		{
-			bookmarks_delete_id(app->save_dir, app->rom_id, del_id);
-			bookmarks_load(&app->bookmarks, app->save_dir, app->rom_id);
+			bookmarks_delete_id(app->sess.dir, app->rom_id, del_id);
+			load_bookmarks(app);
 			if(app->bm_cursor >= app->bookmarks.count) app->bm_cursor = (app->bookmarks.count > 0) ? (app->bookmarks.count - 1) : 0;
 		}
 	}
 
 	const float by = h - TUI_FOOTER_H - 48.0f;
-	if(tui_action((Rectangle){ 20.0f, by, 162.0f, 36.0f }, "Esc", "Change ROM", app->tr.font_reg, app->tr.font_bold, TUI_AMBER, false, true))
+	const bool has_marks = (app->bookmarks.count > 0);
+	if(tui_action((Rectangle){ 20.0f, by, 162.0f, 36.0f }, "Esc", has_marks ? "Sessions" : "Change ROM", app->tr.font_reg, app->tr.font_bold, TUI_AMBER, false, true))
 	{
-		app->banner_err[0] = 0;
-		ui_picker_open(&app->picker, picker_start_dir(app));
-		app->screen = SCREEN_PICK_ROM;
+		bookmarks_back(app);
 		return;
 	}
 	if(app->bookmarks.count > 0)
 	{
 		if(tui_action((Rectangle){ 194.0f, by, 140.0f, 36.0f }, "C", "Clear All", app->tr.font_reg, app->tr.font_bold, TUI_RED, false, true))
 		{
-			bookmarks_delete_all(app->save_dir, app->rom_id);
-			bookmarks_load(&app->bookmarks, app->save_dir, app->rom_id);
+			bookmarks_delete_all(app->sess.dir, app->rom_id);
+			load_bookmarks(app);
 			app->bm_cursor = 0;
 		}
 	}
@@ -1746,12 +1951,12 @@ static void screen_bookmarks(app_state_t *app)
 		return;
 	}
 
-	static const tui_hint_t hints[] = {
+	const tui_hint_t hints[] = {
 		{ "P", "Play & Add Bookmarks" },
 		{ "S/Enter", "Set Goal & Search" },
 		{ "D", "Delete" },
 		{ "C", "Clear All" },
-		{ "Esc", "Change ROM" }
+		{ "Esc", has_marks ? "Sessions (session is kept)" : "Change ROM" }
 	};
 	tui_footer(hints, 5, app->tr.font_reg, app->tr.font_bold);
 }
@@ -1779,10 +1984,12 @@ static game_action_t draw_game(app_state_t *app, Rectangle r, bool in_workspace,
 		{
 		}
 	}
+	// The Enter that saves a bookmark is not the one that says the bookmarks are done.
+	const bool was_naming = app->emu.naming;
 	emu_view_update(&app->emu, accept_input, false);
 	if(app->emu.last_bookmark_id > 0)
 	{
-		bookmarks_load(&app->bookmarks, app->save_dir, app->rom_id);
+		load_bookmarks(app);
 	}
 
 	DrawRectangleRec(emu_r, BLACK);
@@ -1818,7 +2025,7 @@ static game_action_t draw_game(app_state_t *app, Rectangle r, bool in_workspace,
 		"B          Bookmark (Tab switches)"
 	};
 	static const char *const setup_keys[] = {
-		"F11        Done -> Set Search Goal",
+		"Enter      Done -> Set Search Goal",
 		"F12        Return to Bookmarks"
 	};
 	static const char *const tab_keys[] = {
@@ -1890,10 +2097,11 @@ static game_action_t draw_game(app_state_t *app, Rectangle r, bool in_workspace,
 	}
 
 	// A search is of bookmarks: there is no going on without one.
-	const bool can_act = accept_input && !app->emu.naming;
+	const bool can_act = accept_input && !app->emu.naming && !was_naming;
 	const bool has_bm = (app->bookmarks.count > 0);
-	if(tui_action((Rectangle){ px, bottom - 94.0f, pw, 38.0f }, "F11", has_bm ? "Done -> Set Goal" : "Done (needs a bookmark)",
-		app->tr.font_reg, app->tr.font_bold, TUI_GREEN, has_bm, can_act && has_bm) || (can_act && has_bm && IsKeyPressed(KEY_F11)))
+	if(tui_action((Rectangle){ px, bottom - 94.0f, pw, 38.0f }, "Enter", has_bm ? "Done -> Set Goal" : "Done (needs a bookmark)",
+		app->tr.font_reg, app->tr.font_bold, TUI_GREEN, has_bm, can_act && has_bm)
+		|| (can_act && has_bm && (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER))))
 	{
 		act = GAME_DONE;
 	}
@@ -1914,7 +2122,7 @@ static void screen_play(app_state_t *app)
 		return;
 	}
 
-	bookmarks_load(&app->bookmarks, app->save_dir, app->rom_id);
+	load_bookmarks(app);
 	if(GAME_DONE == act)
 	{
 		enter_goal_screen(app);
@@ -2208,7 +2416,7 @@ static void screen_confirm_launch(app_state_t *app)
 	tui_box(mr, "CONFIRM AI PROMPT", right_tag, TUI_CYAN, TUI_CYAN, TUI_PANEL, app->tr.font_bold);
 
 	DrawTextEx(app->tr.font_bold, "Is it OK to send this prompt to the AI?", (Vector2){ mr.x + 20.0f, mr.y + 22.0f }, 16.0f, 0.0f, TUI_BRIGHT);
-	DrawTextEx(app->tr.font_reg, "Review the exact message below. Choosing No cancels launch and returns to the start.", (Vector2){ mr.x + 20.0f, mr.y + 46.0f }, 13.0f, 0.0f, TUI_MUTED);
+	DrawTextEx(app->tr.font_reg, "Review the exact message below. No goes back to the sessions: one that has bookmarks is kept.", (Vector2){ mr.x + 20.0f, mr.y + 46.0f }, 13.0f, 0.0f, TUI_MUTED);
 
 	const Rectangle pbox = { mr.x + 20.0f, mr.y + 74.0f, mr.width - 40.0f, mr.height - 144.0f };
 	DrawRectangleRec(pbox, TUI_BG);
@@ -2253,11 +2461,12 @@ static void screen_confirm_launch(app_state_t *app)
 
 	if(do_no)
 	{
+		// A session that has bookmarks is kept, with the goal it was given.
 		stop_emu(app);
 		app->banner_err[0] = 0;
+		goto_sessions(app);
 		app->goal[0] = 0;
 		app->goal_len = 0;
-		goto_sessions(app);
 		return;
 	}
 	if(do_yes)
@@ -2458,7 +2667,8 @@ static void screen_workspace(app_state_t *app)
 		}
 		else
 		{
-			snprintf(meta, sizeof(meta), "%.48s  |  %.140s", app->agents[app->selected_agent].display_name, path_basename(app->rom_path));
+			snprintf(meta, sizeof(meta), "%.60s%s%.48s  |  %.100s", app->sess.name, app->sess.name[0] ? "  |  " : "",
+				app->agents[app->selected_agent].display_name, path_basename(app->rom_path));
 		}
 		const Vector2 sz = MeasureTextEx(app->tr.font_reg, meta, 13.0f, 0.0f);
 		if(notice || ((w - 166.0f - sz.x) > (tx + 12.0f)))
@@ -2526,10 +2736,11 @@ static void screen_workspace(app_state_t *app)
 		DrawTextEx(app->tr.font_reg, "What it is doing right now, searches and Playground included, is stopped.", (Vector2){ mr.x + 20.0f, mr.y + 56.0f }, 13.5f, 0.0f, TUI_MUTED);
 		DrawTextEx(app->tr.font_reg, "The session is kept, and can be resumed from the list.", (Vector2){ mr.x + 20.0f, mr.y + 76.0f }, 13.5f, 0.0f, TUI_MUTED);
 
-		const bool do_quit = IsKeyPressed(KEY_Y) || IsKeyPressed(KEY_ENTER)
-			|| tui_action((Rectangle){ mr.x + 20.0f, mr.y + mh - 52.0f, 236.0f, 36.0f }, "Y/Enter", "Close Session", app->tr.font_reg, app->tr.font_bold, TUI_RED, true, true);
-		const bool do_cancel = !do_quit && (IsKeyPressed(KEY_N) || IsKeyPressed(KEY_ESCAPE)
-			|| tui_action((Rectangle){ mr.x + mw - 236.0f, mr.y + mh - 52.0f, 216.0f, 36.0f }, "N/Esc", "Keep Running", app->tr.font_reg, app->tr.font_bold, TUI_CYAN, false, true));
+		// Closing stops what is running, so it takes the one key that means it. Enter is the way out.
+		const bool do_quit = IsKeyPressed(KEY_Y)
+			|| tui_action((Rectangle){ mr.x + 20.0f, mr.y + mh - 52.0f, 236.0f, 36.0f }, "Y", "Close Session", app->tr.font_reg, app->tr.font_bold, TUI_RED, false, true);
+		const bool do_cancel = !do_quit && (IsKeyPressed(KEY_N) || IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER) || IsKeyPressed(KEY_ESCAPE)
+			|| tui_action((Rectangle){ mr.x + mw - 236.0f, mr.y + mh - 52.0f, 216.0f, 36.0f }, "N/Enter", "Keep Running", app->tr.font_reg, app->tr.font_bold, TUI_CYAN, true, true));
 
 		if(do_quit)
 		{
@@ -2689,6 +2900,7 @@ int main(int argc, const char *argv[])
 	crt_intro_shutdown(&crt);
 	models_shutdown(&app.models);
 	ui_picker_free(&app.picker);
+	leave_draft(&app);
 	stop_emu(&app);
 	close_session(&app);
 	free(app.sessions);

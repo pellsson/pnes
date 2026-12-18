@@ -65,7 +65,7 @@ static bool json_find_str(const char *line, const char *key, char *out, size_t c
 	return true;
 }
 
-bool bookmarks_load(studio_bookmark_list_t *out, const char *save_dir, const char *rom_id)
+bool bookmarks_load(studio_bookmark_list_t *out, const char *dir, const char *rom_id)
 {
 	memset(out, 0, sizeof(*out));
 	snprintf(out->rom_id, sizeof(out->rom_id), "%s", rom_id ? rom_id : "");
@@ -74,8 +74,8 @@ bool bookmarks_load(studio_bookmark_list_t *out, const char *save_dir, const cha
 		return false;
 	}
 
-	char path[1024];
-	snprintf(path, sizeof(path), "%s/%s-bookmarks.jsonl", save_dir, rom_id);
+	char path[1536];
+	snprintf(path, sizeof(path), "%s/%s-bookmarks.jsonl", dir, rom_id);
 	FILE *fp = fopen(path, "rb");
 	if(!fp)
 	{
@@ -106,10 +106,10 @@ bool bookmarks_load(studio_bookmark_list_t *out, const char *save_dir, const cha
 	return true;
 }
 
-static bool write_bookmarks_file(const char *save_dir, const studio_bookmark_list_t *list)
+static bool write_bookmarks_file(const char *dir, const studio_bookmark_list_t *list)
 {
-	char path[1024];
-	snprintf(path, sizeof(path), "%s/%s-bookmarks.jsonl", save_dir, list->rom_id);
+	char path[1536];
+	snprintf(path, sizeof(path), "%s/%s-bookmarks.jsonl", dir, list->rom_id);
 
 	size_t cap = 4096;
 	size_t len = 0;
@@ -174,10 +174,10 @@ static bool write_bookmarks_file(const char *save_dir, const studio_bookmark_lis
 	return ok;
 }
 
-bool bookmarks_delete_id(const char *save_dir, const char *rom_id, int id)
+bool bookmarks_delete_id(const char *dir, const char *rom_id, int id)
 {
 	studio_bookmark_list_t list;
-	if(!bookmarks_load(&list, save_dir, rom_id))
+	if(!bookmarks_load(&list, dir, rom_id))
 	{
 		return false;
 	}
@@ -197,29 +197,29 @@ bool bookmarks_delete_id(const char *save_dir, const char *rom_id, int id)
 	{
 		return false;
 	}
-	if(!write_bookmarks_file(save_dir, &list))
+	if(!write_bookmarks_file(dir, &list))
 	{
 		return false;
 	}
-	char fm2[1024];
-	snprintf(fm2, sizeof(fm2), "%s/%s-bm-%d.fm2", save_dir, rom_id, id);
+	char fm2[1536];
+	snprintf(fm2, sizeof(fm2), "%s/%s-bm-%d.fm2", dir, rom_id, id);
 	plat_remove_file(fm2);
 	return true;
 }
 
-bool bookmarks_delete_all(const char *save_dir, const char *rom_id)
+bool bookmarks_delete_all(const char *dir, const char *rom_id)
 {
 	studio_bookmark_list_t list;
-	if(!bookmarks_load(&list, save_dir, rom_id))
+	if(!bookmarks_load(&list, dir, rom_id))
 	{
 		return false;
 	}
 	for(int i = 0; i < list.count; ++i)
 	{
-		char fm2[1024];
-		snprintf(fm2, sizeof(fm2), "%s/%s-bm-%d.fm2", save_dir, rom_id, list.items[i].id);
+		char fm2[1536];
+		snprintf(fm2, sizeof(fm2), "%s/%s-bm-%d.fm2", dir, rom_id, list.items[i].id);
 		plat_remove_file(fm2);
 	}
 	list.count = 0;
-	return write_bookmarks_file(save_dir, &list);
+	return write_bookmarks_file(dir, &list);
 }

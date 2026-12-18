@@ -64,8 +64,8 @@ bool studio_session_save(studio_session_t *s)
 {
 	stamp_now(s->updated, sizeof(s->updated), "%Y-%m-%d %H:%M:%S");
 
-	// Every string could be all escapes, so twice its size, and the goal is last: text someone typed is the
-	// one value that could hold what looks like a key.
+	// Every string could be all escapes, so twice its size, and the name and the goal are last: text someone
+	// typed is what could hold what looks like a key.
 	static char buf[16384];
 	size_t len = (size_t)snprintf(buf, sizeof(buf), "{\n\t\"version\": 1,\n");
 	put_str(buf, sizeof(buf), &len, "id", s->id, false);
@@ -73,6 +73,9 @@ bool studio_session_save(studio_session_t *s)
 	put_str(buf, sizeof(buf), &len, "updated", s->updated, false);
 	put_str(buf, sizeof(buf), &len, "agent", s->agent, false);
 	put_str(buf, sizeof(buf), &len, "model", s->model, false);
+	put_str(buf, sizeof(buf), &len, "effort", s->effort, false);
+	put_str(buf, sizeof(buf), &len, "effort_name", s->effort_name, false);
+	put_str(buf, sizeof(buf), &len, "state", s->setup ? "setup" : "started", false);
 	put_str(buf, sizeof(buf), &len, "workflow", (WORKFLOW_IMPROVE == s->workflow) ? "improve" : "search", false);
 	put_str(buf, sizeof(buf), &len, "native_id", s->native_id, false);
 	put_str(buf, sizeof(buf), &len, "rom_id", s->rom_id, false);
@@ -80,6 +83,7 @@ bool studio_session_save(studio_session_t *s)
 	put_str(buf, sizeof(buf), &len, "rom_rel", s->rom_rel, false);
 	put_str(buf, sizeof(buf), &len, "replay_path", s->replay_path, false);
 	put_str(buf, sizeof(buf), &len, "replay_rel", s->replay_rel, false);
+	put_str(buf, sizeof(buf), &len, "name", s->name, false);
 	put_str(buf, sizeof(buf), &len, "goal", s->goal, true);
 	len += (size_t)snprintf(buf + len, sizeof(buf) - len, "}\n");
 
@@ -94,7 +98,7 @@ bool studio_session_create(const char *root, studio_session_t *s)
 	stamp_now(stamp, sizeof(stamp), "%Y%m%d-%H%M%S");
 	stamp_now(s->created, sizeof(s->created), "%Y-%m-%d %H:%M:%S");
 
-	// The ROM's file name without its extension.
+	// Called what the session is called. Without a name: the ROM's file name without its extension.
 	const char *base = s->rom_path;
 	for(const char *p = s->rom_path; *p; ++p)
 	{
@@ -111,9 +115,9 @@ bool studio_session_create(const char *root, studio_session_t *s)
 		*dot = 0;
 	}
 	char slug[64];
-	studio_make_slug(stem[0] ? stem : "session", slug, sizeof(slug));
+	studio_make_slug(s->name[0] ? s->name : (stem[0] ? stem : "session"), slug, sizeof(slug));
 
-	// Two sessions for one ROM in one second: the later one is numbered.
+	// Two sessions of one name in one second: the later one is numbered.
 	for(int n = 1; n < 100; ++n)
 	{
 		if(1 == n)
@@ -147,13 +151,17 @@ bool studio_session_load(const char *dir, studio_session_t *out)
 	memset(out, 0, sizeof(*out));
 	snprintf(out->dir, sizeof(out->dir), "%s", dir);
 
-	char workflow[16] = { 0 };
+	char workflow[16] = { 0 }, state[16] = { 0 };
 	const bool ok = jfind_str_in(buf, end, "id", out->id, sizeof(out->id))
 		&& jfind_str_in(buf, end, "agent", out->agent, sizeof(out->agent))
 		&& jfind_str_in(buf, end, "rom_path", out->rom_path, sizeof(out->rom_path));
 	jfind_str_in(buf, end, "created", out->created, sizeof(out->created));
 	jfind_str_in(buf, end, "updated", out->updated, sizeof(out->updated));
 	jfind_str_in(buf, end, "model", out->model, sizeof(out->model));
+	jfind_str_in(buf, end, "effort", out->effort, sizeof(out->effort));
+	jfind_str_in(buf, end, "effort_name", out->effort_name, sizeof(out->effort_name));
+	jfind_str_in(buf, end, "state", state, sizeof(state));
+	jfind_str_in(buf, end, "name", out->name, sizeof(out->name));
 	jfind_str_in(buf, end, "workflow", workflow, sizeof(workflow));
 	jfind_str_in(buf, end, "native_id", out->native_id, sizeof(out->native_id));
 	jfind_str_in(buf, end, "rom_id", out->rom_id, sizeof(out->rom_id));
@@ -164,6 +172,7 @@ bool studio_session_load(const char *dir, studio_session_t *out)
 	free(buf);
 
 	out->workflow = (0 == strcmp(workflow, "improve")) ? WORKFLOW_IMPROVE : WORKFLOW_SEARCH;
+	out->setup = (0 == strcmp(state, "setup"));
 	session_path(out, FINDINGS_FILE, path, sizeof(path));
 	out->has_findings = plat_file_exists(path);
 	return ok;

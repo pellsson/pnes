@@ -27,8 +27,9 @@ typedef struct studio_bookmark_list
 }
 studio_bookmark_list_t;
 
-bool bookmarks_load(studio_bookmark_list_t *out, const char *save_dir, const char *rom_id);
-bool bookmarks_delete_id(const char *save_dir, const char *rom_id, int id);
-bool bookmarks_delete_all(const char *save_dir, const char *rom_id);
+// The bookmarks of a ROM that are kept in `dir`: a session's directory.
+bool bookmarks_load(studio_bookmark_list_t *out, const char *dir, const char *rom_id);
+bool bookmarks_delete_id(const char *dir, const char *rom_id, int id);
+bool bookmarks_delete_all(const char *dir, const char *rom_id);
 
 #endif

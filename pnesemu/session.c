@@ -21,6 +21,7 @@
 #define SAVE_VERSION 2 // 1 had no commands after the inputs
 
 const char *session_dir = "save";
+const char *session_bookmark_dir = NULL;
 
 typedef struct snap_entry
 {
@@ -590,7 +591,7 @@ static void write_json_escaped(FILE *fp, const char *s)
 
 int session_bookmark_note(session_t *s, const char *title, const char *note)
 {
-	char list[512], movie[512], line[1024], when[32];
+	char list[1536], movie[1536], line[1024], when[32];
 	int id = 1;
 
 	// A movie has at least one frame.
@@ -599,8 +600,9 @@ int session_bookmark_note(session_t *s, const char *title, const char *note)
 		return -1;
 	}
 
-	make_dir(session_dir);
-	snprintf(list, sizeof(list), "%s/%s-bookmarks.jsonl", session_dir, s->rom_id);
+	const char *dir = session_bookmark_dir ? session_bookmark_dir : session_dir;
+	make_dir(dir);
+	snprintf(list, sizeof(list), "%s/%s-bookmarks.jsonl", dir, s->rom_id);
 
 	FILE *fp = fopen(list, "rb");
 	if(fp)
@@ -616,7 +618,7 @@ int session_bookmark_note(session_t *s, const char *title, const char *note)
 		fclose(fp);
 	}
 
-	snprintf(movie, sizeof(movie), "%s/%s-bm-%d.fm2", session_dir, s->rom_id, id);
+	snprintf(movie, sizeof(movie), "%s/%s-bm-%d.fm2", dir, s->rom_id, id);
 	if(!pnes_recording_save_fm2(movie, s->log, NULL, s->cmd, s->frame))
 	{
 		return -1;
