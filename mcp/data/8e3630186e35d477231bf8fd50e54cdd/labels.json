@@ -1,0 +1,58 @@
+{
+ "engine": {
+  "addr": 14,
+  "note": "GameEngineSubroutine: 8 = normal player control, 7 = entrance"
+ },
+ "facing": {
+  "addr": 51,
+  "note": "PlayerFacingDir: 1 right, 2 left"
+ },
+ "friction": {
+  "addr": 1794,
+  "note": "FrictionAdderLow: acceleration per frame in subspeed ($E4 run, $98 walk, $D0 fast); high byte $0701; doubled when facing != moving dir"
+ },
+ "movingdir": {
+  "addr": 69,
+  "note": "Player_MovingDir: 1 right, 2 left"
+ },
+ "opermode": {
+  "addr": 1904,
+  "note": "OperMode: 0 title, 1 game, 2 victory, 3 game over"
+ },
+ "pstate": {
+  "addr": 29,
+  "note": "Player_State: 0 ground, 1 jumping, 2 falling, 3 climbing"
+ },
+ "runtimer": {
+  "addr": 1923,
+  "note": "RunningTimer: keeps run physics 10 frames after B release"
+ },
+ "xpage": {
+  "addr": 109,
+  "note": "Player_PageLoc, page of player x"
+ },
+ "xpos": {
+  "addr": 134,
+  "note": "Player_X_Position, pixel within page"
+ },
+ "xspeed": {
+  "addr": 87,
+  "note": "Player_X_Speed, signed, 1/16 px per frame; cap $28 running, $18 walking"
+ },
+ "xspeedabs": {
+  "addr": 1792,
+  "note": "Player_XSpeedAbsolute"
+ },
+ "xsubpos": {
+  "addr": 1024,
+  "note": "SprObject_X_MoveForce for player: subpixel of x, 1/256 px (speed<<4 added per frame)"
+ },
+ "xsubspeed": {
+  "addr": 1797,
+  "note": "Player_X_MoveForce: fraction of xspeed (1/256 of a speed unit)"
+ },
+ "ypos": {
+  "addr": 206,
+  "note": "Player_Y_Position"
+ }
+}

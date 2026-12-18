@@ -1,0 +1,110 @@
+{
+ "area": {
+  "addr": 1864,
+  "note": "overworld location index"
+ },
+ "continent": {
+  "addr": 1798,
+  "note": "0 west, 1 Death Mountain/Maze Island, 2 east"
+ },
+ "crystals_left": {
+  "addr": 1940,
+  "note": "crystals still to place, 6 at start"
+ },
+ "enemy1_hp": {
+  "addr": 194,
+  "note": "HP of enemy slot 1 (Dark Link in Great Palace room 54: 8 hits, a hit every 56 frames)"
+ },
+ "frame_counter": {
+  "addr": 18,
+  "note": "game frame counter, not advanced on lag frames; zero page is cleared on area load"
+ },
+ "game_state": {
+  "addr": 1900,
+  "note": "1 in game, 2 dying, 3 ending (908 frames after Dark Link's HP reaches 0), 4 credits"
+ },
+ "hammer": {
+  "addr": 1931,
+  "note": "hammer owned"
+ },
+ "life": {
+  "addr": 1908,
+  "note": "life meter"
+ },
+ "link_page": {
+  "addr": 59,
+  "note": "Link X page (high byte), 255 = left of page 0"
+ },
+ "link_vx": {
+  "addr": 112,
+  "note": "Link X speed, signed; max 24; +-1 per frame accelerating, +-2 turning"
+ },
+ "link_vy": {
+  "addr": 1405,
+  "note": "Link Y speed (from Data Crystal, not yet verified here)"
+ },
+ "link_x": {
+  "addr": 77,
+  "note": "Link X pixel within page"
+ },
+ "link_xsub": {
+  "addr": 982,
+  "note": "Link X subpixel; speed 24 = 1.5 px/frame (speed*16 subpixel units)"
+ },
+ "link_y": {
+  "addr": 41,
+  "note": "Link Y pixel, side view"
+ },
+ "magic": {
+  "addr": 1907,
+  "note": "magic meter"
+ },
+ "mode": {
+  "addr": 1846,
+  "note": "5 overworld, 11 side view running, 9/10 side view loading, 17 lives screen after power-on or Up+A, 18 encounter load, 6/7/8 transitions"
+ },
+ "ow_spawn_timer": {
+  "addr": 1302,
+  "note": "set to 8 on overworld entry; at 0 on spawnable terrain overworld enemies spawn and it is reset (32 on grass)"
+ },
+ "ow_step_counter": {
+  "addr": 38,
+  "note": "overworld counter, +1 per game frame; Link takes a step when (value & 15) == 2, 16 frames per tile"
+ },
+ "ow_terrain": {
+  "addr": 1379,
+  "note": "terrain under Link on the overworld: 1 cave 2 palace 4 desert 5 grass 9 road ..."
+ },
+ "ow_x": {
+  "addr": 116,
+  "note": "overworld X tile"
+ },
+ "ow_y": {
+  "addr": 115,
+  "note": "overworld Y tile"
+ },
+ "pause_menu": {
+  "addr": 1316,
+  "note": "pause menu state 1..5; Up+A on controller 2 is taken at 5 only"
+ },
+ "rng": {
+  "addr": 1306,
+  "note": "9-byte shift register $051A-$0522, one shift per game frame; $051A := $A5 when a side-view scene starts (mode 11)"
+ },
+ "room": {
+  "addr": 1377,
+  "note": "current scene/map index"
+ },
+ "spawn_tick": {
+  "addr": 1280,
+  "note": "global 21-frame countdown (20..0), game frames; each wrap decrements ow_spawn_timer; also the death screen cycle"
+ },
+ "world": {
+  "addr": 1799,
+  "note": "0 overworld/caves, 1-2 towns, 3 palaces 1 2 5, 4 palaces 3 4 6, 5 Great Palace"
+ },
+ "xp_hi": {
+  "addr": 1909,
+  "note": "experience high byte, low byte at $0776"
+ }
+}
