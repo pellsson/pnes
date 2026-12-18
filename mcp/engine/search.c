@@ -56,10 +56,18 @@ static struct
 	u64 total;
 	u64 generation;
 	u32 active;
-	void (*job)(void *arg, u32 thread, u32 threads);
-	void *job_arg;
-	u32 job_threads;
 	u32 used_threads;
+
+	// A job (search_pool_run) is handed out and waited for without the lock: the beam search has two for every
+	// frame it goes, and waking a hundred threads under a lock takes longer than a small one does. job_gen is a
+	// new even number while a job can be joined, and odd in between.
+	atomic_uint job_gen;
+	atomic_uintptr_t job_fn;
+	atomic_uintptr_t job_arg;
+	atomic_uint job_threads;
+	atomic_uint job_in;
+	atomic_uint job_waiter;
+	atomic_uint sleepers;
 	atomic_bool stop;
 	bool cancelled;
 	bool have_results;
@@ -81,6 +89,7 @@ static void init_once(void)
 	pthread_mutex_init(&g.lock, NULL);
 	pthread_cond_init(&g.wake, NULL);
 	pthread_cond_init(&g.idle, NULL);
+	atomic_store(&g.job_gen, 1);
 }
 
 static void set_err(char *err, size_t err_size, const char *msg)
@@ -441,7 +450,7 @@ static void run_range(worker_t *w, path_t *p)
 			++k;
 		}
 
-		pnes_snapshot_load(p->snap[k]);
+		pnes_snapshot_load_lean(p->snap[k]);
 		pnes->lag_frames = p->lag[k];
 		memcpy(fs.values, p->values[k], sizeof(fs.values));
 		fs.sampled = p->sampled[k];
@@ -490,7 +499,7 @@ static void run_range(worker_t *w, path_t *p)
 
 			if(j < (depth - 1))
 			{
-				pnes_snapshot_save(p->snap[j + 1]);
+				pnes_snapshot_save_lean(p->snap[j + 1]);
 				p->lag[j + 1] = pnes->lag_frames;
 				memcpy(p->values[j + 1], fs.values, sizeof(fs.values));
 				p->sampled[j + 1] = fs.sampled;
@@ -545,11 +554,65 @@ static void run_range(worker_t *w, path_t *p)
 	}
 }
 
+typedef void (*pool_job_t)(void *arg, u32 thread, u32 threads);
+
+// Whether there is a job to join that was not seen.
+static bool pool_job_waits(u32 seen)
+{
+	const u32 gen = atomic_load(&g.job_gen);
+	return (0 == (gen & 1)) && (gen != seen);
+}
+
+// How long a worker looks for the next job before it sleeps.
+#define POOL_SPIN_NS	500000
+
+static s64 ns_since(const struct timespec *from)
+{
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return ((s64)(now.tv_sec - from->tv_sec) * 1000000000LL) + (s64)(now.tv_nsec - from->tv_nsec);
+}
+
+// Joins the job that can be joined, if it is one this worker has not seen. True if there was one.
+static bool pool_take_job(const worker_t *w, u32 *seen)
+{
+	const u32 gen = atomic_load(&g.job_gen);
+	if((gen == *seen) || (gen & 1))
+	{
+		return false;
+	}
+	const pool_job_t fn = (pool_job_t)atomic_load(&g.job_fn);
+	void *const arg = (void *)atomic_load(&g.job_arg);
+	const u32 threads = atomic_load(&g.job_threads);
+
+	// In, and then it is looked at again: whoever ends the job does it the other way around, so that either the
+	// worker sees that it has ended or it is waited for.
+	bool joined = false;
+	atomic_fetch_add(&g.job_in, 1);
+	if(gen == atomic_load(&g.job_gen))
+	{
+		*seen = gen;
+		joined = true;
+		if((w->index + 1) < threads)
+		{
+			fn(arg, w->index, threads);
+		}
+	}
+	if((1 == atomic_fetch_sub(&g.job_in, 1)) && atomic_load(&g.job_waiter))
+	{
+		pthread_mutex_lock(&g.lock);
+		pthread_cond_broadcast(&g.idle);
+		pthread_mutex_unlock(&g.lock);
+	}
+	return joined;
+}
+
 static void *worker_main(void *arg)
 {
 	worker_t *w = arg;
 	path_t *p = calloc(1, sizeof(*p));
 	u64 seen = 0;
+	u32 job_seen = atomic_load(&g.job_gen); // the jobs of before this worker are not its
 	bool ok = (NULL != p) && pnes_initialize(NULL, NULL) && pnes_load_rom(g.rom);
 
 	if(ok)
@@ -572,39 +635,61 @@ static void *worker_main(void *arg)
 	w->failed = !ok;
 	w->ready = true;
 	pthread_cond_broadcast(&g.idle);
+	pthread_mutex_unlock(&g.lock);
 
+	struct timespec spin_from;
+	u32 spins = 0;
 	while(ok)
 	{
-		while(!g.stopping && !((g.generation != seen) && w->has_work))
+		if(pool_take_job(w, &job_seen))
+		{
+			spins = 0;
+			continue;
+		}
+
+		// The next job of a beam search follows at once: for a moment it is looked for without sleeping.
+		if(0 == spins)
+		{
+			clock_gettime(CLOCK_MONOTONIC, &spin_from);
+		}
+		if((++spins & 63) || (ns_since(&spin_from) < POOL_SPIN_NS))
+		{
+			plat_cpu_relax();
+			continue;
+		}
+		spins = 0;
+
+		// Asleep until there is a job, a search or the end. A job is announced without the lock, so a worker says
+		// that it sleeps before it looks for one a last time: whoever announces one after that wakes it.
+		pthread_mutex_lock(&g.lock);
+		atomic_fetch_add(&g.sleepers, 1);
+		while(!g.stopping && !((g.generation != seen) && w->has_work) && !pool_job_waits(job_seen))
 		{
 			pthread_cond_wait(&g.wake, &g.lock);
 		}
+		atomic_fetch_sub(&g.sleepers, 1);
 		if(g.stopping)
 		{
+			pthread_mutex_unlock(&g.lock);
 			break;
 		}
-		seen = g.generation;
-		pthread_mutex_unlock(&g.lock);
+		if((g.generation != seen) && w->has_work)
+		{
+			seen = g.generation;
+			pthread_mutex_unlock(&g.lock);
 
-		if(g.job)
-		{
-			g.job(g.job_arg, w->index, g.job_threads);
-		}
-		else
-		{
 			run_range(w, p);
-		}
 
-		pthread_mutex_lock(&g.lock);
-		w->has_work = false;
-		if(0 == --g.active)
-		{
-			clock_gettime(CLOCK_MONOTONIC, &g.ended);
+			pthread_mutex_lock(&g.lock);
+			w->has_work = false;
+			if(0 == --g.active)
+			{
+				clock_gettime(CLOCK_MONOTONIC, &g.ended);
+			}
+			pthread_cond_broadcast(&g.idle);
 		}
-		pthread_cond_broadcast(&g.idle);
+		pthread_mutex_unlock(&g.lock);
 	}
-
-	pthread_mutex_unlock(&g.lock);
 
 	if(p)
 	{
@@ -919,27 +1004,51 @@ bool search_pool_run(void (*fn)(void *arg, u32 thread, u32 threads), void *arg, 
 		return false;
 	}
 	finish_locked();
+	pthread_mutex_unlock(&g.lock);
 
 	if((0 == threads) || (threads > g.num_workers))
 	{
 		threads = g.num_workers;
 	}
-	g.job = fn;
-	g.job_arg = arg;
-	g.job_threads = threads;
-	for(u32 i = 0; i < g.num_workers; ++i)
+	if(1 == threads)
 	{
-		g.workers[i].has_work = (i < threads);
+		fn(arg, 0, 1);
+		return true;
 	}
-	g.active = threads;
-	++g.generation;
-	pthread_cond_broadcast(&g.wake);
-	while(g.active)
+
+	// This thread is the last of them. It starts at once, and the workers join as they wake up.
+	atomic_store(&g.job_fn, (uintptr_t)fn);
+	atomic_store(&g.job_arg, (uintptr_t)arg);
+	atomic_store(&g.job_threads, threads);
+	atomic_fetch_add(&g.job_gen, 1);
+	if(atomic_load(&g.sleepers))
 	{
-		pthread_cond_wait(&g.idle, &g.lock);
+		pthread_mutex_lock(&g.lock);
+		pthread_cond_broadcast(&g.wake);
+		pthread_mutex_unlock(&g.lock);
 	}
-	g.job = NULL;
-	pthread_mutex_unlock(&g.lock);
+	fn(arg, threads - 1, threads);
+
+	// No one joins any more, and those who are in it are waited for.
+	atomic_fetch_add(&g.job_gen, 1);
+	struct timespec from;
+	clock_gettime(CLOCK_MONOTONIC, &from);
+	for(u32 spins = 1; atomic_load(&g.job_in); ++spins)
+	{
+		if((spins & 63) || (ns_since(&from) < POOL_SPIN_NS))
+		{
+			plat_cpu_relax();
+			continue;
+		}
+		pthread_mutex_lock(&g.lock);
+		atomic_store(&g.job_waiter, 1);
+		while(atomic_load(&g.job_in))
+		{
+			pthread_cond_wait(&g.idle, &g.lock);
+		}
+		atomic_store(&g.job_waiter, 0);
+		pthread_mutex_unlock(&g.lock);
+	}
 	return true;
 }
 
@@ -995,7 +1104,7 @@ void search_totals(search_totals_t *out)
 		finish_locked();
 	}
 	*out = g.totals;
-	if(g.num_workers && g.active && !g.job)
+	if(g.num_workers && g.active)
 	{
 		const double seconds = elapsed();
 		out->searches += 1;

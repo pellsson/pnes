@@ -117,6 +117,10 @@ void search_wait(void);
 void search_status(search_status_t *out);
 void search_totals(search_totals_t *out);
 
+// Runs fn on up to `threads` threads at once (0: all there are), each with its own console, and returns when none
+// is in it any more. The calling thread is one of them, with its console, and is not kept waiting for the others to
+// wake up: fn is to share the work out as it goes, so that it gets done by whoever is there. False, with nothing
+// run, without workers or while a search is running.
 bool search_pool_run(void (*fn)(void *arg, u32 thread, u32 threads), void *arg, u32 threads);
 
 u32 search_results(search_hit_t *out, u32 max);

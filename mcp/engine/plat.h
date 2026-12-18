@@ -7,6 +7,11 @@
 #include <stdlib.h>
 #include <time.h>
 
+#include <immintrin.h>
+
+// What a thread does between two looks at something it is waiting for without sleeping.
+#define plat_cpu_relax() _mm_pause()
+
 #if defined(PNES_WIN)
 
 #include <corecrt_io.h> // <io.h> would find libpnes/io.h

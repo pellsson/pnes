@@ -1829,33 +1829,116 @@ static void cand_select(beam_cand_t *a, u32 n, u32 k)
 	}
 }
 
+// A level of the search is two jobs for the threads. The first makes the states of the level out of those of the
+// level before, tries every input on each, and tells apart the candidates that are the same state: the best of them
+// stays. The second puts what is left in order, in segments. Both are shared out as they go: a thread takes the
+// next states, or the next segment, so that neither waits for a thread that is slow to wake up.
 typedef struct beam_job
 {
-	bool survivors;
-	pnes_snapshot_t **in;
-	const u32 *lag_in;
-	pnes_snapshot_t **out;
-	u32 *lag_out;
-	u32 items;
+	// How the states of this level are reached from those of the level before. Not for the first: it is there.
+	pnes_snapshot_t **from;
+	const u32 *lag_from;
+	const u32 *parents;
+	const u8 *via;
+	u8 pad1_from;
+
+	pnes_snapshot_t **state;
+	u32 *lag;
+	u32 states;
+	u32 chunk;
+
 	const u8 *inputs;
 	u32 num_inputs;
 	u8 pad1;
-	beam_cand_t *cand;
-	u8 *pruned;
 	expr_ctx_t ctx;
 	const expr_t *prune, *key, *bucket;
+
+	// A candidate for every state and input. Gone: pruned, or the same state as a better candidate.
+	beam_cand_t *cand;
+	u8 *gone;
+	u32 items;
+
+	// The candidate of each state that was reached, by its key: an open table of indices into cand.
+	atomic_uint *slots;
+	u32 mask;
+
+	// What is left of the candidates, in segments: best first in each, unless they are yet to be ranked.
+	beam_cand_t *sorted;
+	bool sort;
+	u32 segs;
+	u32 seg_lo[SEARCH_MAX_THREADS];
+	u32 seg_n[SEARCH_MAX_THREADS];
+
 	atomic_uint next;
 	atomic_ullong frames;
+	atomic_uint uniq;
+	atomic_uint hit;
 }
 beam_job_t;
 
 static u64 ram_key(void);
 
-static void beam_work(void *arg, u32 thread, u32 threads)
+#define BEAM_NONE UINT32_MAX
+
+static pnes_inline u32 beam_slot(const beam_job_t *j, u64 key)
+{
+	return (u32)((key * 0x9e3779b97f4a7c15ULL) >> 32) & j->mask;
+}
+
+// Enters candidate k for its state. Of the candidates of one state the best is left: the same one whatever the
+// order the threads come in, as no two candidates compare equal. 1 if the state had not been reached before.
+static u32 beam_claim(beam_job_t *j, u32 k)
+{
+	const beam_cand_t *cand = j->cand;
+	const u64 key = cand[k].key;
+
+	for(u32 at = beam_slot(j, key); ; at = (at + 1) & j->mask)
+	{
+		u32 cur = atomic_load(&j->slots[at]);
+		if((BEAM_NONE == cur) && atomic_compare_exchange_strong(&j->slots[at], &cur, k))
+		{
+			return 1;
+		}
+		if(cand[cur].key != key)
+		{
+			continue;
+		}
+		for(;;)
+		{
+			if(cand_by_objective(&cand[k], &cand[cur]) > 0)
+			{
+				j->gone[k] = 1;
+				return 0;
+			}
+			if(atomic_compare_exchange_weak(&j->slots[at], &cur, k))
+			{
+				j->gone[cur] = 1;
+				return 0;
+			}
+		}
+	}
+}
+
+// The candidate that is left for a state, or BEAM_NONE.
+static u32 beam_find(beam_job_t *j, u64 key)
+{
+	for(u32 at = beam_slot(j, key); ; at = (at + 1) & j->mask)
+	{
+		const u32 cur = atomic_load(&j->slots[at]);
+		if((BEAM_NONE == cur) || (j->cand[cur].key == key))
+		{
+			return cur;
+		}
+	}
+}
+
+static void beam_expand(void *arg, u32 thread, u32 threads)
 {
 	beam_job_t *j = arg;
 	expr_ctx_t ctx = j->ctx;
 	u64 frames = 0;
+	u32 uniq = 0;
+	bool hit = false;
 
 	(void)thread;
 	(void)threads;
@@ -1863,59 +1946,199 @@ static void beam_work(void *arg, u32 thread, u32 threads)
 
 	for(;;)
 	{
-		const u32 first = atomic_fetch_add(&j->next, 16);
-		if(first >= j->items)
+		const u32 first = atomic_fetch_add(&j->next, j->chunk);
+		if(first >= j->states)
 		{
 			break;
 		}
-		const u32 end = ((first + 16) < j->items) ? (first + 16) : j->items;
+		const u32 end = ((first + j->chunk) < j->states) ? (first + j->chunk) : j->states;
 
-		for(u32 k = first; k < end; ++k)
+		for(u32 s = first; s < end; ++s)
 		{
-			beam_cand_t *c = j->cand + k;
-			const u32 parent = j->survivors ? c->parent : (k / j->num_inputs);
-			const u8 input = j->survivors ? c->input : j->inputs[k % j->num_inputs];
+			pnes_snapshot_t *state = j->state[s];
 
-			pnes_snapshot_load(j->in[parent]);
-			pnes->lag_frames = j->lag_in[parent];
-			pnes_set_input(0, input);
-			pnes_set_input(1, j->pad1);
-			pnes_jit_run_frame();
-			++frames;
-
-			if(j->survivors)
+			if(j->from)
 			{
-				pnes_snapshot_save(j->out[k]);
-				j->lag_out[k] = pnes->lag_frames;
-				continue;
+				pnes_snapshot_load_lean(j->from[j->parents[s]]);
+				pnes->lag_frames = j->lag_from[j->parents[s]];
+				pnes_set_input(0, j->via[s]);
+				pnes_set_input(1, j->pad1_from);
+				pnes_jit_run_frame();
+				++frames;
+				pnes_snapshot_save_lean(state);
+				j->lag[s] = pnes->lag_frames;
 			}
 
-			ctx.lag = pnes->lag_frames;
-			ctx.input[0] = input;
-			j->pruned[k] = (j->prune && expr_eval(j->prune, &ctx)) ? 1 : 0;
-			if(j->pruned[k])
+			for(u32 i = 0; i < j->num_inputs; ++i)
 			{
-				continue;
+				const u32 k = (s * j->num_inputs) + i;
+				const u8 input = j->inputs[i];
+				beam_cand_t *c = j->cand + k;
+
+				pnes_snapshot_load_lean(state);
+				pnes->lag_frames = j->lag[s];
+				pnes_set_input(0, input);
+				pnes_set_input(1, j->pad1);
+				pnes_jit_run_frame();
+				++frames;
+
+				ctx.lag = pnes->lag_frames;
+				ctx.input[0] = input;
+				j->gone[k] = (j->prune && expr_eval(j->prune, &ctx)) ? 1 : 0;
+				if(j->gone[k])
+				{
+					continue;
+				}
+				c->parent = s;
+				c->input = input;
+				c->dead = 0;
+				c->hit = g_beam.has_cond && (0 != expr_eval(&g_beam.cond, &ctx));
+				c->objective = g_beam.has_objective ? expr_eval(&g_beam.objective_expr, &ctx) : 0;
+				c->key = j->key ? (u64)expr_eval(j->key, &ctx) : ram_key();
+				c->bucket = j->bucket ? expr_eval(j->bucket, &ctx) : 0;
+				c->rank = 0;
+				hit = hit || c->hit;
+				uniq += beam_claim(j, k);
 			}
-			c->parent = parent;
-			c->input = input;
-			c->dead = 0;
-			c->hit = g_beam.has_cond && (0 != expr_eval(&g_beam.cond, &ctx));
-			c->objective = g_beam.has_objective ? expr_eval(&g_beam.objective_expr, &ctx) : 0;
-			c->key = j->key ? (u64)expr_eval(j->key, &ctx) : ram_key();
-			c->bucket = j->bucket ? expr_eval(j->bucket, &ctx) : 0;
-			c->rank = 0;
 		}
 	}
+
 	atomic_fetch_add(&j->frames, frames);
+	atomic_fetch_add(&j->uniq, uniq);
+	if(hit)
+	{
+		atomic_store(&j->hit, 1);
+	}
 }
 
-static void beam_run(beam_job_t *j, u32 threads)
+static void beam_gather(void *arg, u32 thread, u32 threads)
+{
+	beam_job_t *j = arg;
+
+	(void)thread;
+	(void)threads;
+
+	for(;;)
+	{
+		const u32 seg = atomic_fetch_add(&j->next, 1);
+		if(seg >= j->segs)
+		{
+			break;
+		}
+		const u32 lo = (u32)(((u64)j->items * seg) / j->segs);
+		const u32 hi = (u32)(((u64)j->items * (seg + 1)) / j->segs);
+		beam_cand_t *out = j->sorted + lo;
+		u32 n = 0;
+
+		for(u32 k = lo; k < hi; ++k)
+		{
+			if(!j->gone[k])
+			{
+				out[n++] = j->cand[k];
+			}
+		}
+		if(j->sort)
+		{
+			qsort(out, n, sizeof(*out), cand_by_objective);
+		}
+		j->seg_lo[seg] = lo;
+		j->seg_n[seg] = n;
+	}
+}
+
+static void beam_run(beam_job_t *j, void (*fn)(void *arg, u32 thread, u32 threads), u32 threads)
 {
 	atomic_store(&j->next, 0);
-	if(!search_pool_run(beam_work, j, threads))
+	if(!search_pool_run(fn, j, threads))
 	{
-		beam_work(j, 0, 1);
+		fn(j, 0, 1);
+	}
+}
+
+// How many of what is left are better than a candidate. Of sorted segments.
+static u32 beam_better(const beam_job_t *j, u32 segs, const beam_cand_t *than)
+{
+	u32 better = 0;
+	for(u32 s = 0; s < segs; ++s)
+	{
+		const beam_cand_t *seg = j->sorted + j->seg_lo[s];
+		u32 lo = 0, hi = j->seg_n[s];
+		while(lo < hi)
+		{
+			const u32 mid = lo + ((hi - lo) / 2);
+			if(cand_by_objective(&seg[mid], than) < 0)
+			{
+				lo = mid + 1;
+			}
+			else
+			{
+				hi = mid;
+			}
+		}
+		better += lo;
+	}
+	return better;
+}
+
+static pnes_inline const beam_cand_t *merge_head(const beam_job_t *j, const u32 *at, u32 seg)
+{
+	return j->sorted + j->seg_lo[seg] + at[seg];
+}
+
+static void merge_sift(const beam_job_t *j, u32 *heap, const u32 *at, u32 n, u32 i)
+{
+	for(;;)
+	{
+		const u32 l = (2 * i) + 1;
+		const u32 r = l + 1;
+		u32 best = i;
+		if((l < n) && (cand_by_objective(merge_head(j, at, heap[l]), merge_head(j, at, heap[best])) < 0))
+		{
+			best = l;
+		}
+		if((r < n) && (cand_by_objective(merge_head(j, at, heap[r]), merge_head(j, at, heap[best])) < 0))
+		{
+			best = r;
+		}
+		if(best == i)
+		{
+			return;
+		}
+		const u32 t = heap[i];
+		heap[i] = heap[best];
+		heap[best] = t;
+		i = best;
+	}
+}
+
+// The best `take` of what is left, in order: the sorted segments merged, through a heap of their heads.
+static void beam_merge(const beam_job_t *j, u32 segs, beam_cand_t *out, u32 take)
+{
+	u32 heap[SEARCH_MAX_THREADS];
+	u32 at[SEARCH_MAX_THREADS];
+	u32 n = 0;
+
+	for(u32 s = 0; s < segs; ++s)
+	{
+		at[s] = 0;
+		if(j->seg_n[s])
+		{
+			heap[n++] = s;
+		}
+	}
+	for(u32 i = n / 2; i > 0; --i)
+	{
+		merge_sift(j, heap, at, n, i - 1);
+	}
+	for(u32 done = 0; (done < take) && n; ++done)
+	{
+		const u32 s = heap[0];
+		out[done] = *merge_head(j, at, s);
+		if(++at[s] == j->seg_n[s])
+		{
+			heap[0] = heap[--n];
+		}
+		merge_sift(j, heap, at, n, 0);
 	}
 }
 
@@ -1941,7 +2164,8 @@ static u64 ram_key(void)
 	return h;
 }
 
-#define BEAM_POOL_KEEP 4096
+// Snapshots for this many states are kept from one search to the next.
+#define BEAM_POOL_KEEP 16384
 
 static void beam_forget(int branch)
 {
@@ -1954,6 +2178,7 @@ static void beam_forget(int branch)
 static bool cmd_beam(void)
 {
 	static expr_t prune, key, bucket;
+	static u8 *slab[2];
 	static pnes_snapshot_t **pool[2];
 	static u32 pool_size;
 	s64 frame, depth, width, minimize, budget, threads, seconds, keep_ref;
@@ -2034,27 +2259,25 @@ static bool cmd_beam(void)
 	}
 	g_beam.minimize = g_beam_minimize = (0 != minimize);
 
+	// The snapshots of a level are one piece of memory: a wide search has a hundred thousand of them, which
+	// take a second to give back one by one.
+	const size_t stride = (sizeof(u32) + (size_t)g.start->size + 63) & ~(size_t)63;
 	bool oom = false;
 	if(pool_size < (u32)width)
 	{
 		for(int k = 0; k < 2; ++k)
 		{
-			pnes_snapshot_t **grown = realloc(pool[k], sizeof(pnes_snapshot_t *) * (size_t)width);
-			oom = oom || !grown;
-			pool[k] = grown ? grown : pool[k];
+			plat_aligned_free(slab[k]);
+			free(pool[k]);
+			slab[k] = plat_aligned_alloc(64, stride * (size_t)width);
+			pool[k] = malloc(sizeof(pnes_snapshot_t *) * (size_t)width);
+			oom = oom || !slab[k] || !pool[k];
 		}
-		while(!oom && (pool_size < (u32)width))
+		pool_size = oom ? 0 : (u32)width;
+		for(u32 i = 0; i < pool_size; ++i)
 		{
-			pool[0][pool_size] = pnes_snapshot_create();
-			pool[1][pool_size] = pnes_snapshot_create();
-			if(!pool[0][pool_size] || !pool[1][pool_size])
-			{
-				free(pool[0][pool_size]);
-				free(pool[1][pool_size]);
-				oom = true;
-				break;
-			}
-			++pool_size;
+			pool[0][i] = (pnes_snapshot_t *)(void *)(slab[0] + (i * stride));
+			pool[1][i] = (pnes_snapshot_t *)(void *)(slab[1] + (i * stride));
 		}
 	}
 
@@ -2062,18 +2285,27 @@ static bool cmd_beam(void)
 	u8 *via = malloc((size_t)depth * (size_t)width);
 	u32 *lag[2] = { malloc(sizeof(u32) * (size_t)width), malloc(sizeof(u32) * (size_t)width) };
 	beam_cand_t *cand = malloc(sizeof(beam_cand_t) * (size_t)width * num_inputs);
-	u8 *pruned = malloc((size_t)width * num_inputs);
-	u32 *slots = malloc(sizeof(u32) * 4 * (size_t)width * num_inputs);
+	beam_cand_t *sorted = malloc(sizeof(beam_cand_t) * (size_t)width * num_inputs);
+	u8 *gone = malloc((size_t)width * num_inputs);
+	atomic_uint *slots = malloc(sizeof(atomic_uint) * 4 * (size_t)width * num_inputs);
 	u64 *ref_key = malloc(sizeof(u64) * (size_t)depth);
-	if(oom || !parents || !via || !lag[0] || !lag[1] || !cand || !pruned || !slots || !ref_key)
+	if(oom || !parents || !via || !lag[0] || !lag[1] || !cand || !sorted || !gone || !slots || !ref_key)
 	{
+		for(int k = 0; oom && (k < 2); ++k)
+		{
+			plat_aligned_free(slab[k]);
+			free(pool[k]);
+			slab[k] = NULL;
+			pool[k] = NULL;
+		}
 		free(parents);
 		free(via);
 		free(lag[0]);
 		free(lag[1]);
 		free(cand);
-		free(pruned);
-		free(slots);
+		free(sorted);
+		free(gone);
+		free((void *)slots);
 		free(ref_key);
 		return fail("out of memory: use a smaller width");
 	}
@@ -2088,6 +2320,8 @@ static bool cmd_beam(void)
 
 	memcpy(pool[0][0], g.start, sizeof(u32) + g.start->size);
 	lag[0][0] = pnes->lag_frames;
+
+	const u32 used_threads = (search_pool_threads() && ((0 == threads) || ((u32)threads > search_pool_threads()))) ? search_pool_threads() : (threads ? (u32)threads : 1);
 
 	u32 count = 1, level = 0, max_states = 1;
 	u64 frames = 0;
@@ -2119,12 +2353,15 @@ static bool cmd_beam(void)
 		ref_key[l] = has_key ? (u64)expr_eval(&key, &ctx) : ram_key();
 	}
 
+	// The states of a level are in pool[cur]. Those of the first are the start; the others are made at the start
+	// of their level, out of the level before in the other pool, by the threads that then try the inputs on them.
+	static beam_job_t job;
 	for(level = 0; (level < (u32)depth) && count && !num_hits; ++level)
 	{
 		const u8 pad1 = tas_branch_get(&g.t, pos.branch, (u32)frame + level, 1);
-		u32 n = 0;
+		const u32 items = count * num_inputs;
 
-		if((frames + ((u64)count * num_inputs)) > (u64)budget)
+		if((frames + (u64)items + (level ? count : 0)) > (u64)budget)
 		{
 			out_of_budget = true;
 			break;
@@ -2140,83 +2377,86 @@ static bool cmd_beam(void)
 		ctx.frame = frame + level + 1;
 		ctx.input[1] = pad1;
 
-		static beam_job_t job;
-		job.survivors = false;
-		job.in = pool[cur];
-		job.lag_in = lag[cur];
-		job.out = pool[cur ^ 1];
-		job.lag_out = lag[cur ^ 1];
-		job.items = count * num_inputs;
+		u32 mask = 1;
+		while(mask < (2 * items)) mask <<= 1;
+		--mask;
+		memset((void *)slots, 0xff, sizeof(*slots) * ((size_t)mask + 1));
+
+		job.from = level ? pool[cur ^ 1] : NULL;
+		job.lag_from = lag[cur ^ 1];
+		job.parents = level ? (parents + ((size_t)(level - 1) * (size_t)width)) : NULL;
+		job.via = level ? (via + ((size_t)(level - 1) * (size_t)width)) : NULL;
+		job.pad1_from = level ? tas_branch_get(&g.t, pos.branch, (u32)frame + level - 1, 1) : 0;
+		job.state = pool[cur];
+		job.lag = lag[cur];
+		job.states = count;
+		job.chunk = count / (used_threads * 4);
+		job.chunk = (job.chunk < 1) ? 1 : ((job.chunk > 8) ? 8 : job.chunk);
 		job.inputs = inputs;
 		job.num_inputs = num_inputs;
 		job.pad1 = pad1;
-		job.cand = cand;
-		job.pruned = pruned;
 		job.ctx = ctx;
 		job.prune = has_prune ? &prune : NULL;
 		job.key = has_key ? &key : NULL;
 		job.bucket = has_bucket ? &bucket : NULL;
+		job.cand = cand;
+		job.gone = gone;
+		job.items = items;
+		job.slots = slots;
+		job.mask = mask;
+		job.sorted = sorted;
 		atomic_store(&job.frames, 0);
-		beam_run(&job, (u32)threads);
+		atomic_store(&job.uniq, 0);
+		atomic_store(&job.hit, 0);
+		beam_run(&job, beam_expand, (count < 4) ? 1 : (u32)threads); // a few states are done before a thread is woken
+		frames += atomic_load(&job.frames);
 
-		for(u32 k = 0; k < job.items; ++k)
-		{
-			if(!pruned[k])
-			{
-				cand[n++] = cand[k];
-			}
-		}
+		// With buckets and more states than can stay, the candidates are ranked inside their bucket before they
+		// are put in order: all of them together, here.
+		u32 uniq = atomic_load(&job.uniq);
+		const bool ranked = has_bucket && (uniq > (u32)width);
+		const u32 segs = ((items / 512) < 1) ? 1 : (((items / 512) > used_threads) ? used_threads : (items / 512));
+		job.sort = !ranked;
+		job.segs = segs;
+		beam_run(&job, beam_gather, (1 == segs) ? 1 : (u32)threads);
 
-		u32 uniq = 0;
+		for(u32 s = 0; atomic_load(&job.hit) && (s < segs); ++s)
 		{
-			u32 mask = 1;
-			while(mask < (2 * n)) mask <<= 1;
-			--mask;
-			memset(slots, 0xff, sizeof(u32) * ((size_t)mask + 1));
-			for(u32 i = 0; i < n; ++i)
+			for(u32 i = 0; i < job.seg_n[s]; ++i)
 			{
-				u64 h = cand[i].key * 0x9e3779b97f4a7c15ULL;
-				u32 at = (u32)(h >> 32) & mask;
-				while((UINT32_MAX != slots[at]) && (cand[slots[at]].key != cand[i].key))
+				const beam_cand_t *c = sorted + job.seg_lo[s] + i;
+				if(!c->hit)
 				{
-					at = (at + 1) & mask;
+					continue;
 				}
-				if(UINT32_MAX == slots[at])
+				u32 at = num_hits;
+				while(at && (cand_by_objective(c, &hits[at - 1]) < 0))
 				{
-					slots[at] = uniq;
-					cand[uniq++] = cand[i];
+					if(at < BEAM_MAX_HITS)
+					{
+						hits[at] = hits[at - 1];
+					}
+					--at;
 				}
-				else if(cand_by_objective(&cand[i], &cand[slots[at]]) < 0)
-				{
-					cand[slots[at]] = cand[i];
-				}
-			}
-		}
-
-		for(u32 i = 0; i < uniq; ++i)
-		{
-			if(!cand[i].hit)
-			{
-				continue;
-			}
-			u32 at = num_hits;
-			while(at && (cand_by_objective(&cand[i], &hits[at - 1]) < 0))
-			{
 				if(at < BEAM_MAX_HITS)
 				{
-					hits[at] = hits[at - 1];
+					hits[at] = *c;
+					num_hits += (num_hits < BEAM_MAX_HITS) ? 1 : 0;
 				}
-				--at;
-			}
-			if(at < BEAM_MAX_HITS)
-			{
-				hits[at] = cand[i];
-				num_hits += (num_hits < BEAM_MAX_HITS) ? 1 : 0;
 			}
 		}
 
-		if(has_bucket && (uniq > (u32)width))
+		bool ref_here = false, ref_rescue = false;
+		beam_cand_t ref_cand = { 0 };
+		u32 ref_rank = 0;
+		if(ranked)
 		{
+			u32 n = 0;
+			for(u32 s = 0; s < segs; ++s)
+			{
+				memcpy(cand + n, sorted + job.seg_lo[s], sizeof(*cand) * job.seg_n[s]);
+				n += job.seg_n[s];
+			}
 			qsort(cand, uniq, sizeof(*cand), cand_by_bucket);
 			u32 rank = 0;
 			for(u32 i = 0; i < uniq; ++i)
@@ -2224,13 +2464,7 @@ static bool cmd_beam(void)
 				rank = (i && (cand[i].bucket == cand[i - 1].bucket)) ? (rank + 1) : 0;
 				cand[i].rank = rank;
 			}
-		}
-
-		bool ref_here = false, ref_rescue = false;
-		beam_cand_t ref_cand = { 0 };
-		if(ref_alive)
-		{
-			for(u32 i = 0; i < uniq; ++i)
+			for(u32 i = 0; ref_alive && (i < uniq); ++i)
 			{
 				if(cand[i].key == ref_key[level])
 				{
@@ -2239,48 +2473,64 @@ static bool cmd_beam(void)
 					break;
 				}
 			}
-			if(!ref_here)
+			for(u32 i = 0; ref_here && (i < uniq); ++i)
 			{
-				ref_alive = false;
-				ref_lost_level = level;
+				ref_rank += (cand_by_objective(&cand[i], &ref_cand) < 0) ? 1 : 0;
 			}
-			else
+		}
+		else if(ref_alive)
+		{
+			const u32 at = beam_find(&job, ref_key[level]);
+			if(BEAM_NONE != at)
 			{
-				u32 rank = 0;
-				for(u32 i = 0; i < uniq; ++i)
+				ref_cand = cand[at];
+				ref_here = true;
+				ref_rank = beam_better(&job, segs, &ref_cand);
+			}
+		}
+
+		if(ref_alive && !ref_here)
+		{
+			ref_alive = false;
+			ref_lost_level = level;
+		}
+		else if(ref_alive)
+		{
+			if((s64)ref_rank > ref_worst_rank)
+			{
+				ref_worst_rank = ref_rank;
+				ref_worst_level = level;
+			}
+			if(ref_rank >= (u32)width)
+			{
+				if(keep_ref)
 				{
-					rank += (cand_by_objective(&cand[i], &ref_cand) < 0) ? 1 : 0;
+					ref_rescue = true;
+					++ref_rescued;
 				}
-				if((s64)rank > ref_worst_rank)
+				else
 				{
-					ref_worst_rank = rank;
-					ref_worst_level = level;
-				}
-				if(rank >= (u32)width)
-				{
-					if(keep_ref)
-					{
-						ref_rescue = true;
-						++ref_rescued;
-					}
-					else
-					{
-						ref_alive = false;
-						ref_lost_level = level;
-						ref_lost_rank = rank;
-						ref_lost_objective = ref_cand.objective;
-					}
+					ref_alive = false;
+					ref_lost_level = level;
+					ref_lost_rank = ref_rank;
+					ref_lost_objective = ref_cand.objective;
 				}
 			}
 		}
 
-		if(uniq > (u32)width)
+		const u32 take = (uniq > (u32)width) ? (u32)width : uniq;
+		truncated = truncated || (uniq > (u32)width);
+		if(ranked)
 		{
-			truncated = true;
-			cand_select(cand, uniq, (u32)width);
-			uniq = (u32)width;
+			cand_select(cand, uniq, take);
+			qsort(cand, take, sizeof(*cand), cand_by_objective);
 		}
-		qsort(cand, uniq, sizeof(*cand), cand_by_objective);
+		else
+		{
+			beam_merge(&job, segs, cand, take);
+		}
+		uniq = take;
+
 		if(ref_here && !ref_alive && (ref_lost_rank >= 0))
 		{
 			ref_lost_cutoff = cand[uniq - 1].objective;
@@ -2291,10 +2541,6 @@ static bool cmd_beam(void)
 		}
 		max_states = (uniq > max_states) ? uniq : max_states;
 
-		job.survivors = true;
-		job.items = uniq;
-		beam_run(&job, (u32)threads);
-		frames += atomic_load(&job.frames);
 		for(u32 i = 0; i < uniq; ++i)
 		{
 			parents[((size_t)level * (size_t)width) + i] = cand[i].parent;
@@ -2302,8 +2548,7 @@ static bool cmd_beam(void)
 		}
 		count = uniq;
 		cur ^= 1;
-		live_stats_write("beam_search", frames, 0, elapsed_since(&began),
-			(search_pool_threads() && ((0 == threads) || ((u32)threads > search_pool_threads()))) ? search_pool_threads() : (threads ? (u32)threads : 1), false);
+		live_stats_write("beam_search", frames, 0, elapsed_since(&began), used_threads, false);
 	}
 
 	const bool final_states = !g_beam.has_cond && level && count;
@@ -2337,24 +2582,29 @@ static bool cmd_beam(void)
 	}
 	g_beam.have = true;
 
-	// A wide search leaves gigabytes of snapshots: keep what an ordinary one needs.
-	while(pool_size > BEAM_POOL_KEEP)
+	// A wide search leaves gigabytes of snapshots: only what an ordinary one needs is kept.
+	if(pool_size > BEAM_POOL_KEEP)
 	{
-		--pool_size;
-		free(pool[0][pool_size]);
-		free(pool[1][pool_size]);
+		for(int k = 0; k < 2; ++k)
+		{
+			plat_aligned_free(slab[k]);
+			free(pool[k]);
+			slab[k] = NULL;
+			pool[k] = NULL;
+		}
+		pool_size = 0;
 	}
 
 	free(ref_key);
-	free(slots);
+	free((void *)slots);
 	free(parents);
 	free(via);
 	free(lag[0]);
 	free(lag[1]);
 	free(cand);
-	free(pruned);
+	free(sorted);
+	free(gone);
 
-	const u32 used_threads = (search_pool_threads() && ((0 == threads) || ((u32)threads > search_pool_threads()))) ? search_pool_threads() : (threads ? (u32)threads : 1);
 	work_add(frames + (u64)depth, &began, used_threads); // the branch's own path ran too
 	live_stats_write(NULL, 0, 0, 0.0, 0, true);
 

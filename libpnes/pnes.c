@@ -515,6 +515,72 @@ bool pnes_snapshot_load(const pnes_snapshot_t *in)
 	return true;
 }
 
+// A lean snapshot says in its size what it left out.
+#define SNAP_NO_EX_RAM	0x80000000u
+#define SNAP_NO_CHR_RAM	0x40000000u
+#define SNAP_HEAD_SIZE	pnes_offsetof(pnes_state_t, ex_ram)
+
+// The two are the end of what is saved, one after the other.
+typedef char snap_ram_is_last[((pnes_offsetof(pnes_state_t, chr_ram) == (SNAP_HEAD_SIZE + sizeof(((pnes_state_t *)0)->ex_ram)))
+	&& (PNES_SAVE_SIZE == (pnes_offsetof(pnes_state_t, chr_ram) + sizeof(((pnes_state_t *)0)->chr_ram)))) ? 1 : -1];
+
+void pnes_snapshot_save_lean(pnes_snapshot_t *out)
+{
+	u32 size = PNES_SAVE_SIZE;
+	u64 any = 0;
+
+	memcpy(out->data, pnes, SNAP_HEAD_SIZE);
+
+	// RAM in the cartridge that was never written is all zero. That is told here, each time: nothing says when a
+	// game starts to use it.
+	for(u32 i = 0; i < sizeof(pnes->ex_ram); i += 8)
+	{
+		u64 v;
+		memcpy(&v, pnes->ex_ram + i, 8);
+		any |= v;
+	}
+	if(0 == any)
+	{
+		size |= SNAP_NO_EX_RAM;
+	}
+	else
+	{
+		memcpy(out->data + pnes_offsetof(pnes_state_t, ex_ram), pnes->ex_ram, sizeof(pnes->ex_ram));
+	}
+
+	// With CHR ROM there is no CHR RAM.
+	if(pnes->num_chr_banks)
+	{
+		size |= SNAP_NO_CHR_RAM;
+	}
+	else
+	{
+		memcpy(out->data + pnes_offsetof(pnes_state_t, chr_ram), pnes->chr_ram, sizeof(pnes->chr_ram));
+	}
+	out->size = size;
+}
+
+void pnes_snapshot_load_lean(const pnes_snapshot_t *in)
+{
+	memcpy(pnes, in->data, SNAP_HEAD_SIZE);
+	if(in->size & SNAP_NO_EX_RAM)
+	{
+		memset(pnes->ex_ram, 0, sizeof(pnes->ex_ram));
+	}
+	else
+	{
+		memcpy(pnes->ex_ram, in->data + pnes_offsetof(pnes_state_t, ex_ram), sizeof(pnes->ex_ram));
+	}
+	if(0 == (in->size & SNAP_NO_CHR_RAM))
+	{
+		memcpy(pnes->chr_ram, in->data + pnes_offsetof(pnes_state_t, chr_ram), sizeof(pnes->chr_ram));
+	}
+	pnes->pad_polled = 0;
+	pnes->spr0_cache_valid = 0;
+	pnes->spr0_chr_gen++;
+	mapper_restore();
+}
+
 bool pnes_emu_step(void)
 {
 	if(!pnes->is_powered)

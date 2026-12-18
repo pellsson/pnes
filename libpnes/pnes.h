@@ -215,6 +215,12 @@ pnes_snapshot_t *pnes_snapshot_create(void);
 void pnes_snapshot_save(pnes_snapshot_t *out);
 bool pnes_snapshot_load(const pnes_snapshot_t *in);
 
+// For what saves and loads millions of states: the memory a cartridge does not use is left out, which is three
+// quarters of a snapshot for one with CHR ROM and no RAM of its own. Such a snapshot is only for
+// pnes_snapshot_load_lean, which takes one of pnes_snapshot_save too. Nothing is checked: they are the caller's own.
+void pnes_snapshot_save_lean(pnes_snapshot_t *out);
+void pnes_snapshot_load_lean(const pnes_snapshot_t *in);
+
 // Only valid inside the end-of-frame callback.
 void pnes_render_frame(const pnes_state_t *inst, u32 *out);
 
