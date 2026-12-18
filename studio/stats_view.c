@@ -396,7 +396,7 @@ void stats_view_draw(const stats_view_t *sv, Rectangle rect, Font font_reg, Font
 		const double mult = (fps * (double)(sv->frame_clocks ? sv->frame_clocks : (341ULL * 4ULL * 262ULL))) / MASTER_HZ;
 		char fc[32];
 		fmt_commas((u64)fps, fc, sizeof(fc));
-		snprintf(v3, sizeof(v3), "%s fps", fc);
+		snprintf(v3, sizeof(v3), "%s fps/s", fc);
 		char mc[32];
 		fmt_commas((u64)mult, mc, sizeof(mc));
 		snprintf(s3, sizeof(s3), "%sx real NES", mc);

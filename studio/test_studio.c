@@ -7,9 +7,14 @@
 #include "session_store.h"
 #include "term.h"
 
+#include <savestate.h>
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+void test_text_edit(int *checks, int *failed);
+void test_text_field(int *checks, int *failed);
 
 static int g_checks = 0;
 static int g_failed = 0;
@@ -22,6 +27,33 @@ static void check(bool cond, const char *what)
 		++g_failed;
 		printf("  FAIL: %s\n", what);
 	}
+}
+
+// A bookmark as the game writes one: a save state with a title and a note. The state itself is of no console.
+static bool write_bookmark(const char *dir, const char *rom_id, int id, u32 frame, u32 lag, const char *title, const char *note)
+{
+	static u8 snap[64], log[1024], cmd[1024];
+	pnes_savestate_t st;
+	char path[1536];
+
+	memset(&st, 0, sizeof(st));
+	st.frame = frame;
+	st.lag = lag;
+	st.saved_at = 1797530400; // 2026-12-17 in any time zone
+	for(int i = 0; i < 20; ++i)
+	{
+		unsigned int byte = 0;
+		sscanf(rom_id + (i * 2), "%2x", &byte);
+		st.rom_sha1[i] = (u8)byte;
+	}
+	snprintf(st.title, sizeof(st.title), "%s", title);
+	snprintf(st.note, sizeof(st.note), "%s", note);
+	st.snap_size = sizeof(snap);
+	st.snap = snap;
+	st.log = log;
+	st.cmd = cmd;
+	snprintf(path, sizeof(path), "%s/%s-bm-%d.pnessave", dir, rom_id, id);
+	return (frame <= sizeof(log)) && pnes_savestate_write(path, &st);
 }
 
 static char g_reply_buf[256];
@@ -187,7 +219,7 @@ static void test_bookmarks_and_agent(void)
 	snprintf(p, sizeof(p), "%s/.codex/config.toml", root);
 	{
 		char *txt = NULL;
-		check(plat_read_file(p, &txt, NULL) && (NULL != strstr(txt, "env_vars = [\"PNES_TAS_SESSION_DIR\", ")) && (NULL != strstr(txt, "\"PNES_TAS_BOOKMARKS\", "))
+		check(plat_read_file(p, &txt, NULL) && (NULL != strstr(txt, "env_vars = [\"PNES_TAS_SESSION_DIR\", ")) && (NULL != strstr(txt, "\"PNES_TAS_DATA\", "))
 			&& (NULL != strstr(txt, "\"PNES_STUDIO_PLAYGROUND\"]")),
 			"codex is told which variables its MCP server is to get");
 		free(txt);
@@ -209,15 +241,21 @@ static void test_bookmarks_and_agent(void)
 	snprintf(save_dir, sizeof(save_dir), "%s/save", root);
 	check(plat_mkdir_p(save_dir), "create save dir");
 	const char *rom_id = "0123456789abcdef0123456789abcdef01234567";
-	snprintf(p, sizeof(p), "%s/%s-bookmarks.jsonl", save_dir, rom_id);
-	const char *sample = "{\"id\":1,\"frame\":420,\"lag\":3,\"time\":\"2026-12-17 18:00\",\"fm2\":\"x.fm2\",\"text\":\"pipe \\\"clip\\\"\",\"note\":\"clip into pipe wall\"}\n"
-		"{\"id\":2,\"frame\":900,\"lag\":5,\"time\":\"2026-12-17 18:01\",\"fm2\":\"y.fm2\",\"text\":\"wall zip\",\"note\":\"zip right through block\"}\n";
-	check(plat_write_file_atomic(p, sample, strlen(sample)), "write sample bookmarks");
+	// Bookmarks are save states, named for what they are. The second is written first: they are listed by id.
+	check(write_bookmark(save_dir, rom_id, 2, 900, 5, "wall zip", "zip right through block")
+		&& write_bookmark(save_dir, rom_id, 1, 420, 3, "pipe \"clip\"", "clip into pipe wall"), "write two bookmarks");
+	// What is not one: a save state of the slots, a bookmark of another ROM, and a file that only has the name.
+	snprintf(p, sizeof(p), "%s/%s-3.pnessave", save_dir, rom_id);
+	check(write_bookmark(save_dir, "ffffffffffffffffffffffffffffffffffffffff", 1, 10, 0, "other game", "")
+		&& plat_write_file_atomic(p, "PNESSAVE", 8), "write a save state that is no bookmark");
+	snprintf(p, sizeof(p), "%s/%s-bm-7.pnessave", save_dir, rom_id);
+	check(plat_write_file_atomic(p, "PNESSAVE and then nothing a save state has", 42), "write a file with the name of a bookmark");
 
 	studio_bookmark_list_t bms;
-	check(bookmarks_load(&bms, save_dir, rom_id) && (2 == bms.count) && (420 == bms.items[0].frame)
-		&& (0 == strcmp(bms.items[0].text, "pipe \"clip\"")) && (0 == strcmp(bms.items[0].note, "clip into pipe wall")),
-		"bookmarks_load parses title and AI message");
+	check(bookmarks_load(&bms, save_dir, rom_id) && (2 == bms.count) && (1 == bms.items[0].id) && (420 == bms.items[0].frame) && (3 == bms.items[0].lag)
+		&& (0 == strcmp(bms.items[0].text, "pipe \"clip\"")) && (0 == strcmp(bms.items[0].note, "clip into pipe wall"))
+		&& (0 == strncmp(bms.items[0].time, "2026-12-1", 9)) && (2 == bms.items[1].id) && (900 == bms.items[1].frame),
+		"bookmarks_load reads the save states that are bookmarks of the ROM: their frame, title and AI message");
 	// Bookmarks are of the directory they are kept in: a session's. Another directory has none of them.
 	{
 		char other[640];
@@ -241,7 +279,8 @@ static void test_bookmarks_and_agent(void)
 		"improve prompt built");
 
 	check(bookmarks_delete_all(save_dir, rom_id), "bookmarks_delete_all");
-	check(bookmarks_load(&bms, save_dir, rom_id) && (0 == bms.count), "all bookmarks removed");
+	snprintf(p, sizeof(p), "%s/%s-3.pnessave", save_dir, rom_id);
+	check(bookmarks_load(&bms, save_dir, rom_id) && (0 == bms.count) && plat_file_exists(p), "all bookmarks removed, and no other save state");
 
 	// Clean launch flags + --model + effort check across all 3 agents
 	{
@@ -393,15 +432,13 @@ static void test_bookmarks_and_agent(void)
 	// Activity & Findings JSON polling + Save Result bundle export
 	{
 		activity_data_t ad;
-		activity_data_init(&ad, root, save_dir);
+		activity_data_init(&ad, save_dir);
 		check(plat_mkdir_p(ad.media_dir), "create media dir");
-		char fm2[1200], png[1200], chatlog[1200];
+		char fm2[1200], png[1200];
 		snprintf(fm2, sizeof(fm2), "%s/finding-1.fm2", ad.media_dir);
 		snprintf(png, sizeof(png), "%s/finding-1.png", ad.media_dir);
-		snprintf(chatlog, sizeof(chatlog), "%s/chat.log", save_dir);
 		plat_write_file_atomic(fm2, "version 3\n", 10);
 		plat_write_file_atomic(png, "PNG", 3);
-		plat_write_file_atomic(chatlog, "session transcript\n", 19);
 
 		char act_json[2048];
 		snprintf(act_json, sizeof(act_json),
@@ -419,15 +456,7 @@ static void test_bookmarks_and_agent(void)
 		check(activity_data_poll(&ad) && (1 == ad.num_items) && ad.has_findings && (1 == ad.num_findings)
 			&& (400 == ad.findings[0].start_frame) && (0 == strcmp(ad.findings[0].title, "Pipe Wall Clip")),
 			"activity_data_poll parses progress and findings");
-
-		char out_dir[1200] = { 0 };
-		check(activity_save_result(&ad, "smb.nes", chatlog, NULL, out_dir, sizeof(out_dir)), "activity_save_result");
-		char check_p[1400];
-		snprintf(check_p, sizeof(check_p), "%s/report.md", out_dir); check(plat_file_exists(check_p), "saved report.md");
-		snprintf(check_p, sizeof(check_p), "%s/findings.json", out_dir); check(plat_file_exists(check_p), "saved findings.json");
-		snprintf(check_p, sizeof(check_p), "%s/finding-1-pipe-wall-clip.fm2", out_dir); check(plat_file_exists(check_p), "saved finding fm2");
-		snprintf(check_p, sizeof(check_p), "%s/screenshots/finding-1-pipe-wall-clip.png", out_dir); check(plat_file_exists(check_p), "saved finding png");
-		snprintf(check_p, sizeof(check_p), "%s/chat.log", out_dir); check(plat_file_exists(check_p), "saved chat.log");
+		check(0 == strcmp(ad.dir, save_dir), "and it is all of the one directory, the session's");
 	}
 
 	plat_rmdir_rf(root);
@@ -474,7 +503,7 @@ static void test_sessions(void)
 	snprintf(a.rom_id, sizeof(a.rom_id), "0123456789abcdef0123456789abcdef01234567");
 	snprintf(a.goal, sizeof(a.goal), "%s", goal);
 	check(studio_session_create(root, &a), "create a session");
-	check((NULL != strstr(a.id, "-super-mario-bros-w")) && plat_dir_exists(a.dir) && (19 == strlen(a.created)), "it is a directory named for its time and ROM");
+	check((0 == strcmp(a.id, "super-mario-bros-w")) && plat_dir_exists(a.dir) && (19 == strlen(a.created)), "it is a directory named for its ROM, as it has no name");
 
 	studio_session_t b;
 	check(studio_session_load(a.dir, &b), "load it");
@@ -484,7 +513,7 @@ static void test_sessions(void)
 		&& (0 == b.replay_path[0]) && (0 == b.native_id[0]) && !b.has_findings, "as it was saved");
 	check(0 == strcmp(b.goal, goal), "a goal with quotes, lines and what looks like a key");
 
-	// One more for the same ROM in the same second.
+	// One more for the same ROM: the name is taken.
 	studio_session_t c;
 	memset(&c, 0, sizeof(c));
 	snprintf(c.agent, sizeof(c.agent), "claude");
@@ -492,7 +521,7 @@ static void test_sessions(void)
 	snprintf(c.rom_path, sizeof(c.rom_path), "%s", a.rom_path);
 	snprintf(c.replay_path, sizeof(c.replay_path), "/movies/run.fm2");
 	snprintf(c.replay_rel, sizeof(c.replay_rel), "../movies/run.fm2");
-	check(studio_session_create(root, &c) && (0 != strcmp(c.dir, a.dir)), "a second session has its own directory");
+	check(studio_session_create(root, &c) && (0 == strcmp(c.id, "super-mario-bros-w-2")) && (0 != strcmp(c.dir, a.dir)), "a second session has its own directory");
 	check(studio_session_load(c.dir, &b) && (WORKFLOW_IMPROVE == b.workflow) && (0 == strcmp(b.replay_rel, "../movies/run.fm2")) && (0 == b.goal[0]), "a movie and no goal");
 
 	// A session that was given a name, and is being set up: no agent was started on it yet.
@@ -507,7 +536,7 @@ static void test_sessions(void)
 	d.setup = true;
 	snprintf(d.rom_path, sizeof(d.rom_path), "%s", a.rom_path);
 	snprintf(d.goal, sizeof(d.goal), "%s", goal);
-	check(studio_session_create(root, &d) && (NULL != strstr(d.id, "-1-2-pipe-clip-goal-x")), "a named session is a directory named for its name");
+	check(studio_session_create(root, &d) && (0 == strcmp(d.id, "1-2-pipe-clip-goal-x")), "a named session is a directory named for its name");
 	check(studio_session_load(d.dir, &b) && (0 == strcmp(b.name, name)) && b.setup && (0 == strcmp(b.effort, "high")) && (0 == strcmp(b.effort_name, "High"))
 		&& (0 == strcmp(b.goal, goal)), "its name, that it is being set up, and what it is to be started with");
 	d.setup = false;
@@ -704,6 +733,8 @@ int main(void)
 	test_terminal();
 	test_bookmarks_and_agent();
 	test_sessions();
+	test_text_edit(&g_checks, &g_failed);
+	test_text_field(&g_checks, &g_failed);
 #ifndef _WIN32
 	test_pty_close();
 #endif

@@ -34,7 +34,7 @@ which is the fast one. Anything found on the JIT is confirmed on the interpreter
 | `build/` | Platform configuration for make, and the Windows build tools. |
 | `tools/`, `exp/` | Viewers, profiling helpers and experiments. Not part of the product. |
 | `thirdparty/` | Raylib, for the window. |
-| `save/` | Written at run time: save states, bookmarks, and live studio stats. Not tracked. |
+| `save/` | Written at run time by the `pnes` window: save states, and the bookmarks among them. Not tracked. `pnes-studio` keeps nothing here: its sessions are directories where its configuration is. |
 
 The movies in the repository root are references and work in progress for the TAS tooling.
 ROMs are not tracked. What is known not to play, and why, is in `KNOWNISSUES.md`.

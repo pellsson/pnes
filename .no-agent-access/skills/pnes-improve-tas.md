@@ -113,4 +113,5 @@ Everything found on the JIT is confirmed on the interpreter before it is believe
   - Per save: where it happens, how many frames it saves, and how it works.
   - What experiments were tried without a gain.
 - Never mention internal branch numbers or raw MCP tool names to the user, and do not print
-  a closing stats table — the user can replay finds and export everything from the Activity tab.
+  a closing stats table — the user can replay finds from the Activity tab, and everything
+  is kept in the session's directory.

@@ -1,6 +1,7 @@
 #include "session.h"
 
 #include <recording.h>
+#include <savestate.h>
 #include <emulator.h>
 #include <sha1.h>
 
@@ -10,18 +11,16 @@
 #include <time.h>
 
 #ifdef PNES_WIN
+#include <corecrt_io.h> // <io.h> would find libpnes/io.h
 #include <direct.h>
 #define make_dir(p) _mkdir(p)
 #else
+#include <dirent.h>
 #include <sys/stat.h>
 #define make_dir(p) mkdir(p, 0777)
 #endif
 
-#define SAVE_MAGIC	"PNESSAVE"
-#define SAVE_VERSION 2 // 1 had no commands after the inputs
-
 const char *session_dir = "save";
-const char *session_bookmark_dir = NULL;
 
 typedef struct snap_entry
 {
@@ -30,16 +29,6 @@ typedef struct snap_entry
 	pnes_snapshot_t snap;
 }
 snap_entry_t;
-
-typedef struct save_header
-{
-	char magic[8];
-	u32 version;
-	u32 frame;
-	u32 lag;
-	u32 snap_size;
-}
-save_header_t;
 
 static snap_entry_t *snap_at(session_t *s, u32 idx)
 {
@@ -177,90 +166,88 @@ static void slot_path(const session_t *s, int slot, char *out, size_t size)
 	snprintf(out, size, "%s/%s-%d.pnessave", session_dir, s->rom_id, slot);
 }
 
+// A state of this ROM as a file: the snapshot, and the inputs up to its frame.
+static bool state_write(const char *path, u32 frame, u32 lag, const pnes_snapshot_t *snap, const u8 *log, const u8 *cmd, const char *title, const char *note)
+{
+	pnes_savestate_t st;
+
+	memset(&st, 0, sizeof(st));
+	st.frame = frame;
+	st.lag = lag;
+	memcpy(st.rom_sha1, pnes->rom_sha1, sizeof(st.rom_sha1));
+	snprintf(st.title, sizeof(st.title), "%s", title ? title : "");
+	snprintf(st.note, sizeof(st.note), "%s", note ? note : "");
+	st.snap_size = snap->size;
+	st.snap = (u8 *)snap->data;
+	st.log = (u8 *)log;
+	st.cmd = (u8 *)cmd;
+	return pnes_savestate_write(path, &st);
+}
+
+static const char *file_name(const char *path)
+{
+	const char *name = path;
+	for(const char *p = path; *p; ++p)
+	{
+		if(('/' == *p) || ('\\' == *p))
+		{
+			name = p + 1;
+		}
+	}
+	return name;
+}
+
+// A file as a slot. Only one of this ROM: a file says which it is of, and one from before they did has to be
+// named for it, as the files of the slots are. Its snapshot is taken if it is one of this build's. Else it is
+// stale, and reached by its inputs.
+static bool state_read(const session_t *s, const char *path, session_slot_t *sl)
+{
+	pnes_savestate_t *st = pnes_savestate_read(path);
+	pnes_snapshot_t *snap = st ? pnes_snapshot_create() : NULL;
+
+	const bool ours = snap && (st->has_rom ? (0 == memcmp(st->rom_sha1, pnes->rom_sha1, sizeof(st->rom_sha1)))
+		: (0 == strncmp(file_name(path), s->rom_id, strlen(s->rom_id))));
+	if(!ours)
+	{
+		pnes_savestate_free(st);
+		free(snap);
+		return false;
+	}
+
+	memset(sl, 0, sizeof(*sl));
+	sl->used = true;
+	sl->stale = (st->snap_size != snap->size);
+	if(!sl->stale)
+	{
+		memcpy(snap->data, st->snap, snap->size);
+	}
+	sl->frame = st->frame;
+	sl->lag = st->lag;
+	sl->snap = snap;
+	sl->log = st->log;
+	sl->cmd = st->cmd;
+	st->log = NULL;
+	st->cmd = NULL;
+	pnes_savestate_free(st);
+	return true;
+}
+
 static bool slot_write(const session_t *s, int slot)
 {
 	const session_slot_t *sl = &s->slots[slot - 1];
-	save_header_t h = { {0}, SAVE_VERSION, sl->frame, sl->lag, sl->snap->size };
-	char path[512], tmp[520];
+	char path[1536];
 
-	memcpy(h.magic, SAVE_MAGIC, sizeof(h.magic));
 	make_dir(session_dir);
 	slot_path(s, slot, path, sizeof(path));
-	snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-
-	FILE *fp = fopen(tmp, "wb");
-	if(!fp)
-	{
-		return false;
-	}
-
-	bool ok = (1 == fwrite(&h, sizeof(h), 1, fp)) && (1 == fwrite(sl->snap->data, sl->snap->size, 1, fp));
-	ok = ok && ((0 == sl->frame) || ((1 == fwrite(sl->log, sl->frame, 1, fp)) && (1 == fwrite(sl->cmd, sl->frame, 1, fp))));
-	ok = (0 == fclose(fp)) && ok;
-
-	if(!ok)
-	{
-		remove(tmp);
-		return false;
-	}
-	remove(path); // rename does not replace a file on Windows
-	return 0 == rename(tmp, path);
+	return state_write(path, sl->frame, sl->lag, sl->snap, sl->log, sl->cmd, NULL, NULL);
 }
 
 static void slot_read(session_t *s, int slot)
 {
-	session_slot_t *sl = &s->slots[slot - 1];
-	save_header_t h = { {0}, 0, 0, 0, 0 };
-	char path[512];
+	char path[1536];
 
 	slot_path(s, slot, path, sizeof(path));
-
-	FILE *fp = fopen(path, "rb");
-	if(!fp)
-	{
-		return;
-	}
-
-	pnes_snapshot_t *snap = pnes_snapshot_create();
-	u8 *log = NULL, *cmd = NULL;
-	bool ok = snap && (1 == fread(&h, sizeof(h), 1, fp)) && (0 == memcmp(h.magic, SAVE_MAGIC, sizeof(h.magic)))
-		&& ((1 == h.version) || (SAVE_VERSION == h.version)) && (h.snap_size <= (64u << 20)) && (h.frame <= 100000000);
-
-	if(ok)
-	{
-		const bool stale = (h.snap_size != snap->size);
-		if(stale)
-		{
-			ok = (0 == fseek(fp, (long)h.snap_size, SEEK_CUR));
-		}
-		else
-		{
-			ok = (1 == fread(snap->data, snap->size, 1, fp));
-		}
-
-		ok = ok && (NULL != (log = malloc(h.frame ? h.frame : 1))) && (NULL != (cmd = calloc(h.frame ? h.frame : 1, 1)))
-			&& ((0 == h.frame) || (1 == fread(log, h.frame, 1, fp)))
-			&& ((0 == h.frame) || (1 == h.version) || (1 == fread(cmd, h.frame, 1, fp)));
-		if(ok)
-		{
-			sl->used = true;
-			sl->stale = stale;
-			sl->frame = h.frame;
-			sl->lag = h.lag;
-			sl->replay_frame = 0;
-			sl->snap = snap;
-			sl->log = log;
-			sl->cmd = cmd;
-		}
-	}
-	fclose(fp);
-
-	if(!ok)
-	{
-		free(snap);
-		free(log);
-		free(cmd);
-	}
+	state_read(s, path, &s->slots[slot - 1]);
 }
 
 bool session_init(session_t *s, bool live, bool emulate)
@@ -514,15 +501,8 @@ bool session_save_slot(session_t *s, int slot)
 	return s->live ? slot_write(s, slot) : true;
 }
 
-bool session_load_slot(session_t *s, int slot)
+static bool load_state(session_t *s, const session_slot_t *sl)
 {
-	if((slot < 1) || (slot > SESSION_SLOTS) || !s->slots[slot - 1].used)
-	{
-		return false;
-	}
-
-	const session_slot_t *sl = &s->slots[slot - 1];
-
 	if(s->live)
 	{
 		if(!log_reserve(s, sl->frame + 1))
@@ -542,9 +522,10 @@ bool session_load_slot(session_t *s, int slot)
 		s->pending_cmd = 0;
 	}
 
-	if(sl->stale)
+	// A snapshot that is not this build's, or that the console does not take: the inputs lead to the same place.
+	if(sl->stale || !pnes_snapshot_load(sl->snap))
 	{
-		if(!pnes_snapshot_load(s->power_on))
+		if(!s->live || !pnes_snapshot_load(s->power_on))
 		{
 			return false;
 		}
@@ -556,10 +537,6 @@ bool session_load_slot(session_t *s, int slot)
 		return true;
 	}
 
-	if(!pnes_snapshot_load(sl->snap))
-	{
-		return false;
-	}
 	pnes->lag_frames = sl->lag;
 	pnes->replay_frame = sl->replay_frame;
 	s->frame = sl->frame;
@@ -573,75 +550,107 @@ bool session_load_slot(session_t *s, int slot)
 	return true;
 }
 
-static void write_json_escaped(FILE *fp, const char *s)
+bool session_load_slot(session_t *s, int slot)
 {
-	for(const char *p = s ? s : ""; *p; ++p)
+	return (slot >= 1) && (slot <= SESSION_SLOTS) && s->slots[slot - 1].used && load_state(s, &s->slots[slot - 1]);
+}
+
+bool session_save_file(const session_t *s, const char *path, const char *title, const char *note)
+{
+	pnes_snapshot_t *snap = s->live ? pnes_snapshot_create() : NULL;
+	if(!snap)
 	{
-		const unsigned char c = (unsigned char)*p;
-		if(('"' == c) || ('\\' == c))
-		{
-			fprintf(fp, "\\%c", c);
-		}
-		else if((c >= 0x20) && (c < 0x7F))
-		{
-			fputc(c, fp);
-		}
+		return false;
 	}
+	pnes_snapshot_save(snap);
+	const bool ok = state_write(path, s->frame, pnes->lag_frames, snap, s->log, s->cmd, title, note);
+	free(snap);
+	return ok;
+}
+
+bool session_load_file(session_t *s, const char *path)
+{
+	session_slot_t sl;
+
+	if(!s->live || !state_read(s, path, &sl))
+	{
+		return false;
+	}
+	const bool ok = load_state(s, &sl);
+	free(sl.snap);
+	free(sl.log);
+	free(sl.cmd);
+	return ok;
+}
+
+void session_bookmark_path(const char *dir, const char *rom_id, int id, char *out, size_t size)
+{
+	snprintf(out, size, "%s/%s-bm-%d.pnessave", dir, rom_id, id);
+}
+
+int session_bookmark_id(const char *file_name, const char *rom_id)
+{
+	const size_t n = strlen(rom_id);
+	char *end = NULL;
+
+	if((0 != strncmp(file_name, rom_id, n)) || (0 != strncmp(file_name + n, "-bm-", 4)))
+	{
+		return 0;
+	}
+	const long id = strtol(file_name + n + 4, &end, 10);
+	return ((id > 0) && (id < 1000000) && (0 == strcmp(end, ".pnessave"))) ? (int)id : 0;
+}
+
+// The highest id a bookmark of the ROM has in session_dir. A new one is the next: an id that was given is not
+// given again while a later one is there, so that what was told about #2 stays about #2.
+static int last_bookmark(const char *rom_id)
+{
+	int last = 0;
+#ifdef PNES_WIN
+	char pattern[1536];
+	struct _finddata_t fd;
+
+	snprintf(pattern, sizeof(pattern), "%s/%s-bm-*.pnessave", session_dir, rom_id);
+	const intptr_t h = _findfirst(pattern, &fd);
+	if(-1 != h)
+	{
+		do
+		{
+			const int id = session_bookmark_id(fd.name, rom_id);
+			last = (id > last) ? id : last;
+		}
+		while(0 == _findnext(h, &fd));
+		_findclose(h);
+	}
+#else
+	DIR *d = opendir(session_dir);
+	if(d)
+	{
+		for(const struct dirent *e = readdir(d); e; e = readdir(d))
+		{
+			const int id = session_bookmark_id(e->d_name, rom_id);
+			last = (id > last) ? id : last;
+		}
+		closedir(d);
+	}
+#endif
+	return last;
 }
 
 int session_bookmark_note(session_t *s, const char *title, const char *note)
 {
-	char list[1536], movie[1536], line[1024], when[32];
-	int id = 1;
+	char path[1536];
 
-	// A movie has at least one frame.
+	// The movie of a bookmark has at least one frame.
 	if(!s->live || (0 == s->frame))
 	{
 		return -1;
 	}
 
-	const char *dir = session_bookmark_dir ? session_bookmark_dir : session_dir;
-	make_dir(dir);
-	snprintf(list, sizeof(list), "%s/%s-bookmarks.jsonl", dir, s->rom_id);
-
-	FILE *fp = fopen(list, "rb");
-	if(fp)
-	{
-		while(fgets(line, sizeof(line), fp))
-		{
-			int have;
-			if((1 == sscanf(line, "{\"id\":%d", &have)) && (have >= id))
-			{
-				id = have + 1;
-			}
-		}
-		fclose(fp);
-	}
-
-	snprintf(movie, sizeof(movie), "%s/%s-bm-%d.fm2", dir, s->rom_id, id);
-	if(!pnes_recording_save_fm2(movie, s->log, NULL, s->cmd, s->frame))
-	{
-		return -1;
-	}
-
-	if(NULL == (fp = fopen(list, "ab")))
-	{
-		return -1;
-	}
-
-	const time_t now = time(NULL);
-	strftime(when, sizeof(when), "%Y-%m-%d %H:%M", localtime(&now));
-
-	fprintf(fp, "{\"id\":%d,\"frame\":%u,\"lag\":%u,\"time\":\"%s\",\"fm2\":\"%s-bm-%d.fm2\",\"text\":\"", id, s->frame, pnes->lag_frames, when, s->rom_id, id);
-	write_json_escaped(fp, title);
-	if(note && *note)
-	{
-		fprintf(fp, "\",\"note\":\"");
-		write_json_escaped(fp, note);
-	}
-	fprintf(fp, "\"}\n");
-
-	return (0 == fclose(fp)) ? id : -1;
+	make_dir(session_dir);
+	const int id = last_bookmark(s->rom_id) + 1;
+	session_bookmark_path(session_dir, s->rom_id, id, path, sizeof(path));
+	return session_save_file(s, path, title, note) ? id : -1;
 }
 
 int session_bookmark(session_t *s, const char *text)

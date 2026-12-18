@@ -11,9 +11,9 @@
 #define AGENT_FILE		"studio-agent.json"		// mcp/server.py writes it
 #define FINDINGS_FILE	"studio-findings.json"
 
-void studio_sessions_root(const char *save_dir, char *out, size_t out_size)
+void studio_sessions_root(const char *config_dir, char *out, size_t out_size)
 {
-	snprintf(out, out_size, "%s/sessions", save_dir);
+	snprintf(out, out_size, "%s/session", config_dir);
 }
 
 static void session_path(const studio_session_t *s, const char *name, char *out, size_t out_size)
@@ -94,8 +94,6 @@ bool studio_session_save(studio_session_t *s)
 
 bool studio_session_create(const char *root, studio_session_t *s)
 {
-	char stamp[32];
-	stamp_now(stamp, sizeof(stamp), "%Y%m%d-%H%M%S");
 	stamp_now(s->created, sizeof(s->created), "%Y-%m-%d %H:%M:%S");
 
 	// Called what the session is called. Without a name: the ROM's file name without its extension.
@@ -117,24 +115,24 @@ bool studio_session_create(const char *root, studio_session_t *s)
 	char slug[64];
 	studio_make_slug(s->name[0] ? s->name : (stem[0] ? stem : "session"), slug, sizeof(slug));
 
-	// Two sessions of one name in one second: the later one is numbered.
-	for(int n = 1; n < 100; ++n)
+	// A name that is taken is numbered. The directory of another session is never this one's.
+	for(int n = 1; n < 10000; ++n)
 	{
 		if(1 == n)
 		{
-			snprintf(s->id, sizeof(s->id), "%s-%s", stamp, slug);
+			snprintf(s->id, sizeof(s->id), "%s", slug);
 		}
 		else
 		{
-			snprintf(s->id, sizeof(s->id), "%s-%s-%d", stamp, slug, n);
+			snprintf(s->id, sizeof(s->id), "%s-%d", slug, n);
 		}
 		snprintf(s->dir, sizeof(s->dir), "%.1100s/%s", root, s->id);
-		if(!plat_dir_exists(s->dir))
+		if(!plat_dir_exists(s->dir) && !plat_file_exists(s->dir))
 		{
-			break;
+			return plat_mkdir_p(s->dir) && studio_session_save(s);
 		}
 	}
-	return plat_mkdir_p(s->dir) && studio_session_save(s);
+	return false;
 }
 
 bool studio_session_load(const char *dir, studio_session_t *out)

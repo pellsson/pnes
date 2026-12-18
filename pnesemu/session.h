@@ -52,9 +52,8 @@ typedef struct session
 }
 session_t;
 
+// Where the save states of the slots and the bookmarks are kept.
 extern const char *session_dir;
-// Where bookmarks go, when that is not session_dir.
-extern const char *session_bookmark_dir;
 
 bool session_init(session_t *s, bool live, bool emulate);
 void session_free(session_t *s);
@@ -88,8 +87,18 @@ bool session_goto_mark(session_t *s, const session_mark_t *m);
 bool session_save_slot(session_t *s, int slot);
 bool session_load_slot(session_t *s, int slot);
 
+// The session as a save state file, and a save state file as the session: the console as it was, and the inputs
+// that led there as the session's own, so that it can be gone back in and bookmarked from. A file is only
+// taken if it is of this ROM. One of another build is reached by playing its inputs.
+bool session_save_file(const session_t *s, const char *path, const char *title, const char *note);
+bool session_load_file(session_t *s, const char *path);
+
+// A bookmark is a save state with a title and a note, in session_dir: <rom id>-bm-<id>.pnessave. Its id, or -1.
 int session_bookmark(session_t *s, const char *text);
 int session_bookmark_note(session_t *s, const char *title, const char *note);
+void session_bookmark_path(const char *dir, const char *rom_id, int id, char *out, size_t size);
+// The id in the name of a bookmark of the ROM, or 0 for any other file name.
+int session_bookmark_id(const char *file_name, const char *rom_id);
 
 bool session_resume(session_t *s, const char *movie, s64 frames);
 

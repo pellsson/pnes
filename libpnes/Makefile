@@ -2,7 +2,7 @@ OUTDIR=../bin
 
 SOURCES=pnes.c decode.c emulator.c ppu.c jit.c mapper.c io.c stats.c graph.c graph_dump.c pheap/pheap.c
 SOURCES+=mappers/uxrom.c mappers/mmc1.c mappers/mmc2.c
-SOURCES+=recording.c recording_fm2.c recording_bk2.c render.c debug.c md5.c sha1.c
+SOURCES+=recording.c recording_fm2.c recording_bk2.c savestate.c render.c debug.c md5.c sha1.c
 SOURCES+=jit_build_x64.c jit_exec_x64.asm
 
 GEN_H=gen_types.h gen_decode.h gen_emulator.h gen_lookups.h gen_emit_x64.h

@@ -3,6 +3,8 @@
 
 #include <raylib.h>
 
+#include <text_edit.h>
+
 #include "plat.h"
 
 #include <stdbool.h>
@@ -12,6 +14,7 @@
 #define TUI_PANEL		((Color){ 21, 25, 35, 255 })
 #define TUI_SEL_BG		((Color){ 35, 48, 74, 255 })
 #define TUI_HOV_BG		((Color){ 28, 36, 54, 255 })
+#define TUI_TEXT_SEL	((Color){ 46, 84, 138, 255 })
 #define TUI_BAR_BG		((Color){ 13, 16, 23, 255 })
 #define TUI_BORDER		((Color){ 54, 66, 90, 255 })
 #define TUI_BORDER_HI	((Color){ 125, 211, 252, 255 })
@@ -44,6 +47,7 @@ bool tui_key_repeat(int key, u64 *next_ms);
 bool tui_mouse_moved(void);
 
 #define PICKER_MAX_ENTRIES 4096
+#define PICKER_FILTER_MAX 127
 
 typedef enum ui_picker_result
 {
@@ -58,8 +62,7 @@ typedef struct ui_picker
 	char cwd[1024];
 	plat_dirent_t *entries;
 	int num_entries;
-	char filter[128];
-	int filter_len;
+	text_edit_t filter;
 	int cursor;
 	int scroll;
 	u64 nav_repeat_ms;

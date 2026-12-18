@@ -67,5 +67,5 @@ beam and glitch results to a branch and check the condition with `series`).
    for anything ruled out.
 3. Give a concise plain-English summary in chat (one short row per bookmark by its title,
    what was tried, and whether a solution was found). Do not mention internal branch numbers,
-   raw MCP tool names, or print a stats table — the user can replay any find and save the
-   full bundle directly from the Activity tab.
+   raw MCP tool names, or print a stats table — the user can replay any find from the
+   Activity tab, and everything is kept in the session's directory.

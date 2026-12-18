@@ -1,5 +1,7 @@
 #include "ui.h"
 
+#include <text_field.h>
+
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -213,8 +215,7 @@ void ui_picker_open(ui_picker_t *p, const char *dir)
 	}
 	snprintf(p->cwd, sizeof(p->cwd), "%s", dir);
 	p->num_entries = p->entries ? plat_list_dir(p->cwd, p->entries, PICKER_MAX_ENTRIES) : 0;
-	p->filter[0] = 0;
-	p->filter_len = 0;
+	text_edit_init(&p->filter, PICKER_FILTER_MAX, TEXT_EDIT_ASCII | TEXT_EDIT_FILTER);
 	p->cursor = 0;
 	p->scroll = 0;
 	while(GetCharPressed())
@@ -315,60 +316,42 @@ ui_picker_result_t ui_picker_draw(ui_picker_t *p, Rectangle r, const char *title
 		}
 	}
 
-	// Live search typing (any printable character filters immediately)
-	bool filter_changed = false;
-	for(int ch = GetCharPressed(); ch; ch = GetCharPressed())
+	// Typing filters at once: the keyboard is the filter's, but for what moves in the list. Backspace on an
+	// empty filter is the way up.
+	const text_field_style_t filter_st = { bold, 14.0f, TUI_AMBER, TUI_TEXT_SEL, TUI_CYAN };
+	const bool shift = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+	char filter_was[PICKER_FILTER_MAX + 1];
+	const bool was_empty = (0 == p->filter.len);
+	memcpy(filter_was, p->filter.text, p->filter.len + 1);
+	if(tui_key_repeat(KEY_BACKSPACE, &p->bs_repeat_ms) && was_empty && has_parent(p->cwd))
 	{
-		if((ch >= 0x20) && (ch < 0x7F))
-		{
-			if(('/' == ch) && (0 == p->filter_len))
-			{
-				continue; // '/' is a standard focus-search key, don't put it in the filter
-			}
-			if(p->filter_len < ((int)sizeof(p->filter) - 1))
-			{
-				p->filter[p->filter_len++] = (char)ch;
-				p->filter[p->filter_len] = 0;
-				filter_changed = true;
-			}
-		}
+		char parent[1024];
+		snprintf(parent, sizeof(parent), "%s", p->cwd);
+		go_parent(parent);
+		ui_picker_open(p, parent);
+		return PICKER_NONE;
 	}
-
-	if(tui_key_repeat(KEY_BACKSPACE, &p->bs_repeat_ms))
+	text_field_keys(&p->filter, &filter_st);
+	if(was_empty && ('/' == p->filter.text[0]))
 	{
-		if(p->filter_len > 0)
-		{
-			p->filter[--p->filter_len] = 0;
-			filter_changed = true;
-		}
-		else if(has_parent(p->cwd))
-		{
-			char parent[1024];
-			snprintf(parent, sizeof(parent), "%s", p->cwd);
-			go_parent(parent);
-			ui_picker_open(p, parent);
-			return PICKER_NONE;
-		}
+		// The '/' that is reached for to get to a filter is not part of it.
+		text_edit_set(&p->filter, p->filter.text + 1);
 	}
 
 	if(IsKeyPressed(KEY_ESCAPE))
 	{
-		if(p->filter_len > 0)
-		{
-			p->filter[0] = 0;
-			p->filter_len = 0;
-			filter_changed = true;
-		}
-		else
+		if(0 == p->filter.len)
 		{
 			return PICKER_BACK;
 		}
+		text_edit_set(&p->filter, "");
 	}
+	const bool filter_changed = (0 != strcmp(filter_was, p->filter.text));
 
 	// Build filtered index list (-1 = virtual ".." parent dir)
 	static int vis[PICKER_MAX_ENTRIES + 1];
 	int nvis = 0;
-	if(has_parent(p->cwd) && (0 == p->filter_len))
+	if(has_parent(p->cwd) && (0 == p->filter.len))
 	{
 		vis[nvis++] = -1;
 	}
@@ -382,7 +365,7 @@ ui_picker_result_t ui_picker_draw(ui_picker_t *p, Rectangle r, const char *title
 		{
 			continue;
 		}
-		if(!contains_ci(p->entries[i].name, p->filter))
+		if(!contains_ci(p->entries[i].name, p->filter.text))
 		{
 			continue;
 		}
@@ -424,12 +407,12 @@ ui_picker_result_t ui_picker_draw(ui_picker_t *p, Rectangle r, const char *title
 		if(p->cursor < 0) p->cursor = 0;
 		moved = true;
 	}
-	else if(IsKeyPressed(KEY_HOME))
+	else if(!shift && IsKeyPressed(KEY_HOME))
 	{
 		p->cursor = 0;
 		moved = true;
 	}
-	else if(IsKeyPressed(KEY_END))
+	else if(!shift && IsKeyPressed(KEY_END))
 	{
 		p->cursor = (nvis > 0) ? (nvis - 1) : 0;
 		moved = true;
@@ -475,20 +458,19 @@ ui_picker_result_t ui_picker_draw(ui_picker_t *p, Rectangle r, const char *title
 		const float fy = r.y + 36.0f;
 		const Rectangle fbar = { r.x + 12.0f, fy, r.width - 24.0f, 24.0f };
 		DrawRectangleRec(fbar, TUI_BG);
-		DrawRectangleLines((int)fbar.x, (int)fbar.y, (int)fbar.width, (int)fbar.height, p->filter_len ? TUI_CYAN : TUI_BORDER);
+		DrawRectangleLines((int)fbar.x, (int)fbar.y, (int)fbar.width, (int)fbar.height, p->filter.len ? TUI_CYAN : TUI_BORDER);
 
-		const bool blink = ((plat_get_ms() / 500) & 1) == 0;
-		char ftxt[192];
-		if(p->filter_len > 0)
+		const float slash_w = MeasureTextEx(bold, "/ ", 14.0f, 0.0f).x;
+		const Rectangle text_r = { fbar.x + 8.0f + slash_w, fbar.y + 2.0f, fbar.width - 16.0f - slash_w, fbar.height - 4.0f };
+		DrawTextEx(bold, "/ ", (Vector2){ fbar.x + 8.0f, fbar.y + 5.0f }, 14.0f, 0.0f, p->filter.len ? TUI_AMBER : TUI_MUTED);
+		if(0 == p->filter.len)
 		{
-			snprintf(ftxt, sizeof(ftxt), "/ %s%s", p->filter, blink ? "_" : "");
-			DrawTextEx(bold, ftxt, (Vector2){ fbar.x + 8.0f, fbar.y + 4.0f }, 14.0f, 0.0f, TUI_AMBER);
+			char hint[192];
+			snprintf(hint, sizeof(hint), "type to filter (%s)...", exts);
+			DrawTextEx(reg, hint, (Vector2){ text_r.x, fbar.y + 5.0f }, 13.5f, 0.0f, TUI_MUTED);
 		}
-		else
-		{
-			snprintf(ftxt, sizeof(ftxt), "/ type to filter (%s)...%s", exts, blink ? "_" : "");
-			DrawTextEx(reg, ftxt, (Vector2){ fbar.x + 8.0f, fbar.y + 4.0f }, 13.5f, 0.0f, TUI_MUTED);
-		}
+		text_field_mouse(&p->filter, text_r, &filter_st);
+		text_field_draw(&p->filter, text_r, &filter_st, true);
 	}
 
 	// File list area + TUI scrollbar
@@ -550,7 +532,7 @@ ui_picker_result_t ui_picker_draw(ui_picker_t *p, Rectangle r, const char *title
 
 	if(0 == nvis)
 	{
-		DrawTextEx(reg, p->filter_len ? "  No matching files for current filter. Press Esc to clear filter."
+		DrawTextEx(reg, p->filter.len ? "  No matching files for current filter. Press Esc to clear filter."
 									  : "  No matching files here. Navigate with .. or drag & drop a file onto the window.",
 			(Vector2){ list_r.x + 12.0f, list_r.y + 14.0f }, 14.0f, 0.0f, TUI_MUTED);
 	}

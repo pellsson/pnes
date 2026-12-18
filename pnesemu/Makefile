@@ -1,6 +1,6 @@
 OUTDIR=../bin
 
-SOURCES=pnesemu.c session.c emu_view.c
+SOURCES=pnesemu.c session.c emu_view.c text_edit.c text_field.c
 OBJDIR=obj
 
 DEFINES=

@@ -23,6 +23,7 @@ typedef struct pnes_recording
 }
 pnes_recording_t;
 
+// An FM2, a BK2, or a save state: its inputs.
 pnes_recording_t *pnes_recording_load(const char *path);
 
 void pnes_recording_free(pnes_recording_t *rec);

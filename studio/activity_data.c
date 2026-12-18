@@ -167,13 +167,13 @@ static void parse_findings_json(activity_data_t *ad, const char *json)
 	}
 }
 
-void activity_data_init(activity_data_t *ad, const char *repo_root, const char *save_dir)
+void activity_data_init(activity_data_t *ad, const char *dir)
 {
 	memset(ad, 0, sizeof(*ad));
-	snprintf(ad->repo_root, sizeof(ad->repo_root), "%s", repo_root);
-	snprintf(ad->activity_path, sizeof(ad->activity_path), "%.1024s/studio-activity.json", save_dir);
-	snprintf(ad->findings_path, sizeof(ad->findings_path), "%.1024s/studio-findings.json", save_dir);
-	snprintf(ad->media_dir, sizeof(ad->media_dir), "%.1024s/studio-media", save_dir);
+	snprintf(ad->dir, sizeof(ad->dir), "%.1024s", dir);
+	snprintf(ad->activity_path, sizeof(ad->activity_path), "%.1024s/studio-activity.json", dir);
+	snprintf(ad->findings_path, sizeof(ad->findings_path), "%.1024s/studio-findings.json", dir);
+	snprintf(ad->media_dir, sizeof(ad->media_dir), "%.1024s/studio-media", dir);
 }
 
 void activity_data_reset_files(activity_data_t *ad)
@@ -278,149 +278,4 @@ void studio_make_slug(const char *src, char *out, size_t cap)
 	{
 		out[n] = 0;
 	}
-}
-
-static const char *base_of(const char *p)
-{
-	const char *b = p;
-	for(; p && *p; ++p)
-	{
-		if(('/' == *p) || ('\\' == *p)) b = p + 1;
-	}
-	return b ? b : "";
-}
-
-bool activity_save_result(const activity_data_t *ad, const char *rom_path, const char *chat_log_path, const char *stats_json_path, char *out_dir, size_t out_dir_size)
-{
-	char rom_stem[96];
-	const char *rb = base_of(rom_path && *rom_path ? rom_path : ad->findings_rom);
-	char rb_copy[260];
-	snprintf(rb_copy, sizeof(rb_copy), "%.255s", rb);
-	char *dot = strrchr(rb_copy, '.');
-	if(dot) *dot = 0;
-	studio_make_slug(rb_copy[0] ? rb_copy : "pnes-run", rom_stem, sizeof(rom_stem));
-
-	char stamp[32];
-	const time_t now = time(NULL);
-	strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", localtime(&now));
-
-	char dir[1200], shots_dir[1280];
-	snprintf(dir, sizeof(dir), "%.960s/results/%s-%s", ad->repo_root, rom_stem, stamp);
-	snprintf(shots_dir, sizeof(shots_dir), "%.1200s/screenshots", dir);
-	if(!plat_mkdir_p(shots_dir))
-	{
-		return false;
-	}
-
-	// Copy raw JSONs & chat log if present
-	char dst[1400];
-	if(plat_file_exists(ad->findings_path))
-	{
-		snprintf(dst, sizeof(dst), "%.1200s/findings.json", dir);
-		plat_copy_file(ad->findings_path, dst);
-	}
-	if(plat_file_exists(ad->activity_path))
-	{
-		snprintf(dst, sizeof(dst), "%.1200s/activity.json", dir);
-		plat_copy_file(ad->activity_path, dst);
-	}
-	if(stats_json_path && plat_file_exists(stats_json_path))
-	{
-		snprintf(dst, sizeof(dst), "%.1200s/stats.json", dir);
-		plat_copy_file(stats_json_path, dst);
-	}
-	if(chat_log_path && plat_file_exists(chat_log_path))
-	{
-		snprintf(dst, sizeof(dst), "%.1200s/chat.log", dir);
-		plat_copy_file(chat_log_path, dst);
-	}
-
-	// Build report.md and copy every finding's .fm2 and screenshots
-	size_t cap = 16384;
-	size_t len = 0;
-	char *md = malloc(cap);
-	if(!md)
-	{
-		return false;
-	}
-	#define MD_FMT(...) do { \
-		if((len + 2048) > cap) { cap *= 2; char *nb = realloc(md, cap); if(!nb) { free(md); return false; } md = nb; } \
-		len += (size_t)snprintf(md + len, cap - len, __VA_ARGS__); \
-	} while(0)
-
-	MD_FMT("# TAS Research Report — %s\n\n", rb[0] ? rb : "NES ROM");
-	MD_FMT("- **Saved:** %s\n", stamp);
-	if(ad->findings_time[0]) MD_FMT("- **Completed:** %s\n", ad->findings_time);
-	MD_FMT("\n## Summary\n\n%s\n\n", ad->findings_summary[0] ? ad->findings_summary : "(No final summary reported yet.)");
-
-	if(ad->num_findings > 0)
-	{
-		MD_FMT("## Findings (%d)\n\n", ad->num_findings);
-		for(int i = 0; i < ad->num_findings; ++i)
-		{
-			const finding_item_t *f = ad->findings + i;
-			char slug[64];
-			studio_make_slug(f->title, slug, sizeof(slug));
-
-			MD_FMT("### %d. [%s] %s\n\n", i + 1, f->type, f->title);
-			if(f->start_frame >= 0) MD_FMT("- **Start frame:** %d\n", f->start_frame);
-			if(f->hit_frame >= 0) MD_FMT("- **Hit frame:** %d\n", f->hit_frame);
-			if(f->frames_saved != 0) MD_FMT("- **Frames saved:** %d\n", f->frames_saved);
-			MD_FMT("- **Interpreter verified:** %s\n", f->verified ? "yes" : "no");
-
-			if(f->fm2[0] && plat_file_exists(f->fm2))
-			{
-				char fname[128];
-				snprintf(fname, sizeof(fname), "finding-%d-%s.fm2", i + 1, slug);
-				snprintf(dst, sizeof(dst), "%.1200s/%s", dir, fname);
-				if(plat_copy_file(f->fm2, dst))
-				{
-					MD_FMT("- **Movie:** `%s`\n", fname);
-				}
-			}
-			if(f->screenshot[0] && plat_file_exists(f->screenshot))
-			{
-				char sname[128];
-				snprintf(sname, sizeof(sname), "finding-%d-%s.png", i + 1, slug);
-				snprintf(dst, sizeof(dst), "%.1200s/%s", shots_dir, sname);
-				if(plat_copy_file(f->screenshot, dst))
-				{
-					MD_FMT("- **Screenshot:** `screenshots/%s`\n", sname);
-				}
-			}
-			MD_FMT("\n%s\n\n", f->description);
-		}
-	}
-
-	if(ad->num_items > 0)
-	{
-		MD_FMT("## Activity Log (%d)\n\n", ad->num_items);
-		for(int i = 0; i < ad->num_items; ++i)
-		{
-			const activity_item_t *it = ad->items + i;
-			if(it->screenshot[0] && plat_file_exists(it->screenshot))
-			{
-				char sname[64];
-				snprintf(sname, sizeof(sname), "progress-%d.png", it->id);
-				snprintf(dst, sizeof(dst), "%.1200s/%s", shots_dir, sname);
-				plat_copy_file(it->screenshot, dst);
-				MD_FMT("- `[%s]` **%s** (f%d): %s (`screenshots/%s`)\n", it->time, it->kind, it->frame, it->message, sname);
-			}
-			else
-			{
-				MD_FMT("- `[%s]` **%s** (f%d): %s\n", it->time, it->kind, it->frame, it->message);
-			}
-		}
-		MD_FMT("\n");
-	}
-	#undef MD_FMT
-
-	snprintf(dst, sizeof(dst), "%.1200s/report.md", dir);
-	const bool ok = plat_write_file_atomic(dst, md, len);
-	free(md);
-	if(ok && out_dir && (out_dir_size > 0))
-	{
-		snprintf(out_dir, out_dir_size, "%s", dir);
-	}
-	return ok;
 }

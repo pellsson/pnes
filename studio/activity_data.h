@@ -37,7 +37,7 @@ finding_item_t;
 
 typedef struct activity_data
 {
-	char repo_root[1024];
+	char dir[1088];			// the session's directory: all of this is in it
 	char activity_path[1088];
 	char findings_path[1088];
 	char media_dir[1088];
@@ -64,13 +64,10 @@ bool jfind_str_in(const char *s, const char *end, const char *key, char *out, si
 // Lower case letters and digits with single dashes between them: "item" if nothing is left.
 void studio_make_slug(const char *src, char *out, size_t cap);
 
-void activity_data_init(activity_data_t *ad, const char *repo_root, const char *save_dir);
+void activity_data_init(activity_data_t *ad, const char *dir);
 void activity_data_reset_files(activity_data_t *ad);
 // Returns true if either activity or findings changed on disk.
 bool activity_data_poll(activity_data_t *ad);
 void activity_data_badge(const activity_data_t *ad, char *out, size_t out_size, bool *has_findings);
-
-// Export a complete self-contained result bundle to <repo_root>/results/<rom>-<YYYYMMDD-HHMMSS>/.
-bool activity_save_result(const activity_data_t *ad, const char *rom_path, const char *chat_log_path, const char *stats_json_path, char *out_dir, size_t out_dir_size);
 
 #endif

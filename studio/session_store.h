@@ -6,13 +6,14 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-// A studio session is a directory. session.json in it is studio's: what was asked of which agent. The bookmarks
-// made in the session are there too, written by the game as they are made. Everything else is written by the
-// agent's MCP server as the session runs (activity, findings, media, stats, and the agent CLI's own id for the
-// conversation), so nothing has to be copied to keep a session or to open one.
+// A studio session is a directory, and all of it: nothing of a session is written anywhere else. session.json
+// in it is studio's: what was asked of which agent. The game writes its bookmarks and save states there as they
+// are made, and where the Playground was when the session was closed. Everything else is written by the agent's
+// MCP server as the session runs (activity, findings, the report, media, stats, and the agent CLI's own id for
+// the conversation), so nothing has to be copied to keep a session or to open one.
 typedef struct studio_session
 {
-	char id[128];			// the directory's name: <YYYYMMDD-HHMMSS>-<name, or the rom without one>
+	char id[128];			// the directory's name: the session's name, or its ROM without one, numbered if taken
 	char dir[1280];
 	char name[96];			// what the user called it: may be empty
 	char created[24];		// YYYY-MM-DD HH:MM:SS
@@ -34,8 +35,8 @@ typedef struct studio_session
 }
 studio_session_t;
 
-// Where sessions are kept. The one place that decides it.
-void studio_sessions_root(const char *save_dir, char *out, size_t out_size);
+// Where sessions are kept: session/ where the configuration is. The one place that decides it.
+void studio_sessions_root(const char *config_dir, char *out, size_t out_size);
 
 // Makes the directory and its session.json. Everything but id, dir, created and updated is the caller's to set.
 bool studio_session_create(const char *root, studio_session_t *s);

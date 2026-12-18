@@ -30,6 +30,8 @@ bool plat_find_exe(const char *name, char *out_path, size_t out_size);
 int plat_list_dir(const char *dir, plat_dirent_t *out, int max_out);
 u64 plat_file_mtime_ms(const char *path);
 bool plat_random_bytes(u8 *buf, size_t len);
+// Asks the desktop to show a directory. False if there was no one to ask: what the desktop then does is its own.
+bool plat_open_dir(const char *path);
 
 // Takes `path` as a lock that lasts as long as the process does: the OS drops it when the process ends,
 // however it ends. False if another holder has it.

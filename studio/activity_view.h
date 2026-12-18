@@ -32,9 +32,9 @@ typedef struct activity_view
 	float sb_drag_offset;
 	u64 key_repeat_ms;
 
-	// Save result confirmation banner
-	char saved_msg[1280];
-	u64 saved_until;
+	// The session's directory is shown once it was asked to be opened: where there is no desktop to open it,
+	// its path is what there is.
+	bool dir_shown;
 
 	// Centered image lightbox popup
 	bool img_popup_open;
@@ -56,10 +56,10 @@ typedef struct activity_view
 }
 activity_view_t;
 
-void activity_view_init(activity_view_t *av, const char *repo_root, const char *save_dir);
+void activity_view_init(activity_view_t *av, const char *dir);
 void activity_view_reset(activity_view_t *av);
 void activity_view_shutdown(activity_view_t *av);
 void activity_view_poll(activity_view_t *av);
-void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_path, const char *chat_log_path, const char *stats_json_path, Font font_reg, Font font_bold, bool allow_input);
+void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_path, Font font_reg, Font font_bold, bool allow_input);
 
 #endif

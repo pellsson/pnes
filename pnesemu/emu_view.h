@@ -6,6 +6,7 @@
 #include <recording.h>
 
 #include "session.h"
+#include "text_edit.h"
 
 #define EMU_VIEW_HUD_H 150
 
@@ -65,18 +66,16 @@ typedef struct emu_view
 
 	u64 step_next;
 	u64 rewind_next;
-	u64 erase_next;
 
 	char message[96];
 	u64 message_until;
 
 	bool naming;
 	bool name_wait;
+	bool name_input; // the fields of the bookmark take the mouse: what was last said of the keyboard
 	int name_field; // 0 = title, 1 = message for AI
-	char name[80];
-	int name_len;
-	char note[256];
-	int note_len;
+	text_edit_t name;
+	text_edit_t note;
 	int last_bookmark_id;
 
 	bool diff_mode;
@@ -118,6 +117,11 @@ bool emu_view_restart_replay(emu_view_t *v);
 
 // Pause, as space does: nothing runs until space or a frame step.
 void emu_view_pause(emu_view_t *v);
+
+// The live console as a save state file, and a save state file as the live console: where it was, with the
+// inputs that led there (session_save_file, session_load_file). Loading says how it went in the message.
+bool emu_view_save_state(emu_view_t *v, const char *path);
+bool emu_view_load_state(emu_view_t *v, const char *path);
 
 // Step input + emulation for one host frame. Set own_sleep=true for standalone pnesemu loop.
 void emu_view_update(emu_view_t *v, bool accept_input, bool own_sleep);

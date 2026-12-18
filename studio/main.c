@@ -2,6 +2,7 @@
 
 #include <emu_view.h>
 #include <session.h>
+#include <text_field.h>
 
 #include "activity_view.h"
 #include "agent.h"
@@ -24,6 +25,7 @@
 // A resumed agent that ends with an error within this long, with nothing typed to it, had no conversation to
 // carry on: Claude Code says so within a second, Codex within two.
 #define RESUME_FAIL_MS	6000
+#define SESSION_NAME_MAX	60
 #define WS_NOTICE_MS	12000
 
 typedef enum app_screen
@@ -55,8 +57,8 @@ ws_tab_t;
 typedef struct app_state
 {
 	char repo_root[1024];
-	char save_dir[1088];
 	char assets_dir[1088];
+	char data_dir[1152]; // what is known about each ROM, whatever the session: where the configuration is
 	studio_config_t cfg;
 
 	app_screen_t screen;
@@ -90,9 +92,7 @@ typedef struct app_state
 	int bm_scroll;
 	u64 nav_repeat_ms;
 
-	char goal[1024];
-	int goal_len;
-	u64 goal_bs_ms;
+	text_edit_t goal;
 
 	char pending_prompt[4096];
 	float prompt_scroll;
@@ -102,6 +102,7 @@ typedef struct app_state
 	emu_view_t emu;
 	bool emu_active;
 	bool game_shown;
+	bool picking_state; // a save state file is being chosen, to load
 	char game_err[256];
 
 	ws_tab_t tab;
@@ -136,9 +137,7 @@ typedef struct app_state
 	// on. Until its agent is started it is a draft: one that is being set up.
 	bool draft;
 	bool naming_session;
-	char new_name[96];
-	int new_name_len;
-	u64 name_bs_ms;
+	text_edit_t new_name;
 	bool resumed; // the agent was started to carry on its conversation, not on the session's prompt
 	bool typed_to; // something was typed to the agent since it was started
 	u64 launch_ms;
@@ -375,6 +374,22 @@ static void load_bookmarks(app_state_t *app)
 	}
 }
 
+// Where the Playground is when its session is left: a save state as a bookmark is, without being one.
+static void playground_path(const app_state_t *app, char *out, size_t out_size)
+{
+	snprintf(out, out_size, "%.1300s/playground.pnessave", app->sess.dir);
+}
+
+static void save_playground(app_state_t *app)
+{
+	if(app->emu_active && app->sess.dir[0])
+	{
+		char state[1400];
+		playground_path(app, state, sizeof(state));
+		emu_view_save_state(&app->emu, state);
+	}
+}
+
 // Kept while it is of the selected ROM: the play setup and the Playground are the same console.
 static bool ensure_game(app_state_t *app, bool start_paused)
 {
@@ -384,8 +399,8 @@ static bool ensure_game(app_state_t *app, bool start_paused)
 	}
 
 	stop_emu(app);
-	session_dir = app->save_dir;
-	session_bookmark_dir = app->sess.dir;
+	app->picking_state = false;
+	session_dir = app->sess.dir; // its save states and its bookmarks are the session's
 	char err[160] = { 0 };
 	if(!emu_view_init_live(&app->emu, app->rom_path, true, NULL, -1, err, sizeof(err)))
 	{
@@ -396,7 +411,12 @@ static bool ensure_game(app_state_t *app, bool start_paused)
 	emu_view_init_textures(&app->emu);
 	app->emu_active = true;
 	app->game_err[0] = 0;
-	if(start_paused)
+
+	// Where the game was when the session was left, exactly, and waiting.
+	char state[1400];
+	playground_path(app, state, sizeof(state));
+	const bool back = plat_file_exists(state) && emu_view_load_state(&app->emu, state);
+	if(start_paused || back)
 	{
 		emu_view_pause(&app->emu);
 	}
@@ -459,8 +479,7 @@ static bool start_workspace(app_state_t *app, bool resume)
 	// What a session shows is what is in its directory, where the MCP server writes it: looking there is all
 	// that opening one again takes.
 	stats_view_init(&app->stats, app->sess.dir);
-	activity_view_init(&app->activity, app->repo_root, app->sess.dir);
-	plat_mkdir_p(app->save_dir);
+	activity_view_init(&app->activity, app->sess.dir);
 	if(plat_file_exists(app->stats.live_path))
 	{
 		// A search that was cut off with the session's last agent left its progress saying it still runs.
@@ -491,7 +510,7 @@ static bool start_workspace(app_state_t *app, bool resume)
 	char prompt[4096] = { 0 };
 	if(!app->resumed)
 	{
-		agent_build_prompt(app->workflow, app->rom_rel, app->replay_rel, app->goal, &app->bookmarks, prompt, sizeof(prompt));
+		agent_build_prompt(app->workflow, app->rom_rel, app->replay_rel, app->goal.text, &app->bookmarks, prompt, sizeof(prompt));
 	}
 
 	const char *argv[32];
@@ -500,17 +519,19 @@ static bool start_workspace(app_state_t *app, bool resume)
 	agent_build_argv(agent, app->repo_root, app->sess.model, app->launch_effort, prompt, &launch, argv, storage);
 	chat_log_open(app, argv);
 
-	char env_stats[1152], env_live[1152], env_save[1152], env_act[1152], env_find[1152], env_media[1152], env_session[1320], env_marks[1320];
+	// The agent's MCP server writes in the session's directory and nowhere else. What it learns about the ROM is
+	// kept for every session of it.
+	char env_stats[1152], env_live[1152], env_save[1320], env_act[1152], env_find[1152], env_media[1152], env_session[1320], env_data[1200];
 	snprintf(env_stats, sizeof(env_stats), "PNES_TAS_STATS_FILE=%s", app->stats.stats_path);
 	snprintf(env_live, sizeof(env_live), "PNES_TAS_LIVE_STATS=%s", app->stats.live_path);
-	snprintf(env_save, sizeof(env_save), "PNES_TAS_SAVE=%s", app->save_dir);
+	snprintf(env_save, sizeof(env_save), "PNES_TAS_SAVE=%s", app->sess.dir);
 	snprintf(env_act, sizeof(env_act), "PNES_TAS_ACTIVITY_FILE=%s", app->activity.data.activity_path);
 	snprintf(env_find, sizeof(env_find), "PNES_TAS_FINDINGS_FILE=%s", app->activity.data.findings_path);
 	snprintf(env_media, sizeof(env_media), "PNES_TAS_MEDIA_DIR=%s", app->activity.data.media_dir);
 	snprintf(env_session, sizeof(env_session), "PNES_TAS_SESSION_DIR=%s", app->sess.dir);
-	snprintf(env_marks, sizeof(env_marks), "PNES_TAS_BOOKMARKS=%s", app->sess.dir);
+	snprintf(env_data, sizeof(env_data), "PNES_TAS_DATA=%s", app->data_dir);
 	const char *env_kv[] = {
-		env_stats, env_live, env_save, env_act, env_find, env_media, env_session, env_marks,
+		env_stats, env_live, env_save, env_act, env_find, env_media, env_session, env_data,
 		"PNES_STUDIO_PLAYGROUND=1",
 		"CLAUDE_CODE_DISABLE_AUTO_MEMORY=1",
 		NULL
@@ -561,15 +582,17 @@ static void leave_draft(app_state_t *app)
 		return;
 	}
 	app->draft = false;
-	stop_emu(app);
 	load_bookmarks(app);
 	if(app->bookmarks.count > 0)
 	{
-		snprintf(app->sess.goal, sizeof(app->sess.goal), "%s", app->goal);
+		save_playground(app);
+		stop_emu(app);
+		snprintf(app->sess.goal, sizeof(app->sess.goal), "%s", app->goal.text);
 		studio_session_save(&app->sess);
 	}
 	else
 	{
+		stop_emu(app);
 		studio_session_delete(&app->sess);
 	}
 	memset(&app->sess, 0, sizeof(app->sess));
@@ -590,6 +613,7 @@ static void close_session(app_state_t *app)
 	stop_workspace(app);
 	if(app->sess_open)
 	{
+		save_playground(app);
 		studio_session_save(&app->sess);
 		app->sess_open = false;
 	}
@@ -609,7 +633,7 @@ static void close_to_sessions(app_state_t *app)
 // What the screens up to here chose, as the session's.
 static void fill_session(const app_state_t *app, studio_session_t *s)
 {
-	snprintf(s->name, sizeof(s->name), "%s", app->new_name);
+	snprintf(s->name, sizeof(s->name), "%s", app->new_name.text);
 	snprintf(s->agent, sizeof(s->agent), "%s", app->agents[app->selected_agent].id);
 	snprintf(s->model, sizeof(s->model), "%s", app->launch_model);
 	snprintf(s->effort, sizeof(s->effort), "%s", app->launch_effort);
@@ -623,10 +647,7 @@ static void fill_session(const app_state_t *app, studio_session_t *s)
 		snprintf(s->replay_path, sizeof(s->replay_path), "%s", app->replay_path);
 		snprintf(s->replay_rel, sizeof(s->replay_rel), "%s", app->replay_rel);
 	}
-	else
-	{
-		snprintf(s->goal, sizeof(s->goal), "%s", app->goal);
-	}
+	snprintf(s->goal, sizeof(s->goal), "%s", app->goal.text);
 }
 
 // The session of a search, made as soon as its ROM is known: a new one, with a game of its own and no bookmarks.
@@ -738,8 +759,7 @@ static bool resume_session(app_state_t *app, const studio_session_t *picked)
 	stop_emu(app);
 	app->sess = *picked;
 	app->workflow = picked->workflow;
-	snprintf(app->new_name, sizeof(app->new_name), "%s", picked->name);
-	app->new_name_len = (int)strlen(app->new_name);
+	text_edit_set(&app->new_name, picked->name);
 	snprintf(app->launch_model, sizeof(app->launch_model), "%s", picked->model);
 	app->launch_effort[0] = 0;
 	app->launch_effort_name[0] = 0;
@@ -752,8 +772,7 @@ static bool resume_session(app_state_t *app, const studio_session_t *picked)
 	}
 	snprintf(app->replay_path, sizeof(app->replay_path), "%s", picked->replay_path);
 	snprintf(app->replay_rel, sizeof(app->replay_rel), "%s", picked->replay_rel);
-	snprintf(app->goal, sizeof(app->goal), "%s", picked->goal);
-	app->goal_len = (int)strlen(app->goal);
+	text_edit_set(&app->goal, picked->goal);
 	// For the prompt, should the agent have to start over.
 	load_bookmarks(app);
 
@@ -873,6 +892,11 @@ static void select_agent_now(app_state_t *app, int idx)
 }
 
 // One line of a session's goal: its line breaks as spaces.
+static text_field_style_t field_style(const app_state_t *app, float size)
+{
+	return (text_field_style_t){ app->tr.font_reg, size, TUI_BRIGHT, TUI_TEXT_SEL, TUI_CYAN };
+}
+
 static void one_line(const char *src, char *out, size_t cap)
 {
 	size_t n = 0;
@@ -984,7 +1008,16 @@ static void screen_sessions(app_state_t *app)
 		char what[300], sub[480];
 		if(WORKFLOW_IMPROVE == ss->workflow)
 		{
-			snprintf(what, sizeof(what), "movie %.200s", path_basename(ss->replay_path));
+			if(ss->goal[0])
+			{
+				char goal[200];
+				one_line(ss->goal, goal, sizeof(goal));
+				snprintf(what, sizeof(what), "movie %.80s: %s", path_basename(ss->replay_path), goal);
+			}
+			else
+			{
+				snprintf(what, sizeof(what), "movie %.200s", path_basename(ss->replay_path));
+			}
 		}
 		else if(ss->setup && !ss->goal[0])
 		{
@@ -1029,8 +1062,7 @@ static void screen_sessions(app_state_t *app)
 		// The key that asked for it is not the first letter of its name.
 		app->banner_err[0] = 0;
 		app->naming_session = true;
-		app->new_name[0] = 0;
-		app->new_name_len = 0;
+		text_edit_set(&app->new_name, "");
 		while(GetCharPressed())
 		{
 		}
@@ -1096,7 +1128,6 @@ static void screen_sessions(app_state_t *app)
 
 	if(app->naming_session)
 	{
-		enum { SESSION_NAME_MAX = 60 };
 		DrawRectangle(0, 0, (int)w, (int)h, (Color){ 6, 8, 12, 190 });
 		const float mw = 640.0f, mh = 178.0f;
 		const Rectangle mr = { (w - mw) * 0.5f, (h - mh) * 0.5f, mw, mh };
@@ -1104,29 +1135,14 @@ static void screen_sessions(app_state_t *app)
 		DrawTextEx(app->tr.font_bold, "What is this session to be called?", (Vector2){ mr.x + 20.0f, mr.y + 28.0f }, 14.5f, 0.0f, TUI_BRIGHT);
 		DrawTextEx(app->tr.font_reg, "It is listed under its name. Without one it goes by its ROM.", (Vector2){ mr.x + 20.0f, mr.y + 50.0f }, 13.0f, 0.0f, TUI_MUTED);
 
-		const bool ctrl = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
-		for(int ch = GetCharPressed(); ch; ch = GetCharPressed())
-		{
-			if(!ctrl && (ch >= 0x20) && (ch < 0x7F) && (app->new_name_len < SESSION_NAME_MAX))
-			{
-				app->new_name[app->new_name_len++] = (char)ch;
-				app->new_name[app->new_name_len] = 0;
-			}
-		}
-		if(tui_key_repeat(KEY_BACKSPACE, &app->name_bs_ms) && (app->new_name_len > 0))
-		{
-			app->new_name[--app->new_name_len] = 0;
-		}
-
 		const Rectangle edit_r = { mr.x + 20.0f, mr.y + 76.0f, mw - 40.0f, 34.0f };
+		const Rectangle text_r = { edit_r.x + 10.0f, edit_r.y + 2.0f, edit_r.width - 20.0f, edit_r.height - 4.0f };
+		const text_field_style_t st = field_style(app, 15.0f);
+		text_field_keys(&app->new_name, &st);
+		text_field_mouse(&app->new_name, text_r, &st);
 		DrawRectangleRec(edit_r, TUI_BG);
 		DrawRectangleLines((int)edit_r.x, (int)edit_r.y, (int)edit_r.width, (int)edit_r.height, TUI_CYAN);
-		DrawTextEx(app->tr.font_reg, app->new_name, (Vector2){ edit_r.x + 10.0f, edit_r.y + 9.0f }, 15.0f, 0.0f, TUI_BRIGHT);
-		if(0 == ((plat_get_ms() / 500) & 1))
-		{
-			const float tw = app->new_name_len ? MeasureTextEx(app->tr.font_reg, app->new_name, 15.0f, 0.0f).x : 0.0f;
-			DrawRectangle((int)(edit_r.x + 10.0f + tw), (int)(edit_r.y + 9.0f), 2, 15, TUI_CYAN);
-		}
+		text_field_draw(&app->new_name, text_r, &st, true);
 
 		const bool do_cancel = IsKeyPressed(KEY_ESCAPE)
 			|| tui_action((Rectangle){ mr.x + 20.0f, mr.y + mh - 52.0f, 170.0f, 36.0f }, "Esc", "Cancel", app->tr.font_reg, app->tr.font_bold, TUI_AMBER, false, true);
@@ -1138,10 +1154,15 @@ static void screen_sessions(app_state_t *app)
 		}
 		else if(do_go)
 		{
-			while((app->new_name_len > 0) && (' ' == app->new_name[app->new_name_len - 1]))
+			// Called what was typed, less the spaces after it.
+			char name[TEXT_EDIT_CAP];
+			size_t n = strlen(app->new_name.text);
+			memcpy(name, app->new_name.text, n + 1);
+			while((n > 0) && (' ' == name[n - 1]))
 			{
-				app->new_name[--app->new_name_len] = 0;
+				name[--n] = 0;
 			}
+			text_edit_set(&app->new_name, name);
 			app->naming_session = false;
 			app->screen = SCREEN_AGENT;
 		}
@@ -1570,8 +1591,7 @@ static void launch_mode(app_state_t *app, int idx)
 	stop_emu(app);
 	app->bookmarks.count = 0;
 	app->workflow = (0 == idx) ? WORKFLOW_SEARCH : WORKFLOW_IMPROVE;
-	app->goal[0] = 0;
-	app->goal_len = 0;
+	text_edit_set(&app->goal, "");
 	app->banner_err[0] = 0;
 	ui_picker_open(&app->picker, picker_start_dir(app));
 	app->screen = SCREEN_PICK_ROM;
@@ -1720,6 +1740,15 @@ static void screen_pick_rom(app_state_t *app)
 	tui_footer(hints, 6, app->tr.font_reg, app->tr.font_bold);
 }
 
+static void enter_goal_screen(app_state_t *app)
+{
+	app->banner_err[0] = 0;
+	while(GetCharPressed())
+	{
+	}
+	app->screen = SCREEN_GOAL;
+}
+
 static void screen_pick_replay(app_state_t *app)
 {
 	char crumb[256];
@@ -1744,10 +1773,7 @@ static void screen_pick_replay(app_state_t *app)
 		snprintf(app->replay_path, sizeof(app->replay_path), "%s", app->picker.selected);
 		make_rel_path(app->repo_root, app->replay_path, app->replay_rel, sizeof(app->replay_rel));
 		save_parent_as_last_dir(app, app->replay_path);
-		agent_build_prompt(app->workflow, app->rom_rel, app->replay_rel, app->goal, &app->bookmarks, app->pending_prompt, sizeof(app->pending_prompt));
-		app->prompt_scroll = 0.0f;
-		app->banner_err[0] = 0;
-		app->screen = SCREEN_CONFIRM_LAUNCH;
+		enter_goal_screen(app);
 		return;
 	}
 
@@ -1772,15 +1798,6 @@ static bool enter_play_mode(app_state_t *app)
 	app->banner_err[0] = 0;
 	app->screen = SCREEN_PLAY;
 	return true;
-}
-
-static void enter_goal_screen(app_state_t *app)
-{
-	app->banner_err[0] = 0;
-	while(GetCharPressed())
-	{
-	}
-	app->screen = SCREEN_GOAL;
 }
 
 // Back from the bookmarks. A session that has some is kept, and is the first of the list; one without is not a
@@ -1984,9 +2001,23 @@ static game_action_t draw_game(app_state_t *app, Rectangle r, bool in_workspace,
 		{
 		}
 	}
+
+	// A save state file to load: any of this game, from anywhere. The game waits while one is chosen.
+	if(accept_input && !app->picking_state && !app->emu.naming
+		&& (IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL)) && IsKeyPressed(KEY_O))
+	{
+		ui_picker_open(&app->picker, picker_start_dir(app));
+		app->picking_state = true;
+		emu_view_pause(&app->emu);
+		while(GetCharPressed())
+		{
+		}
+	}
+	const bool free_input = accept_input && !app->picking_state;
+
 	// The Enter that saves a bookmark is not the one that says the bookmarks are done.
 	const bool was_naming = app->emu.naming;
-	emu_view_update(&app->emu, accept_input, false);
+	emu_view_update(&app->emu, free_input, false);
 	if(app->emu.last_bookmark_id > 0)
 	{
 		load_bookmarks(app);
@@ -2021,6 +2052,7 @@ static game_action_t draw_game(app_state_t *app, Rectangle r, bool in_workspace,
 		",  (comma) Rewind (Shift = 1 sec)",
 		"F (hold)   Fast forward",
 		"F1 - F10   Load (Shift+F1..10 Save)",
+		"Ctrl+O     Load a save state file",
 		"Ctrl+R     Reset (+Shift: power cycle)",
 		"B          Bookmark (Tab switches)"
 	};
@@ -2051,12 +2083,13 @@ static game_action_t draw_game(app_state_t *app, Rectangle r, bool in_workspace,
 	}
 	y += ctrl_r.height + 16.0f;
 
-	char bm_cnt[32];
-	snprintf(bm_cnt, sizeof(bm_cnt), "%d saved", app->bookmarks.count);
+	char bm_cnt[48];
+	snprintf(bm_cnt, sizeof(bm_cnt), app->bookmarks.count ? "%d: click one to go there" : "%d saved", app->bookmarks.count);
 	const float list_h = (bottom - (in_workspace ? 62.0f : 108.0f)) - y;
 	const Rectangle bm_r = { px, y, pw, (list_h > 64.0f) ? list_h : 64.0f };
 	tui_box(bm_r, "BOOKMARKS", bm_cnt, TUI_BORDER, TUI_AMBER, TUI_PANEL, app->tr.font_bold);
 
+	int go_to = 0;
 	BeginScissorMode((int)bm_r.x + 2, (int)bm_r.y + 14, (int)bm_r.width - 4, (int)bm_r.height - 18);
 	if(0 == app->bookmarks.count)
 	{
@@ -2069,6 +2102,17 @@ static game_action_t draw_game(app_state_t *app, Rectangle r, bool in_workspace,
 		{
 			const studio_bookmark_t *bm = app->bookmarks.items + i;
 			char line[200];
+
+			// A bookmark is a save state: clicked, the game is there.
+			const Rectangle row = { bm_r.x + 4.0f, by - 2.0f, bm_r.width - 8.0f, bm->note[0] ? 36.0f : 19.0f };
+			if(free_input && !app->emu.naming && CheckCollisionPointRec(GetMousePosition(), row) && CheckCollisionPointRec(GetMousePosition(), bm_r))
+			{
+				DrawRectangleRec(row, TUI_SEL_BG);
+				if(IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
+				{
+					go_to = bm->id;
+				}
+			}
 			snprintf(line, sizeof(line), "#%-2d f%-6u %s", bm->id, bm->frame, bm->text[0] ? bm->text : "(untitled)");
 			DrawTextEx(app->tr.font_bold, line, (Vector2){ bm_r.x + 10.0f, by }, 12.5f, 0.0f, TUI_GREEN);
 			by += 17.0f;
@@ -2083,12 +2127,30 @@ static game_action_t draw_game(app_state_t *app, Rectangle r, bool in_workspace,
 		}
 	}
 	EndScissorMode();
+	if(go_to > 0)
+	{
+		char state[1536];
+		session_bookmark_path(app->sess.dir, app->rom_id, go_to, state, sizeof(state));
+		emu_view_load_state(&app->emu, state);
+	}
+
+	if(app->picking_state && accept_input)
+	{
+		const Rectangle pr = { emu_r.x + 16.0f, emu_r.y + 16.0f, emu_r.width - 32.0f, emu_r.height - 32.0f };
+		DrawRectangleRec(emu_r, (Color){ 6, 8, 12, 220 });
+		const ui_picker_result_t res = ui_picker_draw(&app->picker, pr, "LOAD SAVE STATE (.pnessave)", ".pnessave", app->tr.font_reg, app->tr.font_bold);
+		if(PICKER_SELECTED == res)
+		{
+			emu_view_load_state(&app->emu, app->picker.selected);
+		}
+		app->picking_state = (PICKER_NONE == res);
+	}
 
 	if(in_workspace)
 	{
 		const bool keep = app->cfg.keep_game_running;
 		if(tui_action((Rectangle){ px, bottom - 48.0f, pw, 34.0f }, NULL, keep ? "Keep running in background: ON" : "Keep running in background: OFF",
-			app->tr.font_reg, app->tr.font_bold, TUI_MAUVE, keep, accept_input))
+			app->tr.font_reg, app->tr.font_bold, TUI_MAUVE, keep, free_input))
 		{
 			app->cfg.keep_game_running = !keep;
 			config_save(&app->cfg);
@@ -2097,7 +2159,7 @@ static game_action_t draw_game(app_state_t *app, Rectangle r, bool in_workspace,
 	}
 
 	// A search is of bookmarks: there is no going on without one.
-	const bool can_act = accept_input && !app->emu.naming && !was_naming;
+	const bool can_act = free_input && !app->emu.naming && !was_naming;
 	const bool has_bm = (app->bookmarks.count > 0);
 	if(tui_action((Rectangle){ px, bottom - 94.0f, pw, 38.0f }, "Enter", has_bm ? "Done -> Set Goal" : "Done (needs a bookmark)",
 		app->tr.font_reg, app->tr.font_bold, TUI_GREEN, has_bm, can_act && has_bm)
@@ -2133,7 +2195,7 @@ static void screen_play(app_state_t *app)
 	}
 }
 
-static void draw_wrapped_text(Font font, const char *text, Rectangle box, float font_size, Color col, bool show_caret)
+static void draw_wrapped_text(Font font, const char *text, Rectangle box, float font_size, Color col)
 {
 	const float line_h = font_size * 1.35f;
 	const float max_w = box.width - 20.0f;
@@ -2162,74 +2224,34 @@ static void draw_wrapped_text(Font font, const char *text, Rectangle box, float 
 		DrawTextEx(font, ch_s, (Vector2){ x, y }, font_size, 0.0f, col);
 		x += sz.x;
 	}
-	if(show_caret && (y <= max_y))
-	{
-		DrawRectangle((int)x, (int)y, 2, (int)font_size, TUI_CYAN);
-	}
 	EndScissorMode();
 }
 
-static void screen_goal(app_state_t *app)
+// Back from the goal: to the bookmarks of a search, to the movies of an improvement.
+static void goal_back(app_state_t *app)
 {
-	char crumb[256];
-	snprintf(crumb, sizeof(crumb), "/ search / %.120s / goal", path_basename(app->rom_path));
-	draw_tui_topbar(app, crumb);
-	float y = draw_error_box(app, 44.0f);
-
-	const float w = (float)GetScreenWidth();
-	const float h = (float)GetScreenHeight();
-
-	const bool ctrl = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
-	const bool shift = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
-	if(ctrl && IsKeyPressed(KEY_V))
+	if(WORKFLOW_IMPROVE == app->workflow)
 	{
-		const char *clip = GetClipboardText();
-		if(clip)
-		{
-			for(const char *p = clip; *p && (app->goal_len < ((int)sizeof(app->goal) - 1)); ++p)
-			{
-				const unsigned char c = (unsigned char)*p;
-				if(('\n' == c) || ((c >= 0x20) && (c < 0x7F)))
-				{
-					app->goal[app->goal_len++] = (char)c;
-					app->goal[app->goal_len] = 0;
-				}
-			}
-		}
-	}
-	for(int ch = GetCharPressed(); ch; ch = GetCharPressed())
-	{
-		if(!ctrl && (ch >= 0x20) && (ch < 0x7F) && (app->goal_len < ((int)sizeof(app->goal) - 1)))
-		{
-			app->goal[app->goal_len++] = (char)ch;
-			app->goal[app->goal_len] = 0;
-		}
-	}
-	if(tui_key_repeat(KEY_BACKSPACE, &app->goal_bs_ms) && (app->goal_len > 0))
-	{
-		app->goal[--app->goal_len] = 0;
-	}
-	if(shift && IsKeyPressed(KEY_ENTER) && (app->goal_len < ((int)sizeof(app->goal) - 1)))
-	{
-		app->goal[app->goal_len++] = '\n';
-		app->goal[app->goal_len] = 0;
-	}
-	if(IsKeyPressed(KEY_ESCAPE))
-	{
-		app->screen = SCREEN_BOOKMARKS;
+		ui_picker_open(&app->picker, picker_start_dir(app));
+		app->screen = SCREEN_PICK_REPLAY;
 		return;
 	}
-	if(!shift && IsKeyPressed(KEY_ENTER))
-	{
-		agent_build_prompt(app->workflow, app->rom_rel, app->replay_rel, app->goal, &app->bookmarks, app->pending_prompt, sizeof(app->pending_prompt));
-		app->prompt_scroll = 0.0f;
-		app->banner_err[0] = 0;
-		app->screen = SCREEN_CONFIRM_LAUNCH;
-		return;
-	}
+	app->screen = SCREEN_BOOKMARKS;
+}
 
-	const float sum_h = 160.0f;
-	const Rectangle sum_r = { 20.0f, y, w - 40.0f, sum_h };
+static void draw_goal_movie(const app_state_t *app, Rectangle r)
+{
+	tui_box(r, "MOVIE TO IMPROVE", NULL, TUI_BORDER, TUI_AMBER, TUI_PANEL, app->tr.font_bold);
+
+	char line[400];
+	snprintf(line, sizeof(line), "  ROM    %.300s", app->rom_rel);
+	DrawTextEx(app->tr.font_reg, line, (Vector2){ r.x + 8.0f, r.y + 22.0f }, 13.0f, 0.0f, TUI_TEXT);
+	snprintf(line, sizeof(line), "  Movie  %.300s", app->replay_rel);
+	DrawTextEx(app->tr.font_reg, line, (Vector2){ r.x + 8.0f, r.y + 43.0f }, 13.0f, 0.0f, TUI_TEXT);
+}
+
+static void draw_goal_bookmarks(const app_state_t *app, Rectangle sum_r)
+{
 	char bm_tag[64];
 	snprintf(bm_tag, sizeof(bm_tag), "%d bookmark%s ready", app->bookmarks.count, (1 == app->bookmarks.count) ? "" : "s");
 	tui_box(sum_r, "BOOKMARKS TO SEARCH", bm_tag, TUI_BORDER, TUI_AMBER, TUI_PANEL, app->tr.font_bold);
@@ -2252,60 +2274,112 @@ static void screen_goal(app_state_t *app)
 		sy += 21.0f;
 	}
 	EndScissorMode();
+}
 
-	y += sum_h + 20.0f;
-
-	const float goal_h = (h - TUI_FOOTER_H - 64.0f) - y;
-	const Rectangle goal_r = { 20.0f, y, w - 40.0f, (goal_h > 120.0f) ? goal_h : 120.0f };
-	char len_tag[32];
-	snprintf(len_tag, sizeof(len_tag), "%d/%d chars", app->goal_len, (int)sizeof(app->goal) - 1);
-	tui_box(goal_r, "GOAL / INSTRUCTIONS FOR AI", len_tag, TUI_BORDER_HI, TUI_CYAN, TUI_PANEL, app->tr.font_bold);
-
-	DrawTextEx(app->tr.font_reg, "Describe what you want the AI to look for across these bookmarks (clips, skips, faster inputs, constraints):",
-		(Vector2){ goal_r.x + 14.0f, goal_r.y + 18.0f }, 13.5f, 0.0f, TUI_MUTED);
-
-	const Rectangle edit_r = { goal_r.x + 14.0f, goal_r.y + 44.0f, goal_r.width - 28.0f, goal_r.height - 58.0f };
-	DrawRectangleRec(edit_r, TUI_BG);
-	DrawRectangleLines((int)edit_r.x, (int)edit_r.y, (int)edit_r.width, (int)edit_r.height, TUI_CYAN);
-
-	const bool blink = ((plat_get_ms() / 500) & 1) == 0;
-	if(app->goal_len > 0)
+static void screen_goal(app_state_t *app)
+{
+	const bool improve = (WORKFLOW_IMPROVE == app->workflow);
+	char crumb[256];
+	if(improve)
 	{
-		draw_wrapped_text(app->tr.font_reg, app->goal, edit_r, 15.0f, TUI_BRIGHT, blink);
+		snprintf(crumb, sizeof(crumb), "/ improve-tas / %.80s / %.80s / goal", path_basename(app->rom_path), path_basename(app->replay_path));
 	}
 	else
 	{
-		draw_wrapped_text(app->tr.font_reg,
-			"e.g. Look for a wall clip into the pipe at bookmark #1 without dying, or check if we can save frames entering the door at bookmark #2...",
-			edit_r, 14.5f, TUI_MUTED, false);
-		if(blink)
-		{
-			DrawRectangle((int)(edit_r.x + 10.0f), (int)(edit_r.y + 10.0f), 2, 15, TUI_CYAN);
-		}
+		snprintf(crumb, sizeof(crumb), "/ search / %.120s / goal", path_basename(app->rom_path));
 	}
+	draw_tui_topbar(app, crumb);
+	float y = draw_error_box(app, 44.0f);
 
-	const float by = h - TUI_FOOTER_H - 48.0f;
-	if(tui_action((Rectangle){ 20.0f, by, 210.0f, 36.0f }, "Esc", "Back to Bookmarks", app->tr.font_reg, app->tr.font_bold, TUI_AMBER, false, true))
+	const float w = (float)GetScreenWidth();
+	const float h = (float)GetScreenHeight();
+
+	// Shift+Enter is a line break in the text, Enter alone sends it off.
+	const bool shift = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+	const text_field_style_t st = field_style(app, 15.0f);
+	text_field_keys(&app->goal, &st);
+	if(IsKeyPressed(KEY_ESCAPE))
 	{
-		app->screen = SCREEN_BOOKMARKS;
+		goal_back(app);
 		return;
 	}
-	if(tui_action((Rectangle){ w - 260.0f, by, 240.0f, 36.0f }, "Enter", "Launch AI Search ->", app->tr.font_reg, app->tr.font_bold, TUI_GREEN, true, true))
+	if(!shift && (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER)))
 	{
-		agent_build_prompt(app->workflow, app->rom_rel, app->replay_rel, app->goal, &app->bookmarks, app->pending_prompt, sizeof(app->pending_prompt));
+		agent_build_prompt(app->workflow, app->rom_rel, app->replay_rel, app->goal.text, &app->bookmarks, app->pending_prompt, sizeof(app->pending_prompt));
 		app->prompt_scroll = 0.0f;
 		app->banner_err[0] = 0;
 		app->screen = SCREEN_CONFIRM_LAUNCH;
 		return;
 	}
 
-	static const tui_hint_t hints[] = {
+	const float sum_h = improve ? 76.0f : 160.0f;
+	const Rectangle sum_r = { 20.0f, y, w - 40.0f, sum_h };
+	if(improve)
+	{
+		draw_goal_movie(app, sum_r);
+	}
+	else
+	{
+		draw_goal_bookmarks(app, sum_r);
+	}
+
+	y += sum_h + 20.0f;
+
+	const float goal_h = (h - TUI_FOOTER_H - 64.0f) - y;
+	const Rectangle goal_r = { 20.0f, y, w - 40.0f, (goal_h > 120.0f) ? goal_h : 120.0f };
+	char len_tag[32];
+	snprintf(len_tag, sizeof(len_tag), "%u/%u chars", app->goal.len, app->goal.max_len);
+	tui_box(goal_r, "GOAL / INSTRUCTIONS FOR AI", len_tag, TUI_BORDER_HI, TUI_CYAN, TUI_PANEL, app->tr.font_bold);
+
+	DrawTextEx(app->tr.font_reg, improve
+			? "Optional: ideas, focus areas and constraints for the AI (category rules such as warpless or no left+right):"
+			: "Describe what you want the AI to look for across these bookmarks (clips, skips, faster inputs, constraints):",
+		(Vector2){ goal_r.x + 14.0f, goal_r.y + 18.0f }, 13.5f, 0.0f, TUI_MUTED);
+
+	const Rectangle edit_r = { goal_r.x + 14.0f, goal_r.y + 44.0f, goal_r.width - 28.0f, goal_r.height - 58.0f };
+	const Rectangle text_r = { edit_r.x + 10.0f, edit_r.y + 10.0f, edit_r.width - 20.0f, edit_r.height - 20.0f };
+	DrawRectangleRec(edit_r, TUI_BG);
+	DrawRectangleLines((int)edit_r.x, (int)edit_r.y, (int)edit_r.width, (int)edit_r.height, TUI_CYAN);
+	if(0 == app->goal.len)
+	{
+		draw_wrapped_text(app->tr.font_reg, improve
+				? "e.g. Warpless, no left+right. Start with the castle levels, and check whether the boss fights can be shortened... (Enter with nothing typed is fine)"
+				: "e.g. Look for a wall clip into the pipe at bookmark #1 without dying, or check if we can save frames entering the door at bookmark #2...",
+			edit_r, 14.5f, TUI_MUTED);
+	}
+	text_field_mouse(&app->goal, text_r, &st);
+	text_field_draw(&app->goal, text_r, &st, true);
+
+	const float by = h - TUI_FOOTER_H - 48.0f;
+	if(tui_action((Rectangle){ 20.0f, by, 210.0f, 36.0f }, "Esc", improve ? "Back to Movies" : "Back to Bookmarks", app->tr.font_reg, app->tr.font_bold, TUI_AMBER, false, true))
+	{
+		goal_back(app);
+		return;
+	}
+	if(tui_action((Rectangle){ w - 260.0f, by, 240.0f, 36.0f }, "Enter", improve ? "Launch AI Improve ->" : "Launch AI Search ->", app->tr.font_reg, app->tr.font_bold, TUI_GREEN, true, true))
+	{
+		agent_build_prompt(app->workflow, app->rom_rel, app->replay_rel, app->goal.text, &app->bookmarks, app->pending_prompt, sizeof(app->pending_prompt));
+		app->prompt_scroll = 0.0f;
+		app->banner_err[0] = 0;
+		app->screen = SCREEN_CONFIRM_LAUNCH;
+		return;
+	}
+
+	static const tui_hint_t search_hints[] = {
 		{ "Enter", "Launch AI Search" },
 		{ "Shift+Enter", "New Line" },
 		{ "Ctrl+V", "Paste" },
+		{ "Ctrl+Z", "Undo" },
 		{ "Esc", "Back to Bookmarks" }
 	};
-	tui_footer(hints, 4, app->tr.font_reg, app->tr.font_bold);
+	static const tui_hint_t improve_hints[] = {
+		{ "Enter", "Launch AI Improve" },
+		{ "Shift+Enter", "New Line" },
+		{ "Ctrl+V", "Paste" },
+		{ "Ctrl+Z", "Undo" },
+		{ "Esc", "Back to Movies" }
+	};
+	tui_footer(improve ? improve_hints : search_hints, 5, app->tr.font_reg, app->tr.font_bold);
 }
 
 static float draw_prompt_wrapped(Font font, const char *text, float x, float y, float max_w, float font_size, Color col, bool draw, float clip_top, float clip_bot)
@@ -2465,8 +2539,7 @@ static void screen_confirm_launch(app_state_t *app)
 		stop_emu(app);
 		app->banner_err[0] = 0;
 		goto_sessions(app);
-		app->goal[0] = 0;
-		app->goal_len = 0;
+		text_edit_set(&app->goal, "");
 		return;
 	}
 	if(do_yes)
@@ -2493,6 +2566,11 @@ typedef struct ws_tab_desc
 }
 ws_tab_desc_t;
 
+static Color dimmed(Color c, int percent)
+{
+	return (Color){ (unsigned char)((c.r * percent) / 100), (unsigned char)((c.g * percent) / 100), (unsigned char)((c.b * percent) / 100), 255 };
+}
+
 // The width of a tab of the workspace bar. Drawn at x, and asked for a click, when `clicked` is given.
 static float ws_tab(const app_state_t *app, const ws_tab_desc_t *d, float x, bool hints, bool active, bool *clicked)
 {
@@ -2509,12 +2587,12 @@ static float ws_tab(const app_state_t *app, const ws_tab_desc_t *d, float x, boo
 
 	const Rectangle tr = { x, 3.0f, tw, bar_h - 4.0f };
 	const bool hov = !app->confirm_close && CheckCollisionPointRec(GetMousePosition(), tr);
+	// A tab that is not the open one keeps its colour, far back.
+	const Color line = active ? d->accent : dimmed(d->accent, 30);
+	const Color text = active ? d->accent : dimmed(d->accent, hov ? 70 : 45);
 	DrawRectangleRec(tr, active ? TUI_SEL_BG : (hov ? TUI_HOV_BG : TUI_BAR_BG));
-	if(active)
-	{
-		DrawRectangle((int)tr.x, (int)(bar_h - 2.0f), (int)tr.width, 2, d->accent);
-	}
-	DrawTextEx(app->tr.font_bold, d->label, (Vector2){ tr.x + 10.0f, tr.y + 6.0f }, 13.5f, 0.0f, active ? d->accent : TUI_MUTED);
+	DrawRectangle((int)tr.x, (int)(bar_h - 2.0f), (int)tr.width, 2, line);
+	DrawTextEx(app->tr.font_bold, d->label, (Vector2){ tr.x + 10.0f, tr.y + 6.0f }, 13.5f, 0.0f, text);
 	if(hints)
 	{
 		DrawTextEx(app->tr.font_reg, d->hint, (Vector2){ tr.x + 18.0f + label_w, tr.y + 6.0f }, 12.5f, 0.0f, TUI_MUTED);
@@ -2687,7 +2765,7 @@ static void screen_workspace(app_state_t *app)
 		while(GetCharPressed())
 		{
 		}
-		activity_view_draw(&app->activity, body_r, app->rom_path, app->chat_log_path, app->stats.stats_path, app->tr.font_reg, app->tr.font_bold, !app->confirm_close);
+		activity_view_draw(&app->activity, body_r, app->rom_path, app->tr.font_reg, app->tr.font_bold, !app->confirm_close);
 	}
 	else if(TAB_RESEARCH == app->tab)
 	{
@@ -2762,13 +2840,21 @@ int main(int argc, const char *argv[])
 {
 	static app_state_t app;
 	memset(&app, 0, sizeof(app));
+	text_edit_init(&app.goal, (u32)sizeof(app.sess.goal) - 1, TEXT_EDIT_MULTILINE);
+	text_edit_init(&app.new_name, SESSION_NAME_MAX, 0);
 	resolve_repo_root(app.repo_root);
-	snprintf(app.save_dir, sizeof(app.save_dir), "%s/save", app.repo_root);
 	snprintf(app.assets_dir, sizeof(app.assets_dir), "%s/studio/assets", app.repo_root);
-	studio_sessions_root(app.save_dir, app.sessions_root, sizeof(app.sessions_root));
 
-	// One studio at a time for a checkout: two would write the one agent configuration there under each other,
-	// and could open the same session. Asking how to use it is the one thing that needs no lock.
+	// Everything studio keeps is where its configuration is: the sessions, each a directory of its own, and what
+	// is known about each ROM. Nothing of it is in the checkout.
+	char kept[1024];
+	config_load(&app.cfg);
+	config_dir(&app.cfg, kept, sizeof(kept));
+	studio_sessions_root(kept, app.sessions_root, sizeof(app.sessions_root));
+	snprintf(app.data_dir, sizeof(app.data_dir), "%s/data", kept);
+
+	// One studio at a time: two would write the agent configuration of a checkout under each other, and could
+	// open the same session. Asking how to use it is the one thing that needs no lock.
 	bool wants_help = false;
 	for(int i = 1; i < argc; ++i)
 	{
@@ -2777,13 +2863,13 @@ int main(int argc, const char *argv[])
 	if(!wants_help)
 	{
 		char lock_path[1152];
-		snprintf(lock_path, sizeof(lock_path), "%s/studio.lock", app.save_dir);
-		plat_mkdir_p(app.save_dir);
+		snprintf(lock_path, sizeof(lock_path), "%s/studio.lock", kept);
+		plat_mkdir_p(kept);
 		if(!plat_instance_lock(lock_path))
 		{
 			if(plat_file_exists(lock_path))
 			{
-				fprintf(stderr, "pnes-studio is already running in %s: only one at a time.\n", app.repo_root);
+				fprintf(stderr, "pnes-studio is already running: only one at a time (%s).\n", lock_path);
 			}
 			else
 			{
@@ -2837,7 +2923,6 @@ int main(int argc, const char *argv[])
 		return 1;
 	}
 
-	config_load(&app.cfg);
 	agent_detect_all(app.agents);
 	models_init(&app.models);
 	{
@@ -2847,8 +2932,8 @@ int main(int argc, const char *argv[])
 			app.agent_cursor = (int)saved_kind;
 		}
 	}
-	stats_view_init(&app.stats, app.save_dir);
-	activity_view_init(&app.activity, app.repo_root, app.save_dir);
+	stats_view_init(&app.stats, app.sessions_root);
+	activity_view_init(&app.activity, app.sessions_root);
 	goto_sessions(&app);
 
 	SetConfigFlags(FLAG_WINDOW_RESIZABLE);
@@ -2901,8 +2986,8 @@ int main(int argc, const char *argv[])
 	models_shutdown(&app.models);
 	ui_picker_free(&app.picker);
 	leave_draft(&app);
-	stop_emu(&app);
 	close_session(&app);
+	stop_emu(&app);
 	free(app.sessions);
 	term_renderer_free(&app.tr);
 	CloseWindow();

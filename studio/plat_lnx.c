@@ -304,6 +304,34 @@ bool plat_random_bytes(u8 *buf, size_t len)
 	return ok;
 }
 
+bool plat_open_dir(const char *path)
+{
+	const pid_t pid = fork();
+	if(pid < 0)
+	{
+		return false;
+	}
+	if(0 == pid)
+	{
+		// A child of a child, which nobody has to wait for. What it says goes nowhere.
+		if(0 == fork())
+		{
+			const int nul = open("/dev/null", O_RDWR);
+			if(nul >= 0)
+			{
+				dup2(nul, 0);
+				dup2(nul, 1);
+				dup2(nul, 2);
+			}
+			execlp("xdg-open", "xdg-open", path, (char *)NULL);
+		}
+		_exit(0);
+	}
+	int status = 0;
+	waitpid(pid, &status, 0);
+	return true;
+}
+
 bool plat_instance_lock(const char *path)
 {
 	const int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);

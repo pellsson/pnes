@@ -3,6 +3,7 @@
 #include <ppu.h>
 #include <graph.h>
 #include <recording.h>
+#include <savestate.h>
 
 #include "session.h"
 #include "emu_view.h"
@@ -133,33 +134,175 @@ static bool test_cold(const char *what, const pnes_snapshot_t *want, u32 want_la
 	return ok;
 }
 
-// A save state file as it was before commands were kept: version 1, the inputs last.
+// A save state file as it was before commands were kept: version 1, the inputs last, and nothing about the ROM.
 static bool test_old_slot(const char *dir, const session_t *se, int slot, u32 frames)
 {
 	char path[600];
 	snprintf(path, sizeof(path), "%s/%s-%d.pnessave", dir, se->rom_id, slot);
 
-	FILE *fp = fopen(path, "rb");
+	pnes_savestate_t *st = pnes_savestate_read(path);
+	FILE *fp = (st && (frames == st->frame)) ? fopen(path, "wb") : NULL;
+	bool ok = (NULL != fp);
+	if(ok)
+	{
+		const u32 head[4] = { 1, st->frame, st->lag, st->snap_size };
+		ok = (1 == fwrite("PNESSAVE", 8, 1, fp)) && (1 == fwrite(head, sizeof(head), 1, fp))
+			&& (1 == fwrite(st->snap, st->snap_size, 1, fp)) && (1 == fwrite(st->log, st->frame, 1, fp));
+		ok = (0 == fclose(fp)) && ok;
+	}
+	pnes_savestate_free(st);
+	return ok;
+}
+
+// A copy of a file with some of its bytes replaced, or cut short (bytes NULL: to `at` bytes).
+static bool test_damage(const char *src, const char *dst, long at, const void *bytes, size_t len)
+{
+	FILE *fp = fopen(src, "rb");
 	if(!fp)
 	{
 		return false;
 	}
 	fseek(fp, 0, SEEK_END);
-	const long size = ftell(fp);
+	long size = ftell(fp);
 	fseek(fp, 0, SEEK_SET);
-	u8 *data = ((size > 12) && ((u32)size > frames)) ? malloc((size_t)size) : NULL;
+	u8 *data = (size > 0) ? malloc((size_t)size) : NULL;
 	bool ok = data && (1 == fread(data, (size_t)size, 1, fp));
 	fclose(fp);
 
-	const u32 one = 1;
-	if(ok)
+	if(ok && bytes)
 	{
-		memcpy(data + 8, &one, sizeof(one));
-		ok = (NULL != (fp = fopen(path, "wb")));
-		ok = ok && (1 == fwrite(data, (size_t)size - frames, 1, fp));
-		ok = (!fp || (0 == fclose(fp))) && ok;
+		at = (at < 0) ? (size + at) : at;
+		ok = (at >= 0) && (((size_t)at + len) <= (size_t)size);
+		if(ok)
+		{
+			memcpy(data + at, bytes, len);
+		}
 	}
+	else if(ok)
+	{
+		ok = (at < size);
+		size = at;
+	}
+	ok = ok && (NULL != (fp = fopen(dst, "wb"))) && (1 == fwrite(data, (size_t)size, 1, fp));
+	ok = (!fp || (0 == fclose(fp))) && ok;
 	free(data);
+	return ok;
+}
+
+// What a save state file says is checked before any of it is used. `again` is a session to load into.
+static bool test_state_files(const session_t *se, session_t *again, int id, int id2, const pnes_snapshot_t *ref, u32 ref_lag, u32 mark)
+{
+	char bm[600], bad[600], long_title[600];
+	pnes_savestate_t info;
+	bool ok = true;
+
+	session_bookmark_path(session_dir, se->rom_id, id, bm, sizeof(bm));
+	snprintf(bad, sizeof(bad), "%s/%s-damaged.pnessave", session_dir, se->rom_id);
+	snprintf(long_title, sizeof(long_title), "%s/%s-long.pnessave", session_dir, se->rom_id);
+
+	const bool says = pnes_savestate_info(bm, &info) && (PNES_SAVESTATE_VERSION == info.version) && (mark == info.frame) && info.has_rom
+		&& (0 == memcmp(info.rom_sha1, pnes->rom_sha1, sizeof(info.rom_sha1))) && (0 != info.saved_at)
+		&& (0 == strcmp(info.title, "self test \"with quotes\"")) && (0 == info.note[0]) && !info.snap && !info.log && !info.cmd;
+	printf("%s: a bookmark says its frame, its ROM and its title\n", says ? "ok  " : "FAIL");
+	ok = ok && says;
+
+	ok = session_load_file(again, bm) && test_same("a bookmark loaded as a save state", ref, ref_lag, mark, again) && ok;
+
+	// Its inputs came along: the session goes back from there, and bookmarks on.
+	session_run_frame(again, 0x80);
+	const int id3 = session_bookmark_note(again, "made after loading one", "with a note for the AI");
+	char bm3[600];
+	session_bookmark_path(session_dir, se->rom_id, id3, bm3, sizeof(bm3));
+	pnes_recording_t *rec = (id3 > 0) ? pnes_recording_load(bm3) : NULL;
+	const bool on_ok = (id3 == (id2 + 1)) && pnes_savestate_info(bm3, &info) && ((mark + 1) == info.frame)
+		&& (0 == strcmp(info.title, "made after loading one")) && (0 == strcmp(info.note, "with a note for the AI"))
+		&& rec && ((mark + 1) == rec->num_frames) && (0 == memcmp(rec->controllers[0]->input_frame, se->log, mark))
+		&& (0x80 == rec->controllers[0]->input_frame[mark]);
+	printf("%s: a bookmark made after loading one has the inputs of both\n", on_ok ? "ok  " : "FAIL");
+	ok = ok && on_ok;
+	if(rec)
+	{
+		pnes_recording_free(rec);
+	}
+	ok = session_rewind(again, mark) && test_same("back to where the loaded bookmark was", ref, ref_lag, mark, again) && ok;
+
+	// A title longer than is kept: read as far as it fits, and the file is still what it was.
+	{
+		FILE *in = fopen(bm, "rb");
+		FILE *out = fopen(long_title, "wb");
+		u8 head[60];
+		static u8 rest[1 << 20];
+		const u32 title_len = 300, old_len = (u32)strlen("self test \"with quotes\"");
+		bool made = in && out && (1 == fread(head, sizeof(head), 1, in)) && (0 == fseek(in, (long)old_len, SEEK_CUR));
+		memcpy(head + 52, &title_len, 4);
+		made = made && (1 == fwrite(head, sizeof(head), 1, out));
+		for(u32 i = 0; made && (i < title_len); ++i)
+		{
+			made = (EOF != fputc((i == 5) ? 0x07 : 'x', out));
+		}
+		for(size_t n; made && (0 != (n = fread(rest, 1, sizeof(rest), in))); )
+		{
+			made = (n == fwrite(rest, 1, n, out));
+		}
+		if(in) fclose(in);
+		if(out) fclose(out);
+
+		const bool long_ok = made && pnes_savestate_info(long_title, &info) && ((PNES_SAVESTATE_TITLE_SIZE - 1) == strlen(info.title))
+			&& ('x' == info.title[0]) && ('?' == info.title[5]) && (mark == info.frame);
+		printf("%s: a title longer than is kept is cut, and what does not print is not kept\n", long_ok ? "ok  " : "FAIL");
+		ok = ok && long_ok;
+		ok = session_load_file(again, long_title) && test_same("and the state after it is still read", ref, ref_lag, mark, again) && ok;
+	}
+
+	// Not what it says: nothing of such a file is taken, and the session stays where it is.
+	static const struct { const char *what; long at; u32 value; size_t len; bool cut; } damage[] = {
+		{ "cut off in the snapshot", 2000, 0, 0, true },
+		{ "cut off in the header", 30, 0, 0, true },
+		{ "without its last byte", -1, 0, 0, true },
+		{ "another magic", 0, 0x53454E51, 4, false },
+		{ "a version from the future", 8, 4, 4, false },
+		{ "more frames than there are", 12, 0xFFFFFFFF, 4, false },
+		{ "a few frames more than it holds", 12, 464, 4, false },
+		{ "no snapshot", 20, 0, 4, false },
+		{ "a snapshot of gigabytes", 20, 0x7FFFFFFF, 4, false },
+		{ "a title of gigabytes", 52, 0xFFFFFFFF, 4, false },
+		{ "a title longer than any is", 52, 4097, 4, false },
+		{ "a note longer than the file", 56, 4000, 4, false },
+		{ "a command no movie has", -1, 0x80, 1, false },
+	};
+	for(u32 i = 0; i < (sizeof(damage) / sizeof(damage[0])); ++i)
+	{
+		long at = damage[i].at;
+		if(damage[i].cut && (at < 0))
+		{
+			FILE *fp = fopen(bm, "rb");
+			fseek(fp, 0, SEEK_END);
+			at = ftell(fp) - 1;
+			fclose(fp);
+		}
+		pnes_savestate_t *st = NULL;
+		const bool refused = test_damage(bm, bad, at, damage[i].cut ? NULL : &damage[i].value, damage[i].len)
+			&& (NULL == (st = pnes_savestate_read(bad))) && !session_load_file(again, bad);
+		pnes_savestate_free(st);
+		printf("%s: refused: %s\n", refused ? "ok  " : "FAIL", damage[i].what);
+		ok = ok && refused;
+	}
+
+	// Of another ROM: a file it could be read from, and not one to load here.
+	{
+		const u8 other = (u8)(pnes->rom_sha1[0] ^ 0xFF);
+		pnes_savestate_t *st = NULL;
+		const bool other_ok = test_damage(bm, bad, 32, &other, 1) && (NULL != (st = pnes_savestate_read(bad))) && !session_load_file(again, bad)
+			&& (NULL == pnes_recording_load(bad));
+		pnes_savestate_free(st);
+		printf("%s: refused: a save state of another ROM\n", other_ok ? "ok  " : "FAIL");
+		ok = ok && other_ok;
+	}
+	ok = test_same("the session is where it was after all of them", ref, ref_lag, mark, again) && ok;
+
+	remove(bad);
+	remove(long_title);
+	remove(bm3);
 	return ok;
 }
 
@@ -229,9 +372,10 @@ static int run_session_test(const char *rom, const char *dir)
 	ok = session_rewind(&se, 200) && session_load_slot(&se, 1) && test_same("save state from further back", ref, ref_lag, mark, &se) && ok;
 	ok = !session_load_slot(&se, 2) && ok;
 
+	// A bookmark is a save state, and a save state is the movie that leads to it.
 	const int id = session_bookmark(&se, "self test \"with quotes\"");
 	char movie[600];
-	snprintf(movie, sizeof(movie), "%s/%s-bm-%d.fm2", dir, se.rom_id, id);
+	session_bookmark_path(dir, se.rom_id, id, movie, sizeof(movie));
 	pnes_recording_t *rec = (id > 0) ? pnes_recording_load(movie) : NULL;
 	const bool movie_ok = rec && (mark == rec->num_frames) && rec->controllers[0] && (0 == memcmp(rec->controllers[0]->input_frame, se.log, mark));
 	printf("%s: bookmark %d is the movie so far\n", movie_ok ? "ok  " : "FAIL", id);
@@ -357,9 +501,11 @@ static int run_session_test(const char *rom, const char *dir)
 	session_free(&again);
 	pnes_power_on();
 	pnes->lag_frames = 0;
-	snprintf(movie, sizeof(movie), "%s/%s-bm-%d.fm2", dir, se.rom_id, id2);
+	session_bookmark_path(dir, se.rom_id, id2, movie, sizeof(movie));
 	ok = session_init(&again, true, emulate) && session_resume(&again, movie, -1)
 		&& test_same("a movie with a reset and a power cycle, played on from", ref_power, ref_power_lag, reset_end + idle, &again) && ok;
+
+	ok = test_state_files(&se, &again, id, id2, ref, ref_lag, mark) && ok;
 
 	free(ref);
 	free(ref_reset);

@@ -3,7 +3,7 @@ OBJDIR=obj
 
 STUDIO_CORE=agent.c bookmarks.c config.c models.c activity_data.c session_store.c term.c
 STUDIO_UI=crt_intro.c term_render.c stats_view.c activity_view.c ui.c main.c
-EMU_SHARED=../pnesemu/emu_view.c ../pnesemu/session.c
+EMU_SHARED=../pnesemu/emu_view.c ../pnesemu/session.c ../pnesemu/text_edit.c ../pnesemu/text_field.c
 
 DEFINES=
 INCLUDES=../libpnes ../pnesemu
@@ -15,7 +15,7 @@ ifeq ($(platform),windows)
 	INCLUDES+=../thirdparty/raylib/include
 	LIBDIRS=../thirdparty/raylib/lib
 	LIBS=gdi32.lib msvcrt.lib winmm.lib shell32.lib user32.lib kernel32.lib raylib.lib
-	TEST_LIBS=kernel32.lib
+	TEST_LIBS=kernel32.lib shell32.lib
 	EXE=.exe
 else
 	PLAT_SRC=plat_lnx.c
@@ -29,8 +29,8 @@ STUDIO_TEST=$(OUTDIR)/studio-test$(EXE)
 
 CORE_OBJ=$(patsubst %.c,$(OBJDIR)/%$(OBJEXT),$(STUDIO_CORE) $(PLAT_SRC))
 UI_OBJ=$(patsubst %.c,$(OBJDIR)/%$(OBJEXT),$(STUDIO_UI))
-EMU_OBJ=$(OBJDIR)/emu_view$(OBJEXT) $(OBJDIR)/session$(OBJEXT)
-TEST_OBJ=$(OBJDIR)/test_studio$(OBJEXT)
+EMU_OBJ=$(OBJDIR)/emu_view$(OBJEXT) $(OBJDIR)/session$(OBJEXT) $(OBJDIR)/text_edit$(OBJEXT) $(OBJDIR)/text_field$(OBJEXT)
+TEST_OBJ=$(OBJDIR)/test_studio$(OBJEXT) $(OBJDIR)/test_text_edit$(OBJEXT) $(OBJDIR)/test_text_field$(OBJEXT)
 
 ALL_OBJ=$(CORE_OBJ) $(UI_OBJ) $(EMU_OBJ) $(TEST_OBJ)
 
@@ -52,9 +52,9 @@ $(STUDIO_BIN): $(OBJDIR) $(CORE_OBJ) $(UI_OBJ) $(EMU_OBJ) $(OUTDIR)/$(LIBPNES)
 	@echo Linking pnes-studio binary...
 	$(V)$(LD) $(CORE_OBJ) $(UI_OBJ) $(EMU_OBJ) $(LDFLAGS) $(LDDIRS) $(LIBS) $(OUTDIR)/$(LIBPNES) $(LDOUT)$@
 
-$(STUDIO_TEST): $(OBJDIR) $(CORE_OBJ) $(TEST_OBJ) $(OUTDIR)/$(LIBPNES)
+$(STUDIO_TEST): $(OBJDIR) $(CORE_OBJ) $(TEST_OBJ) $(OBJDIR)/session$(OBJEXT) $(OBJDIR)/text_edit$(OBJEXT) $(OBJDIR)/text_field$(OBJEXT) $(OUTDIR)/$(LIBPNES)
 	@echo Linking studio-test binary...
-	$(V)$(LD) $(CORE_OBJ) $(TEST_OBJ) $(LDFLAGS) $(TEST_LIBS) $(LDOUT)$@
+	$(V)$(LD) $(CORE_OBJ) $(TEST_OBJ) $(OBJDIR)/session$(OBJEXT) $(OBJDIR)/text_edit$(OBJEXT) $(OBJDIR)/text_field$(OBJEXT) $(LDFLAGS) $(TEST_LIBS) $(OUTDIR)/$(LIBPNES) $(LDOUT)$@
 
 clean:
 	@echo Cleaning up studio build...
@@ -74,6 +74,14 @@ $(OBJDIR)/emu_view$(OBJEXT): ../pnesemu/emu_view.c
 	$(V)$(CC) $(CDEFS) $(CWARNFLAGS) $(INCS) $(CFLAGS) $(GENDEPS) $< $(COUT)$@ -c
 
 $(OBJDIR)/session$(OBJEXT): ../pnesemu/session.c
+	@echo Compiling $<
+	$(V)$(CC) $(CDEFS) $(CWARNFLAGS) $(INCS) $(CFLAGS) $(GENDEPS) $< $(COUT)$@ -c
+
+$(OBJDIR)/text_edit$(OBJEXT): ../pnesemu/text_edit.c
+	@echo Compiling $<
+	$(V)$(CC) $(CDEFS) $(CWARNFLAGS) $(INCS) $(CFLAGS) $(GENDEPS) $< $(COUT)$@ -c
+
+$(OBJDIR)/text_field$(OBJEXT): ../pnesemu/text_field.c
 	@echo Compiling $<
 	$(V)$(CC) $(CDEFS) $(CWARNFLAGS) $(INCS) $(CFLAGS) $(GENDEPS) $< $(COUT)$@ -c
 

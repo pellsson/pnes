@@ -4,6 +4,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <shellapi.h>
 #include <direct.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -89,6 +90,20 @@ bool plat_rmdir_rf(const char *path)
 		FindClose(h);
 	}
 	return (0 != RemoveDirectoryA(path)) && ok;
+}
+
+bool plat_open_dir(const char *path)
+{
+	char native[1536];
+	snprintf(native, sizeof(native), "%s", path);
+	for(char *p = native; *p; ++p)
+	{
+		if('/' == *p)
+		{
+			*p = '\\';
+		}
+	}
+	return (INT_PTR)ShellExecuteA(NULL, "open", native, NULL, NULL, SW_SHOWNORMAL) > 32;
 }
 
 bool plat_read_file(const char *path, char **out_buf, size_t *out_len)

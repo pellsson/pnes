@@ -1,4 +1,5 @@
 #include "emu_view.h"
+#include "text_field.h"
 
 #include <ppu.h>
 
@@ -37,6 +38,8 @@ static u64 ev_get_ms(void)
 #define BACK_WIDTH	PNES_NES_WIDTH
 #define BACK_HEIGHT	PNES_NES_HEIGHT
 #define DIFF_MAX_EDITS 2048
+#define BOOKMARK_TITLE_MAX 79
+#define BOOKMARK_NOTE_MAX 255
 
 static void set_err(char *err, size_t err_size, const char *fmt, ...)
 {
@@ -412,6 +415,12 @@ static u8 read_pad(void)
 	return pad;
 }
 
+static text_field_style_t name_style(const emu_view_t *v)
+{
+	const Font font = v->font_reg.texture.id ? v->font_reg : GetFontDefault();
+	return (text_field_style_t){ font, 14.5f, WHITE, (Color){ 46, 84, 138, 255 }, (Color){ 125, 211, 252, 255 } };
+}
+
 static bool key_repeats(int key, u64 now, u64 *next)
 {
 	if(IsKeyPressed(key))
@@ -767,6 +776,69 @@ void emu_view_pause(emu_view_t *v)
 	v->lock = (input_lock_t){ 0 };
 }
 
+// A picture for a state that was loaded. Only a frame that runs draws one, so the frame after the state is run,
+// with no button held, and taken back: the console (the one in `pnes`) is where the state is, and what is shown
+// is a frame ahead.
+static void show_loaded(const emu_view_t *v)
+{
+	pnes_snapshot_t *snap = pnes_snapshot_create();
+	if(!snap)
+	{
+		return;
+	}
+	const u32 lag = pnes->lag_frames;
+	const u32 replay_frame = pnes->replay_frame;
+
+	pnes_snapshot_save(snap);
+	pnes_set_input(0, 0);
+	if(v->emulate)
+	{
+		pnes_emu_run_frame();
+	}
+	else
+	{
+		pnes_jit_run_frame();
+	}
+	pnes_snapshot_load(snap);
+	pnes->lag_frames = lag;
+	pnes->replay_frame = replay_frame;
+	free(snap);
+}
+
+bool emu_view_save_state(emu_view_t *v, const char *path)
+{
+	if(!v->live || !v->consoles)
+	{
+		return false;
+	}
+	pnes = v->consoles[0].inst;
+	return session_save_file(&v->consoles[0].session, path, NULL, NULL);
+}
+
+bool emu_view_load_state(emu_view_t *v, const char *path)
+{
+	if(!v->live || !v->consoles || v->naming)
+	{
+		return false;
+	}
+	emu_console_t *c = v->consoles;
+	pnes = c->inst;
+
+	const bool ok = session_load_file(&c->session, path);
+	if(ok)
+	{
+		v->lock = (input_lock_t){ 0 };
+		show_loaded(v);
+		snprintf(v->message, sizeof(v->message), "Loaded: frame %u", c->session.frame);
+	}
+	else
+	{
+		snprintf(v->message, sizeof(v->message), "Not a save state of this game");
+	}
+	v->message_until = ev_get_ms() + 3000;
+	return ok;
+}
+
 void emu_view_update(emu_view_t *v, bool accept_input, bool own_sleep)
 {
 	const u64 now = ev_get_ms();
@@ -812,34 +884,25 @@ void emu_view_update(emu_view_t *v, bool accept_input, bool own_sleep)
 	}
 	const bool diff_hold = v->diff_mode && (EMU_DIFF_PLAY != v->diff_state);
 
+	v->name_input = accept_input;
 	if(accept_input && v->naming)
 	{
+		const text_field_style_t st = name_style(v);
 		v->name_wait = v->name_wait && IsKeyDown(KEY_B);
 		if(IsKeyPressed(KEY_TAB))
 		{
 			v->name_field ^= 1;
 		}
-		char *dst = (0 == v->name_field) ? v->name : v->note;
-		int *dlen = (0 == v->name_field) ? &v->name_len : &v->note_len;
-		const int dcap = (0 == v->name_field) ? (int)sizeof(v->name) : (int)sizeof(v->note);
-
-		for(int ch = GetCharPressed(); ch; ch = GetCharPressed())
+		// The B that asked for the bookmark types nothing for as long as it is held.
+		while(v->name_wait && GetCharPressed())
 		{
-			if(!v->name_wait && (ch >= 0x20) && (ch < 0x7F) && (*dlen < (dcap - 1)))
-			{
-				dst[(*dlen)++] = (char)ch;
-				dst[*dlen] = 0;
-			}
 		}
-		if(key_repeats(KEY_BACKSPACE, now, &v->erase_next) && (*dlen > 0))
-		{
-			dst[--(*dlen)] = 0;
-		}
+		text_field_keys((0 == v->name_field) ? &v->name : &v->note, &st);
 
 		if(IsKeyPressed(KEY_ENTER))
 		{
 			pnes = v->consoles[0].inst;
-			const int id = session_bookmark_note(&v->consoles[0].session, v->name, v->note);
+			const int id = session_bookmark_note(&v->consoles[0].session, v->name.text, v->note.text);
 			if(id > 0)
 			{
 				snprintf(v->message, sizeof(v->message), "Bookmark %d at frame %u", id, v->consoles[0].session.frame);
@@ -897,6 +960,10 @@ void emu_view_update(emu_view_t *v, bool accept_input, bool own_sleep)
 			{
 				pnes = v->consoles[i].inst;
 				ok = (shift ? session_save_slot(&v->consoles[i].session, slot) : session_load_slot(&v->consoles[i].session, slot)) && ok;
+				if(ok && !shift && v->live)
+				{
+					show_loaded(v);
+				}
 			}
 			snprintf(v->message, sizeof(v->message), shift ? (ok ? "Saved slot %d" : "Unable to save slot %d") : (ok ? "Loaded slot %d" : "Slot %d is empty"), slot);
 			v->message_until = now + 2000;
@@ -941,10 +1008,8 @@ void emu_view_update(emu_view_t *v, bool accept_input, bool own_sleep)
 			v->naming = true;
 			v->name_wait = true;
 			v->name_field = 0;
-			v->name[0] = 0;
-			v->name_len = 0;
-			v->note[0] = 0;
-			v->note_len = 0;
+			text_edit_init(&v->name, BOOKMARK_TITLE_MAX, TEXT_EDIT_ASCII);
+			text_edit_init(&v->note, BOOKMARK_NOTE_MAX, TEXT_EDIT_ASCII);
 			while(GetCharPressed())
 			{
 			}
@@ -1169,16 +1234,26 @@ void emu_view_draw(emu_view_t *v, Rectangle viewport, bool show_hud)
 
 	if(v->naming)
 	{
-		char hdr[96], line_t[128], line_m[300];
-		const char *caret = ((now / 400) & 1) ? "_" : "";
+		char hdr[96];
+		const text_field_style_t st = name_style(v);
 		const int bh = 132;
 		const int bx = (int)viewport.x + 8;
 		const int bw = (int)viewport.width - 16;
 		const int by = (int)(viewport.y + avail_h) - bh - 6;
 
+		const Rectangle title_r = { (float)(bx + 164), (float)(by + 29), (float)(bw - 184), 24.0f };
+		const Rectangle note_r = { (float)(bx + 164), (float)(by + 63), (float)(bw - 184), 32.0f };
+
+		// A click in a field gives it the keyboard.
+		if(v->name_input && text_field_mouse(&v->name, title_r, &st))
+		{
+			v->name_field = 0;
+		}
+		if(v->name_input && text_field_mouse(&v->note, note_r, &st))
+		{
+			v->name_field = 1;
+		}
 		snprintf(hdr, sizeof(hdr), "ADD BOOKMARK @ FRAME %u", v->consoles[0].session.frame);
-		snprintf(line_t, sizeof(line_t), "%s%s", v->name, (0 == v->name_field) ? caret : "");
-		snprintf(line_m, sizeof(line_m), "%s%s", v->note, (1 == v->name_field) ? caret : "");
 
 		DrawRectangle(bx, by, bw, bh, (Color){ 13, 16, 23, 245 });
 		DrawRectangleLines(bx, by, bw, bh, (Color){ 125, 211, 252, 255 });
@@ -1189,18 +1264,14 @@ void emu_view_draw(emu_view_t *v, Rectangle viewport, bool show_hud)
 		DrawTextEx(f_bold, "Title:", (Vector2){ (float)(bx + 12), (float)(by + 33) }, 14.5f, 0.0f, f0_col);
 		DrawRectangle(bx + 158, by + 28, bw - 172, 26, (Color){ 21, 25, 35, 255 });
 		DrawRectangleLines(bx + 158, by + 28, bw - 172, 26, f0_col);
-		BeginScissorMode(bx + 160, by + 28, bw - 176, 26);
-		DrawTextEx(f_reg, line_t, (Vector2){ (float)(bx + 164), (float)(by + 33) }, 14.5f, 0.0f, WHITE);
-		EndScissorMode();
+		text_field_draw(&v->name, title_r, &st, 0 == v->name_field);
 
 		// Field 1: Message for AI
 		const Color f1_col = (1 == v->name_field) ? (Color){ 125, 211, 252, 255 } : (Color){ 108, 122, 148, 255 };
 		DrawTextEx(f_bold, "Message for AI:", (Vector2){ (float)(bx + 12), (float)(by + 68) }, 14.5f, 0.0f, f1_col);
 		DrawRectangle(bx + 158, by + 62, bw - 172, 34, (Color){ 21, 25, 35, 255 });
 		DrawRectangleLines(bx + 158, by + 62, bw - 172, 34, f1_col);
-		BeginScissorMode(bx + 160, by + 62, bw - 176, 34);
-		DrawTextEx(f_reg, line_m, (Vector2){ (float)(bx + 164), (float)(by + 71) }, 14.5f, 0.0f, WHITE);
-		EndScissorMode();
+		text_field_draw(&v->note, note_r, &st, 1 == v->name_field);
 
 		DrawTextEx(f_reg, "Tab: switch field   Enter: save bookmark   Esc: cancel", (Vector2){ (float)(bx + 12), (float)(by + 106) }, 13.5f, 0.0f, (Color){ 148, 163, 184, 255 });
 	}

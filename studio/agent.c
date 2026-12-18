@@ -482,7 +482,7 @@ static bool write_mcp_json(const char *dst_path, const mcp_server_t *servers, in
 // that is open keeps its files. Claude Code and Antigravity start a server with all of their own environment.
 // Codex starts it with a handful of variables of its choosing, and of the rest only those it is told to pass on.
 static const char *const k_mcp_env_vars[] = {
-	"PNES_TAS_SESSION_DIR", "PNES_TAS_SAVE", "PNES_TAS_BOOKMARKS", "PNES_TAS_STATS_FILE", "PNES_TAS_LIVE_STATS",
+	"PNES_TAS_SESSION_DIR", "PNES_TAS_SAVE", "PNES_TAS_DATA", "PNES_TAS_STATS_FILE", "PNES_TAS_LIVE_STATS",
 	"PNES_TAS_ACTIVITY_FILE", "PNES_TAS_FINDINGS_FILE", "PNES_TAS_MEDIA_DIR", "PNES_STUDIO_PLAYGROUND"
 };
 

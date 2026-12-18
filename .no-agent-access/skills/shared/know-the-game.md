@@ -110,17 +110,23 @@ its Stats tab — do **not** print a closing `stats` table in your reply).
   (`branch 0`, `branch 2`, `branch 3`) or raw MCP tool names (`open_gui`, `play`,
   `export_fm2`, `beam_search`, etc.) to the user. Refer to spots by the user's bookmark
   titles and describe results in plain English.
-- **Live progress updates (`report_progress`).** Keep the run transparent by posting
-  short one-line updates at meaningful transitions using `report_progress(kind, message)`:
+- **Live progress updates (`report_progress`).** The Activity tab is where the user follows
+  the run: the chat scrolls past, and what is not posted there they do not see. Post a short
+  one-line update with `report_progress(kind, message)` whenever there is something that
+  would be worth a sentence to them:
   - `research`: mapping RAM, verifying mechanics, reading disassemblies
   - `searching`: starting a search for a specific trick, clip, or segment
   - `progress`: a promising lead, intermediate milestone, or confirmed save
   - `dead_end`: an idea that did not work and why
   - `verifying`: confirming a candidate on the exact interpreter or carrying a save forward
-  Use it reasonably (at phase transitions and notable developments — not on every single
-  tool call). Keep `screenshot=true` (the default) whenever the current NES frame
-  illustrates what you are working on, and pass `branch`/`frame` when pointing at a
-  specific spot.
+  That is more often than at the big milestones. What you are about to try and why, what a
+  search or a measurement showed (also when it showed nothing), an address or a rule you
+  pinned down, an idea you dropped, a change of plan: each is an update. While you are
+  working, expect one every few tool calls. Not one for every call: a lookup that only
+  feeds the next step is not news. If you have told the chat something interesting and not
+  the Activity tab, post it there too. Keep `screenshot=true` (the default) whenever the
+  current NES frame illustrates what you are working on, and pass `branch`/`frame` when
+  pointing at a specific spot.
 - **Final findings (`report_findings`) — VERY IMPORTANT.** At the **very end** of the run,
   once all searches and verification are complete, you MUST call `report_findings(summary, findings)`
   **EXACTLY ONCE**. Never call `report_findings` mid-run and never call it more than once.
@@ -136,4 +142,8 @@ its Stats tab — do **not** print a closing `stats` table in your reply).
   - `dead_end`: an idea thoroughly tested and ruled out
 
 After `report_findings` succeeds, give the user a short, clear plain-English closing reply
-pointing them to the Activity tab where they can replay finds and save the full result bundle.
+pointing them to the Activity tab, where they can replay the finds. Everything is kept with
+the session: its directory has the findings, a report, the movies and the pictures.
+
+In `pnes-studio` a session writes in its own directory and nowhere else. A path given to a
+tool that writes a file is relative to it, and a file you write yourself goes there too.

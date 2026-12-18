@@ -16,5 +16,7 @@ studio_config_t;
 
 void config_load(studio_config_t *cfg);
 bool config_save(const studio_config_t *cfg);
+// The directory the configuration is in. The sessions and what is known about each ROM are kept there too.
+void config_dir(const studio_config_t *cfg, char *out, size_t out_size);
 
 #endif

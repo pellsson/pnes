@@ -642,6 +642,16 @@ def test_studio_session(tmp):
     check(read_json(sd, "studio-mcp-state.json") == {"rom": ROM, "fm2": MOVIE, "threads": None}, "what was loaded is written down")
     c.call("seek", frame=330)
     check("#1" in c.call("report_progress", kind="searching", message="first", frame=330), "the first of the activity")
+    with open(os.path.join(sd, "report.md")) as f:
+        report = f.read()
+    check("No findings reported yet" in report and "**searching** (f330): first (`studio-media/prog-1.png`)" in report, "the report is written as the activity comes: %s" % report)
+
+    # A session writes in its own directory, and nowhere else.
+    text = c.call("export_fm2", path="out/run.fm2")
+    check(os.path.exists(os.path.join(sd, "out", "run.fm2")) and "run.fm2" in text, "a path given to a tool is inside the session: %s" % text)
+    check("its own directory only" in c.err("export_fm2", path="../escaped.fm2") and "its own directory only" in c.err("export_fm2", path=os.path.join(tmp, "escaped.fm2"))
+          and "its own directory only" in c.err("screenshot", path="../../escaped.png") and not os.path.exists(os.path.join(tmp, "escaped.fm2")),
+          "and one that leads out of it is refused")
     before = stat_rows(c.call("stats"))
     c.close()
 
@@ -668,6 +678,10 @@ def test_studio_session(tmp):
     after = stat_rows(c.call("stats"))
     check(after["session"] >= before["session"] >= 330 and tool_calls(after) > tool_calls(before), "the count goes on: %s after %s" % (after, before))
     check("1 item" in c.call("report_findings", summary="Nothing there.", findings=[{"type": "dead_end", "title": "Wall", "description": "Solid."}]), "findings")
+    with open(os.path.join(sd, "report.md")) as f:
+        report = f.read()
+    check("## Summary" in report and "Nothing there." in report and "### 1. [dead_end] Wall" in report and "**progress** (f" in report and "second" in report,
+          "the report has the findings, and the activity of both servers: %s" % report)
     c.close()
 
     c = Client(data, env)
@@ -1110,22 +1124,28 @@ def test_bookmarks(data, tmp):
     played = c.call("play", branch=int(b.group(1)) if b else 0, frame=100)
     check("from frame 100 of branch" in played and "Shift+F1-F10" in played and "Ctrl+R" in played, "play: %s" % played)
 
-    # A pnes-studio session keeps its bookmarks to itself: they are of the directory it names, not of the save directory.
+    # A bookmark is a save state with a bookmark's name, where the game keeps its save states: another directory has
+    # none of them, and a file that is only named like one is not one.
     elsewhere = os.path.join(tmp, "no-marks")
     os.makedirs(elsewhere)
-    c2 = Client(data, {"PNES_TAS_SAVE": save, "PNES_TAS_BOOKMARKS": elsewhere})
+    sha1 = [f for f in os.listdir(save) if "-bm-" in f][0].split("-bm-")[0]
+    with open(os.path.join(save, "%s-bm-%d.pnessave" % (sha1, mark)), "rb") as f:
+        state = f.read()
+    for name, raw in (("%s-bm-7.pnessave" % sha1, b"PNESSAVE" + bytes(100)), ("%s-bm-8.pnessave" % sha1, state[:len(state) // 2]),
+                      ("%s-bm-9.pnessave" % sha1, state[:52] + struct.pack("<I", 0xFFFFFFFF) + state[56:]), ("%s-bm-10.pnessave" % ("0" * 40), state),
+                      ("%s-bm-11.pnessave" % sha1, state[:32] + bytes(20) + state[52:])):
+        with open(os.path.join(elsewhere, name), "wb") as f:
+            f.write(raw)
+    c2 = Client(data, {"PNES_TAS_SAVE": elsewhere})
     c2.call("load", rom=ROM)
-    check("No bookmarks" in c2.call("bookmark_list") and "no bookmarks to import" in c2.err("bookmark_import"), "a session with no bookmarks sees none of the ROM's")
-    c2.close()
-    c2 = Client(data, {"PNES_TAS_SAVE": elsewhere, "PNES_TAS_BOOKMARKS": save})
-    c2.call("load", rom=ROM)
-    text2 = c2.call("bookmark_import", ids=[mark])
-    check(c2.call("bookmark_list") == listed and ("#%d -> branch " % mark) in text2, "the bookmarks and their movies are read from where the session keeps them: %s" % text2)
+    check("No bookmarks" in c2.call("bookmark_list") and "no bookmarks to import" in c2.err("bookmark_import"),
+          "no bookmarks where there are none: not a cut off file, one that says more than it holds, or one of another ROM")
     c2.close()
     check("give an id, or all" in c.err("bookmark_delete"), "delete of nothing")
     check("Deleted 1 bookmark." == c.call("bookmark_delete", id=mark), "bookmark_delete")
     check("Deleted 1 bookmark." == c.call("bookmark_delete", all=True) and "No bookmarks" in c.call("bookmark_list")
-          and not [f for f in os.listdir(save) if f.endswith(".fm2")], "bookmark_delete of all")
+          and not [f for f in os.listdir(save) if "-bm-" in f] and [f for f in os.listdir(save) if f.endswith(".pnessave")],
+          "bookmark_delete of all, and of nothing else: the save states of the slots are still there")
     c.close()
 
     # In pnes-studio the game is a tab: no window of its own. A command that is not there says so, were one opened.

@@ -1,5 +1,6 @@
 #include "pnes.h"
 #include "recording_private.h"
+#include "savestate.h"
 #include "emulator.h"
 #include "ppu.h"
 
@@ -90,6 +91,24 @@ pnes_recording_t *recording_build(const u8 *pad0, const u8 *pad1, const u8 *cmd,
 	return rec;
 }
 
+// A save state as the movie that leads to it.
+static pnes_recording_t *recording_of_savestate(const char *path)
+{
+	pnes_savestate_t *st = pnes_savestate_read(path);
+	pnes_recording_t *rec = NULL;
+
+	if(!st || (0 == st->frame) || (st->has_rom && (0 != memcmp(st->rom_sha1, pnes->rom_sha1, sizeof(st->rom_sha1)))))
+	{
+		pnes_errorf("Not a save state of this ROM with inputs to play: %s\n", path);
+	}
+	else
+	{
+		rec = recording_build(st->log, NULL, st->cmd, st->frame, true, false);
+	}
+	pnes_savestate_free(st);
+	return rec;
+}
+
 pnes_recording_t *pnes_recording_load(const char *path)
 {
 	pnes_recording_t *rec;
@@ -108,7 +127,11 @@ pnes_recording_t *pnes_recording_load(const char *path)
 		return NULL;
 	}
 
-	if((size >= 4) && (0 == memcmp(data, "PK\x03\x04", 4)))
+	if((size >= 8) && (0 == memcmp(data, "PNESSAVE", 8)))
+	{
+		rec = recording_of_savestate(path);
+	}
+	else if((size >= 4) && (0 == memcmp(data, "PK\x03\x04", 4)))
 	{
 		rec = recording_parse_bk2(data, size);
 	}

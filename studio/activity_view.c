@@ -27,10 +27,10 @@ static void stop_replay(activity_view_t *av)
 	}
 }
 
-void activity_view_init(activity_view_t *av, const char *repo_root, const char *save_dir)
+void activity_view_init(activity_view_t *av, const char *dir)
 {
 	memset(av, 0, sizeof(*av));
-	activity_data_init(&av->data, repo_root, save_dir);
+	activity_data_init(&av->data, dir);
 	av->active_pane = 1;
 }
 
@@ -46,8 +46,7 @@ void activity_view_reset(activity_view_t *av)
 	av->active_pane = 1;
 	av->sb_drag_pane = 0;
 	av->img_popup_open = false;
-	av->saved_msg[0] = 0;
-	av->saved_until = 0;
+	av->dir_shown = false;
 	av->replay_err[0] = 0;
 }
 
@@ -650,7 +649,22 @@ static void draw_inline_replay(activity_view_t *av, Rectangle rect, Font font_re
 	}
 }
 
-void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_path, const char *chat_log_path, const char *stats_json_path, Font font_reg, Font font_bold, bool allow_input)
+// A path that is too long loses its start: the end of it is what tells one from another.
+static void draw_path_tail(Font font, const char *path, float x, float y, float max_w, float font_size, Color col)
+{
+	const char *p = path;
+	char buf[1100];
+
+	snprintf(buf, sizeof(buf), "%s", p);
+	while(*p && (MeasureTextEx(font, buf, font_size, 0.0f).x > max_w))
+	{
+		++p;
+		snprintf(buf, sizeof(buf), "...%s", p);
+	}
+	DrawTextEx(font, buf, (Vector2){ x, y }, font_size, 0.0f, col);
+}
+
+void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_path, Font font_reg, Font font_bold, bool allow_input)
 {
 	if(av->replay_open)
 	{
@@ -672,15 +686,6 @@ void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_pat
 		DrawRectangleRec(er, (Color){ 46, 18, 28, 255 });
 		DrawRectangleLines((int)er.x, (int)er.y, (int)er.width, (int)er.height, TUI_RED);
 		draw_text_ellipsized(font_bold, av->replay_err, er.x + 12.0f, er.y + 8.0f, er.width - 24.0f, 13.0f, TUI_RED);
-		y += 40.0f;
-	}
-
-	if(plat_get_ms() < av->saved_until)
-	{
-		const Rectangle sr = { rect.x + pad, y, w, 32.0f };
-		DrawRectangleRec(sr, (Color){ 18, 62, 46, 255 });
-		DrawRectangleLines((int)sr.x, (int)sr.y, (int)sr.width, (int)sr.height, TUI_GREEN);
-		draw_text_ellipsized(font_bold, av->saved_msg, sr.x + 12.0f, sr.y + 8.0f, sr.width - 24.0f, 13.0f, TUI_GREEN);
 		y += 40.0f;
 	}
 
@@ -742,23 +747,25 @@ void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_pat
 		const Color left_border = av->data.has_findings ? ((0 == av->active_pane) ? TUI_GREEN : TUI_BORDER_HI) : TUI_BORDER;
 		tui_box(left_r, "FINAL FINDINGS", rtag, left_border, av->data.has_findings ? TUI_GREEN : TUI_MUTED, TUI_PANEL, font_bold);
 
-		// Save Result button in top-right of Final Findings panel
-		const bool can_save = av->data.has_findings || (av->data.num_items > 0);
-		if(tui_action((Rectangle){ left_r.x + left_r.width - 172.0f, left_r.y + 14.0f, 158.0f, 30.0f }, "S", "Save Result", font_reg, font_bold, TUI_GREEN, av->data.has_findings, bg_input && can_save)
-			|| (bg_input && can_save && IsKeyPressed(KEY_S)))
+		// Under the findings: their directory, which is the session's. The findings, the report, the movies and
+		// the pictures are written there as they come, so there is nothing to save, only somewhere to look.
+		const float foot_h = av->dir_shown ? 62.0f : 42.0f;
+		const Rectangle open_r = { left_r.x + 12.0f, left_r.y + left_r.height - foot_h, left_r.width - 24.0f, 30.0f };
+		if(tui_action(open_r, "O", "Open Findings Dir", font_reg, font_bold, TUI_GREEN, av->data.has_findings, bg_input)
+			|| (bg_input && IsKeyPressed(KEY_O)))
 		{
-			char saved_dir[1024] = { 0 };
-			if(activity_save_result(&av->data, rom_path, chat_log_path, stats_json_path, saved_dir, sizeof(saved_dir)))
-			{
-				snprintf(av->saved_msg, sizeof(av->saved_msg), "Saved result bundle to: %.1180s", saved_dir);
-				av->saved_until = plat_get_ms() + 6000;
-			}
+			plat_open_dir(av->data.dir);
+			av->dir_shown = true;
+		}
+		if(av->dir_shown)
+		{
+			draw_path_tail(font_reg, av->data.dir, open_r.x + 2.0f, open_r.y + 36.0f, open_r.width - 4.0f, 12.5f, TUI_TEAL);
 		}
 
 		if(!av->data.has_findings)
 		{
 			av->findings_max_scroll = 0.0f;
-			const Rectangle eclip = { left_r.x + 12.0f, left_r.y + 52.0f, left_r.width - 24.0f, left_r.height - 62.0f };
+			const Rectangle eclip = { left_r.x + 12.0f, left_r.y + 22.0f, left_r.width - 24.0f, left_r.height - 30.0f - foot_h };
 			BeginScissorMode((int)eclip.x, (int)eclip.y, (int)eclip.width, (int)eclip.height);
 			layout_wrapped_text(font_reg,
 				"Final findings will appear here once the AI finishes its research and calls report_findings at the end of the run.\n\nWatch live progress updates on the right, or switch to TAS Research (Alt+2) to chat.",
@@ -768,7 +775,7 @@ void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_pat
 		else
 		{
 			const float sb_w = 12.0f;
-			const Rectangle inner = { left_r.x + 12.0f, left_r.y + 52.0f, left_r.width - 24.0f - sb_w - 4.0f, left_r.height - 64.0f };
+			const Rectangle inner = { left_r.x + 12.0f, left_r.y + 22.0f, left_r.width - 24.0f - sb_w - 4.0f, left_r.height - 30.0f - foot_h };
 			const Rectangle sb_track = { inner.x + inner.width + 6.0f, inner.y, sb_w, inner.height };
 
 			if(bg_input && CheckCollisionPointRec(GetMousePosition(), left_r))
@@ -983,7 +990,7 @@ void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_pat
 			{ "PgUp/PgDn", "Scroll" },
 			{ "Tab", "Switch Pane" },
 			{ "Click Image", "Enlarge" },
-			{ "S", "Save Result" }
+			{ "O", "Open Findings Dir" }
 		};
 		tui_footer(hints, 4, font_reg, font_bold);
 	}
@@ -992,7 +999,7 @@ void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_pat
 		static const tui_hint_t hints[] = {
 			{ "PgUp/PgDn", "Scroll" },
 			{ "Click Image", "Enlarge" },
-			{ "S", "Save Result" }
+			{ "O", "Open Findings Dir" }
 		};
 		tui_footer(hints, 3, font_reg, font_bold);
 	}

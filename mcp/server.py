@@ -22,11 +22,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = ".exe" if os.name == "nt" else ""
 ENGINE = os.environ.get("PNES_TAS_ENGINE", os.path.join(ROOT, "bin", "pnes-tas" + EXE))
 DATA = os.environ.get("PNES_TAS_DATA", os.path.join(ROOT, "mcp", "data"))
-SAVE = os.environ.get("PNES_TAS_SAVE", os.path.join(ROOT, "save"))
+SAVE = os.environ.get("PNES_TAS_SAVE", os.path.join(ROOT, "save"))  # where the game keeps its save states: bookmarks are some of them
 # The directory of a pnes-studio session, which can be closed and opened again. With it set, what a session shows is
-# kept there, and a server carries on from what the one before it left. Without it nothing is read back.
+# kept there, and a server carries on from what the one before it left. Without it nothing is read back. A session
+# writes nowhere else: pnes-studio gives its directory as SAVE too, and what is known about a ROM (DATA) is kept for
+# every session of it.
 SESSION_DIR = os.environ.get("PNES_TAS_SESSION_DIR", "")
-BOOKMARKS = os.environ.get("PNES_TAS_BOOKMARKS", SAVE)  # pnes-studio keeps a session's bookmarks with the session
 STATS_FILE = os.environ.get("PNES_TAS_STATS_FILE", os.path.join(SESSION_DIR or SAVE, "studio-stats.json"))
 LIVE_STATS_FILE = os.environ.get("PNES_TAS_LIVE_STATS", os.path.join(SESSION_DIR or SAVE, "studio-live.json"))
 ACTIVITY_FILE = os.environ.get("PNES_TAS_ACTIVITY_FILE", os.path.join(SESSION_DIR or SAVE, "studio-activity.json"))
@@ -690,8 +691,25 @@ def t_branch_delete(a):
     return "Branch %d deleted." % a["branch"]
 
 
+def out_path(given):
+    """Where a tool writes the file it was given a path for. In a pnes-studio session that is inside the session's
+    directory, which the path is relative to, and nowhere else."""
+    if not SESSION_DIR:
+        return os.path.abspath(os.path.join(ROOT, given))
+    base = os.path.normcase(os.path.abspath(SESSION_DIR))
+    path = os.path.abspath(os.path.join(SESSION_DIR, given))
+    try:
+        inside = os.path.commonpath([base, os.path.normcase(path)]) == base
+    except ValueError:  # another drive
+        inside = False
+    if not inside:
+        raise ToolError("this session writes in its own directory only: give a path relative to it (%s)" % os.path.abspath(SESSION_DIR))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    return path
+
+
 def t_export_fm2(a):
-    path = os.path.abspath(os.path.join(ROOT, a["path"]))
+    path = out_path(a["path"])
     r = S.engine.call("export", b=a.get("branch"), path=path)
     return "Wrote %d frames to %s." % (r["length"], path)
 
@@ -864,7 +882,7 @@ def t_screenshot(a):
     png = png_from_rgba(raw, r["width"], r["height"], scale)
     text = "The screen at the start of frame %d (drawn by frame %d)." % (r["of_frame"], max(r["of_frame"] - 1, 0))
     if a.get("path"):
-        out = os.path.abspath(os.path.join(ROOT, a["path"]))
+        out = out_path(a["path"])
         with open(out, "wb") as f:
             f.write(png)
         text += " Saved to %s." % out
@@ -1167,7 +1185,7 @@ def t_milestones(a):
 def t_open_gui(a):
     status = S.engine.call("status")
     branch = a.get("branch", status["branch"])
-    path = os.path.join(S.dir(), "gui-branch%d.fm2" % branch)
+    path = os.path.join(SESSION_DIR or S.dir(), "gui-branch%d.fm2" % branch)
     S.engine.call("export", b=branch, path=path)
     subprocess.Popen(gui_command() + [S.rom, "--gui", "--replay", path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, cwd=ROOT)
     return "Opened branch %d in the pnes window (movie written to %s)." % (branch, path)
@@ -1184,9 +1202,9 @@ def gui_command():
 PLAY_KEYS = """Keys: arrows = d-pad, X = A, Z = B, S = Start, A = Select.
 Space pauses. While paused the buttons you press add up as the input of the next frame (shown as Next:), '.' runs that frame, Esc clears them.
 ',' goes back a frame, Shift+',' a second (hold to repeat). Hold F to fast forward.
-F1-F10 load a save state, Shift+F1-F10 save one (kept in save/).
+F1-F10 load a save state, Shift+F1-F10 save one.
 Ctrl+R resets, Ctrl+Shift+R powers off and on: with the next frame, as part of the movie.
-B bookmarks the frame: type a note, Enter. Bookmarks are what the TAS tools pick up (bookmark_list)."""
+B bookmarks the frame: type a note, Enter. A bookmark is a save state with a title: it is what the TAS tools pick up (bookmark_list)."""
 
 
 def t_play(a):
@@ -1206,7 +1224,7 @@ def t_play(a):
         status = S.engine.call("status")
         branch = a.get("branch", status["branch"])
         frame = a.get("frame", status["frame"])
-        path = os.path.join(S.dir(), "play-branch%d.fm2" % branch)
+        path = os.path.join(SESSION_DIR or S.dir(), "play-branch%d.fm2" % branch)
         frame = min(frame, S.engine.call("export", b=branch, path=path)["length"])
         args += ["--resume", path, "--at", str(frame)]
         start = "frame %d of branch %d" % (frame, branch)
@@ -1218,30 +1236,51 @@ def t_play(a):
     return "The pnes window is open on %s, from %s. It runs on its own: play, bookmark with B, then come back here.\n%s" % (os.path.basename(rom), start, PLAY_KEYS)
 
 
-def bookmarks_path():
-    if not S.sha1:
-        raise ToolError("no ROM loaded")
-    return os.path.join(BOOKMARKS, "%s-bookmarks.jsonl" % S.sha1)
+SAVESTATE_MAX_TEXT = 4096
+
+
+def read_savestate_info(path):
+    """What a save state file of the pnes window says about itself: its frame, lag, time, ROM, title and note. None for a
+    file that is not one, or that says more than it holds: nothing in it is believed further than it can be checked."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(60)
+            if len(head) < 60 or head[:8] != b"PNESSAVE":
+                return None
+            version, frame, lag, snap_size = struct.unpack_from("<IIII", head, 8)
+            saved_at, = struct.unpack_from("<Q", head, 24)
+            title_len, note_len = struct.unpack_from("<II", head, 52)
+            if version != 3 or frame > 100000000 or not 0 < snap_size <= (64 << 20) or title_len > SAVESTATE_MAX_TEXT or note_len > SAVESTATE_MAX_TEXT:
+                return None
+            title, note = f.read(title_len), f.read(note_len)
+            if len(title) != title_len or len(note) != note_len or os.fstat(f.fileno()).st_size < 60 + title_len + note_len + snap_size + 2 * frame:
+                return None
+    except OSError:
+        return None
+
+    def text(raw):
+        return "".join(chr(c) if 0x20 <= c < 0x7F else "?" for c in raw)
+
+    return {"frame": frame, "lag": lag, "saved_at": saved_at if saved_at < (1 << 40) else 0, "rom": head[32:52].hex(), "title": text(title), "note": text(note)}
 
 
 def read_bookmarks():
-    """The lines that are bookmarks. The movie's name is made here, never taken from the file."""
+    """The bookmarks of the loaded ROM: the save states with a bookmark's name, <rom>-bm-<id>.pnessave, where the game
+    keeps its save states."""
+    if not S.sha1:
+        raise ToolError("no ROM loaded")
     try:
-        with open(bookmarks_path()) as f:
-            lines = f.readlines()
+        names = os.listdir(SAVE)
     except OSError:
         return []
     marks = []
-    for line in lines:
-        try:
-            m = json.loads(line)
-            mark = {"id": int(m["id"]), "frame": int(m["frame"]), "lag": int(m.get("lag", 0)),
-                    "time": str(m.get("time", "")), "text": str(m.get("text", "")), "note": str(m.get("note", ""))}
-        except (ValueError, TypeError, KeyError):
-            continue
-        mark["fm2"] = "%s-bm-%d.fm2" % (S.sha1, mark["id"])
-        marks.append(mark)
-    return marks
+    for name in names:
+        m = re.fullmatch(re.escape(S.sha1) + r"-bm-([1-9][0-9]{0,5})\.pnessave", name)
+        info = read_savestate_info(os.path.join(SAVE, name)) if m else None
+        if info and info["rom"] == S.sha1:
+            marks.append({"id": int(m.group(1)), "frame": info["frame"], "lag": info["lag"], "text": info["title"], "note": info["note"], "file": name,
+                          "time": time.strftime("%Y-%m-%d %H:%M", time.localtime(info["saved_at"]))})
+    return sorted(marks, key=lambda mark: mark["id"])
 
 
 def fmt_bookmark_text(m):
@@ -1271,7 +1310,8 @@ def t_bookmark_import(a):
     lines = []
     for m in marks:
         try:
-            r = S.engine.call("branch_import", path=os.path.join(BOOKMARKS, m["fm2"]))
+            # A save state is the movie that leads to it.
+            r = S.engine.call("branch_import", path=os.path.join(SAVE, m["file"]))
         except ToolError as e:
             lines.append("#%d: not imported: %s" % (m["id"], e))
             continue
@@ -1290,20 +1330,11 @@ def t_bookmark_delete(a):
             raise ToolError("no bookmark #%d" % a["id"])
     else:
         raise ToolError("give an id, or all")
-    path = bookmarks_path()
-    try:
-        with open(path + ".tmp", "w") as f:
-            for m in marks:
-                if m not in gone:
-                    f.write(json.dumps(m) + "\n")
-        os.replace(path + ".tmp", path)
-    except OSError as e:
-        raise ToolError("unable to rewrite the bookmarks (is the window writing one?): %s" % e)
     for m in gone:
         try:
-            os.remove(os.path.join(BOOKMARKS, m["fm2"]))
-        except OSError:
-            pass
+            os.remove(os.path.join(SAVE, m["file"]))
+        except OSError as e:
+            raise ToolError("unable to delete bookmark #%d: %s" % (m["id"], e))
     return "Deleted %d bookmark%s." % (len(gone), "" if len(gone) == 1 else "s")
 
 
@@ -1363,6 +1394,52 @@ def capture_png_to_file(dst_path, branch=None, frame=None, scale=2):
                 pass
 
 
+def write_report():
+    """The session as a text to read, in its directory: the findings once there are any, and what was posted to the
+    Activity tab. Written again whenever either changes, so that it is there however the session ends."""
+    if not SESSION_DIR:
+        return
+
+    def rel(path):
+        return os.path.relpath(path, SESSION_DIR).replace("\\", "/") if path and os.path.exists(path) else ""
+
+    found = read_json(FINDINGS_FILE)
+    rom = os.path.basename(S.rom) if S.rom else str(found.get("rom") or "")
+    lines = ["# %s: %s" % (os.path.basename(os.path.abspath(SESSION_DIR)), rom or "NES ROM"), ""]
+    if found:
+        items = [f for f in found.get("findings") or [] if isinstance(f, dict)]
+        lines += ["Completed %s." % found.get("time", ""), "", "## Summary", "", str(found.get("summary", "")), ""]
+        if items:
+            lines += ["## Findings (%d)" % len(items), ""]
+        for i, f in enumerate(items):
+            lines += ["### %d. [%s] %s" % (i + 1, f.get("type", ""), f.get("title", "")), ""]
+            for label, key in (("Start frame", "start_frame"), ("Hit frame", "hit_frame")):
+                if isinstance(f.get(key), int) and f[key] >= 0:
+                    lines.append("- **%s:** %d" % (label, f[key]))
+            if f.get("frames_saved"):
+                lines.append("- **Frames saved:** %s" % f["frames_saved"])
+            lines.append("- **Interpreter verified:** %s" % ("yes" if f.get("verified", True) else "no"))
+            for label, key in (("Movie", "fm2"), ("Screenshot", "screenshot")):
+                if rel(f.get(key)):
+                    lines.append("- **%s:** `%s`" % (label, rel(f[key])))
+            lines += ["", str(f.get("description", "")), ""]
+    else:
+        lines += ["No findings reported yet: this is the activity so far.", ""]
+    if S.activity:
+        lines += ["## Activity (%d)" % len(S.activity), ""]
+        for e in S.activity:
+            shot = rel(e.get("screenshot"))
+            lines.append("- `[%s]` **%s** (f%s): %s%s" % (e.get("time", ""), e.get("kind", ""), e.get("frame", 0), e.get("message", ""), " (`%s`)" % shot if shot else ""))
+        lines.append("")
+    try:
+        path = os.path.join(SESSION_DIR, "report.md")
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            f.write("\n".join(lines))
+        os.replace(path + ".tmp", path)
+    except OSError:
+        pass
+
+
 def t_report_progress(a):
     kind = a["kind"]
     if kind not in PROGRESS_KINDS:
@@ -1393,6 +1470,7 @@ def t_report_progress(a):
         "updated_at": time.time(),
         "items": S.activity,
     })
+    write_report()
     return "Progress logged (#%d%s)." % (idx, ", screenshot saved" if shot_path else "")
 
 
@@ -1475,7 +1553,8 @@ def t_report_findings(a):
         "summary": summary,
         "findings": items,
     })
-    return "Final findings recorded (%d item%s). The user can now review, play back, and save them in the Activity tab." % (
+    write_report()
+    return "Final findings recorded (%d item%s). The user can review and play them back in the Activity tab; they are kept with the session." % (
         len(items), "" if len(items) == 1 else "s")
 
 
@@ -1635,7 +1714,11 @@ TOOLS = [
     ("label_list", "List this ROM's labels.", {}, [], t_label_list),
     ("note_add", "Add a line to this ROM's logbook (kept on disk): findings, dead ends, ideas.", {"text": STR("The note"), "frame": INT("Frame it is about")}, ["text"], t_note_add),
     ("note_list", "Read the logbook.", {"n": INT("Latest n (default 50)"), "contains": STR("Only notes containing this")}, [], t_note_list),
-    ("report_progress", "Post a short one-line progress update to the user's Activity tab so the run is not a black box. Use reasonably at meaningful milestones (not on every tool call). Captures a screenshot of the current NES frame automatically when screenshot=true (default).",
+    ("report_progress", "Post a short one-line update to the user's Activity tab. That tab is where they follow the run: the chat scrolls past, and what is not posted "
+                        "here they do not see. Post one whenever there is something that would be worth a sentence to them: what you are about to try and why, what a "
+                        "search or a measurement showed (also when it showed nothing), a fact about the game you pinned down, an idea you dropped, a change of plan. "
+                        "While you are working that is one every few tool calls: not one for every call, and not only at the big milestones. "
+                        "Captures a screenshot of the current NES frame automatically when screenshot=true (default).",
      {"kind": STR("One of: research, searching, progress, dead_end, verifying"),
       "message": STR("Single-line plain-English update (never mention internal branch numbers or MCP tool names)"),
       "branch": INT("Optional branch to capture the screenshot from (default: selected)"),
@@ -1775,7 +1858,11 @@ def handle(msg):
         return {"protocolVersion": (msg.get("params") or {}).get("protocolVersion", "2024-11-05"),
                 "capabilities": {"tools": {}}, "serverInfo": {"name": "pnes-tas", "version": "1.0"},
                 "instructions": "TAS tooling for the pnes NES emulator. load a ROM and movie first. Interactive tools are exact (interpreter); "
-                                "searches run on the JIT and their results are confirmed on the interpreter."}
+                                "searches run on the JIT and their results are confirmed on the interpreter." + (
+                                    " This is a pnes-studio session, and everything it writes goes in its directory, %s: a path given to a tool that "
+                                    "writes a file is relative to it, and files of your own go there too. Nothing of the session is written anywhere "
+                                    "else. The user follows the run in the Activity tab: post to it with report_progress as you go." % os.path.abspath(SESSION_DIR)
+                                    if SESSION_DIR else "")}
     if method == "ping":
         return {}
     if method == "tools/list":

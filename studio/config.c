@@ -113,6 +113,22 @@ void config_load(studio_config_t *cfg)
 	fclose(fp);
 }
 
+void config_dir(const studio_config_t *cfg, char *out, size_t out_size)
+{
+	snprintf(out, out_size, "%s", cfg->config_path);
+	char *sep = strrchr(out, '/');
+	char *bsep = strrchr(out, '\\');
+	if(bsep && (!sep || (bsep > sep))) sep = bsep;
+	if(sep && (sep > out))
+	{
+		*sep = 0;
+	}
+	else
+	{
+		snprintf(out, out_size, ".");
+	}
+}
+
 bool config_save(const studio_config_t *cfg)
 {
 	if(!cfg || !cfg->config_path[0])
@@ -120,15 +136,8 @@ bool config_save(const studio_config_t *cfg)
 		return false;
 	}
 	char dir[1024];
-	snprintf(dir, sizeof(dir), "%s", cfg->config_path);
-	char *sep = strrchr(dir, '/');
-	char *bsep = strrchr(dir, '\\');
-	if(bsep && (!sep || (bsep > sep))) sep = bsep;
-	if(sep && (sep > dir))
-	{
-		*sep = 0;
-		plat_mkdir_p(dir);
-	}
+	config_dir(cfg, dir, sizeof(dir));
+	plat_mkdir_p(dir);
 
 	char buf[3072];
 	const int n = snprintf(buf, sizeof(buf),
