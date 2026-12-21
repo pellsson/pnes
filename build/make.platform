@@ -19,7 +19,7 @@ endef
 	RM=erase
 	MKDIR=mkdir
 	PYTHON=python
-	AS=..\\build\\tools\\yasm-1.3.0-win64.exe
+	AS=nasm
 	AR=lib.exe
 	# Tool-flags
 	RMFLAGS=/F /Q
@@ -27,7 +27,7 @@ endef
 	ARFLAGS=/NOLOGO
 	AROUT=/OUT:
 	# Compiler flags
-	AFLAGS=-p nasm -f win64 -m amd64
+	AFLAGS=-f win64
 	DFLAG=/D
 	GENDEPS=
 	COUT=/Fo
@@ -62,7 +62,7 @@ endef
 	MKDIR=mkdir
 	PYTHON=python
 	AR=ar
-	AS=yasm
+	AS=nasm
 	# Tool-flags
 	RMFLAGS=-rf
 	MKDIRFLAGS=-p
@@ -71,7 +71,7 @@ endef
 	# Compiler flags
 	CWARNFLAGS+=-Wall -Wextra
 	DFLAG=-D
-	AFLAGS=-DPNES_LNX -p nasm -f elf64 -m amd64
+	AFLAGS=-DPNES_LNX -f elf64
 	GENDEPS=-MD -MF $(OBJDIR)/$(notdir $<).d
 	COUT=-o
 	OBJEXT=.o

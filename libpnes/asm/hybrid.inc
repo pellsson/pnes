@@ -37,7 +37,7 @@ struc enum
 	.value resd 1
 endstruc
 
-struc ptr
+struc ptr_t
     .value resq 1
 endstruc
 
@@ -55,8 +55,8 @@ endstruc
 
 %define mirroring_t enum
 
-%define read_cb  ptr
-%define write_cb ptr
+%define read_cb  ptr_t
+%define write_cb ptr_t
 
 %define PNES_CONST_DEF(name, v) name equ v
 %define PNES_FLAG_DEF(name, v)  name equ v
@@ -66,8 +66,8 @@ endstruc
 
 %define PNES_STRUCT_V(type, name)       PNES_STRUCT_V_N(type, name, 1)
 %define PNES_STRUCT_V_N(type, name, N)  . %+ name resb (type %+ _size * N)
-%define PNES_STRUCT_P(type, name)       PNES_STRUCT_V(ptr, name)
-%define PNES_STRUCT_P_N(type, name, N)  PNES_STRUCT_V_N(ptr, name, N)
+%define PNES_STRUCT_P(type, name)       PNES_STRUCT_V(ptr_t, name)
+%define PNES_STRUCT_P_N(type, name, N)  PNES_STRUCT_V_N(ptr_t, name, N)
 
 %ifdef PNES_X64
     %define PNES_STRUCT_V_X64(type, name)       PNES_STRUCT_V(type, name)
