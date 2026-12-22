@@ -3353,9 +3353,30 @@ int main(int argc, const char *argv[])
 	activity_view_init(&app.activity, app.sessions_root);
 	goto_sessions(&app);
 
-	SetConfigFlags(FLAG_WINDOW_RESIZABLE);
+	// On a scaled display the window and everything drawn in it grow by the scale, and the layout keeps its units.
+	SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_WINDOW_HIGHDPI);
 	InitWindow(1280, 800, "pnes-studio");
-	SetWindowMinSize(900, 600);
+	{
+		// Window sizes are in physical pixels. A scaled window can be larger than its monitor.
+		const float dpi = GetWindowScaleDPI().x;
+		const int monitor = GetCurrentMonitor();
+		const int max_w = (GetMonitorWidth(monitor) * 9) / 10;
+		const int max_h = (GetMonitorHeight(monitor) * 9) / 10;
+		const int min_w = (int)(900.0f * dpi);
+		const int min_h = (int)(600.0f * dpi);
+		if((max_w > 0) && (max_h > 0))
+		{
+			SetWindowMinSize((min_w < max_w) ? min_w : max_w, (min_h < max_h) ? min_h : max_h);
+			if((GetRenderWidth() > max_w) || (GetRenderHeight() > max_h))
+			{
+				SetWindowSize((GetRenderWidth() < max_w) ? GetRenderWidth() : max_w, (GetRenderHeight() < max_h) ? GetRenderHeight() : max_h);
+			}
+		}
+		else
+		{
+			SetWindowMinSize(min_w, min_h);
+		}
+	}
 	SetTargetFPS(60);
 	SetExitKey(KEY_NULL);
 
@@ -3376,7 +3397,7 @@ int main(int argc, const char *argv[])
 #endif
 
 	crt_intro_t crt;
-	crt_intro_init(&crt, GetScreenWidth(), GetScreenHeight());
+	crt_intro_init(&crt, GetRenderWidth(), GetRenderHeight());
 
 	while(!WindowShouldClose())
 	{

@@ -14,6 +14,8 @@ typedef struct term_renderer
 	Font font_bold;
 	bool custom_fonts;
 	float font_size;
+	// Physical pixels per unit of the layout: above 1 on a scaled display (FLAG_WINDOW_HIGHDPI).
+	float px_scale;
 	float cell_w;
 	float cell_h;
 

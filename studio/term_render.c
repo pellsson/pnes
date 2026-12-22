@@ -47,6 +47,13 @@ void term_renderer_init(term_renderer_t *tr, const char *assets_dir, float font_
 {
 	memset(tr, 0, sizeof(*tr));
 	tr->font_size = font_size;
+	tr->px_scale = IsWindowState(FLAG_WINDOW_HIGHDPI) ? GetWindowScaleDPI().x : 1.0f;
+	if(tr->px_scale < 1.0f)
+	{
+		tr->px_scale = 1.0f;
+	}
+	// The glyphs are baked at the size they have on the display, and drawn at the size of the layout.
+	const int bake_size = (int)((font_size * tr->px_scale) + 0.5f);
 
 	int codepoints[1024];
 	const int ncp = build_codepoints(codepoints, 1024);
@@ -57,11 +64,11 @@ void term_renderer_init(term_renderer_t *tr, const char *assets_dir, float font_
 
 	if(plat_file_exists(reg_path))
 	{
-		tr->font_reg = LoadFontEx(reg_path, (int)font_size, codepoints, ncp);
+		tr->font_reg = LoadFontEx(reg_path, bake_size, codepoints, ncp);
 		SetTextureFilter(tr->font_reg.texture, TEXTURE_FILTER_BILINEAR);
 		if(plat_file_exists(bold_path))
 		{
-			tr->font_bold = LoadFontEx(bold_path, (int)font_size, codepoints, ncp);
+			tr->font_bold = LoadFontEx(bold_path, bake_size, codepoints, ncp);
 			SetTextureFilter(tr->font_bold.texture, TEXTURE_FILTER_BILINEAR);
 		}
 		else
@@ -78,8 +85,9 @@ void term_renderer_init(term_renderer_t *tr, const char *assets_dir, float font_
 	}
 
 	const Vector2 m = MeasureTextEx(tr->font_reg, "M", tr->font_size, 0.0f);
-	tr->cell_w = (m.x >= 4.0f) ? (float)((int)(m.x + 0.5f)) : (font_size * 0.6f);
-	tr->cell_h = (float)((int)(font_size * 1.25f + 0.5f));
+	// A cell is a whole number of physical pixels, so that the cells of a row meet without seams.
+	tr->cell_w = (m.x >= 4.0f) ? ((float)((int)((m.x * tr->px_scale) + 0.5f)) / tr->px_scale) : (font_size * 0.6f);
+	tr->cell_h = (float)((int)((font_size * 1.25f * tr->px_scale) + 0.5f)) / tr->px_scale;
 }
 
 void term_renderer_free(term_renderer_t *tr)
@@ -556,8 +564,8 @@ void term_renderer_draw(const term_renderer_t *tr, const term_state_t *t, Rectan
 
 	BeginScissorMode((int)rect.x, (int)rect.y, (int)rect.width, (int)rect.height);
 
-	const float ox = rect.x + TERM_PAD_X;
-	const float oy = rect.y + TERM_PAD_Y;
+	const float ox = (float)((int)(((rect.x + TERM_PAD_X) * tr->px_scale) + 0.5f)) / tr->px_scale;
+	const float oy = (float)((int)(((rect.y + TERM_PAD_Y) * tr->px_scale) + 0.5f)) / tr->px_scale;
 
 	for(int r = 0; r < t->rows; ++r)
 	{
@@ -603,7 +611,7 @@ void term_renderer_draw(const term_renderer_t *tr, const term_state_t *t, Rectan
 
 			if(sel || (bg_u != TERM_DEFAULT_BG))
 			{
-				DrawRectangle((int)px, (int)py, (int)(tr->cell_w + 0.5f), (int)(tr->cell_h + 0.5f), bg);
+				DrawRectangleRec((Rectangle){ px, py, tr->cell_w, tr->cell_h }, bg);
 			}
 
 			const u32 cp = cell->cp;

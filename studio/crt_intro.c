@@ -202,8 +202,9 @@ bool crt_intro_begin(crt_intro_t *c)
 		return false;
 	}
 
-	const int sw = GetScreenWidth();
-	const int sh = GetScreenHeight();
+	// The texture has the pixels of the display, which on a scaled one are more than the layout has.
+	const int sw = GetRenderWidth();
+	const int sh = GetRenderHeight();
 	if((sw <= 0) || (sh <= 0))
 	{
 		return false;
@@ -219,14 +220,17 @@ bool crt_intro_begin(crt_intro_t *c)
 
 	c->cur_time = elapsed;
 	BeginTextureMode(c->rt);
+	// A texture is drawn to without the scale of the display. A camera that changes nothing brings it back.
+	BeginMode2D((Camera2D){ { 0.0f, 0.0f }, { 0.0f, 0.0f }, 0.0f, 1.0f });
 	return true;
 }
 
 void crt_intro_end(crt_intro_t *c)
 {
+	EndMode2D();
 	EndTextureMode();
 
-	const float res[2] = { (float)c->rt_w, (float)c->rt_h };
+	const float res[2] = { (float)GetScreenWidth(), (float)GetScreenHeight() };
 	if(c->loc_time >= 0)
 	{
 		SetShaderValue(c->shader, c->loc_time, &c->cur_time, SHADER_UNIFORM_FLOAT);
@@ -241,7 +245,7 @@ void crt_intro_end(crt_intro_t *c)
 	BeginDrawing();
 	ClearBackground(BLACK);
 	BeginShaderMode(c->shader);
-	DrawTextureRec(c->rt.texture, src, (Vector2){ 0.0f, 0.0f }, WHITE);
+	DrawTexturePro(c->rt.texture, src, (Rectangle){ 0.0f, 0.0f, res[0], res[1] }, (Vector2){ 0.0f, 0.0f }, 0.0f, WHITE);
 	EndShaderMode();
 	EndDrawing();
 }
