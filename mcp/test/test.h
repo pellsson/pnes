@@ -19,7 +19,7 @@ extern u32 g_failed;
 	} while(0)
 
 #define ROM "smb.nes"
-#define REAL_MOVIE "happylee-smbwarpless.fm2"
+#define REAL_MOVIE "test/happylee-smbwarpless.fm2"
 
 void test_expr(void);
 

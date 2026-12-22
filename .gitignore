@@ -18,3 +18,13 @@ GEMINI.md
 __pycache__/
 save/
 results/
+/zelda2-research.md
+mcp/data/
+/hot.asm
+/hot_counts.txt
+/out.txt
+/screenshot*.png
+dont_commit/
+/smb.asm
+/*.fm2
+/*.bk2

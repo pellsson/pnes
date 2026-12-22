@@ -409,7 +409,7 @@ static int test_snapshot(void)
 static int test_replay(void)
 {
 	const char *rom_path = "smb.nes";
-	const char *fm2_path = "happylee-smbwarpless.fm2";
+	const char *fm2_path = "test/happylee-smbwarpless.fm2";
 	const int frames = 400;
 
 	printf("\n=== Replay test ===\n");
@@ -678,7 +678,7 @@ static int lag_diag(bool jit, int frames, u32 lo, u32 hi)
 {
 	lagdiag_t d = { 0, lo, hi };
 	if(!pnes_load_rom("smb.nes")) return 1;
-	pnes_recording_t *rec = pnes_recording_load("happylee-smbwarpless.fm2");
+	pnes_recording_t *rec = pnes_recording_load("test/happylee-smbwarpless.fm2");
 	if(!rec) return 1;
 	rec->repeat = true;
 	if(!pnes_play_recording(rec)) return 1;

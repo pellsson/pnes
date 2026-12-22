@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.join(ROOT, "mcp"))
 import server  # noqa: E402
 
 ROM = "smb.nes"
-MOVIE = "happylee-smbwarpless.fm2"
+MOVIE = "test/happylee-smbwarpless.fm2"
 EXE = ".exe" if os.name == "nt" else ""
 checks = 0
 failed = 0
@@ -1174,7 +1174,7 @@ def test_bookmarks(data, tmp):
 
 def main():
     if not os.path.exists(os.path.join(ROOT, ROM)) or not os.path.exists(os.path.join(ROOT, MOVIE)):
-        print("SKIPPED: %s and %s are needed in the repo root." % (ROM, MOVIE))
+        print("SKIPPED: %s (in the repo root) and %s are needed." % (ROM, MOVIE))
         return 0
     tmp = tempfile.mkdtemp(prefix="pnes-mcp-test-")
     try:

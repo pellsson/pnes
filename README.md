@@ -8,7 +8,7 @@ The project is split into three components:
 - **`pnesemu/`** — Standalone CLI and Raylib frontend (`bin/pnes`) for interactive play, movie playback, side-by-side movie diffing, and multi-core headless benchmarking.
 - **`studio/` and `mcp/`** — Desktop frontend (`bin/pnes-studio`), native TAS search engine (`bin/pnes-tas`), and zero-dependency Python MCP server (`mcp/server.py`) for driving searches and movie edits from an LLM CLI.
 
-Accuracy is targeted to game execution and FCEUX/BizHawk movie sync. Audio (APU) is not emulated, and mid-frame PPU rendering state is not simulated (see [KNOWNISSUES.md](KNOWNISSUES.md)).
+Accuracy is targeted to game execution and FCEUX/BizHawk movie sync. Audio (APU) is not emulated, and mid-frame PPU rendering state is not simulated.
 
 ---
 
@@ -255,4 +255,4 @@ Supported iNES mappers (sub-mapper 0 only):
 
 - **Replay formats:** FCEUX `.fm2` (`recording_fm2.c`), BizHawk `.bk2` (`recording_bk2.c`), and native `.pnessave` save states/bookmarks (`savestate.c`, which store snapshot + full input/command log for rebuild and rewind).
 - **FCEUX quirk mode (`pnes_set_fceux_quirks`):** Enabled automatically when loading `.fm2` movies; matches FCEUX's 2-frame power-on/reset NMI suppression, 512-cycle OAM DMA stall, odd-frame dot skipping, NMI timing, controller open-bus (`$40`/`$41`), and `$2004` bus-value read behavior.
-- **Known limitations:** No APU/audio emulation; mid-frame `$2007`/`$2002` reads that depend on dot-by-dot rendering state (`RefreshAddr`) are not emulated (see [KNOWNISSUES.md](KNOWNISSUES.md)).
+- **Known limitations:** No APU/audio emulation; mid-frame `$2007`/`$2002` reads that depend on dot-by-dot rendering state (`RefreshAddr`) are not emulated.
