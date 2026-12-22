@@ -10,7 +10,7 @@
 // The engines do not leave bit-identical states: keyframes only come from the interpreter.
 
 #define TAS_KEYFRAME_INTERVAL	128
-#define TAS_MAX_BRANCHES		64
+#define TAS_MAX_BRANCHES		256
 
 #define TAS_CMD_RESET	0x01
 #define TAS_CMD_POWER	0x02
@@ -22,9 +22,11 @@ typedef enum tas_engine
 }
 tas_engine_t;
 
+// A keyframe is never written to once it is made: branches that have the same past share it.
 typedef struct tas_keyframe
 {
 	pnes_snapshot_t *snap;
+	u32 *refs;
 	u32 lag;
 }
 tas_keyframe_t;

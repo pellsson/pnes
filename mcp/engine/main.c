@@ -373,6 +373,54 @@ static void on_end_of_frame(pnes_state_t *inst, void *context)
 	}
 }
 
+// A state with a name: the console as it was, pokes included, and where in which branch that was. It is not
+// something a branch produces, so it is only ever gone back to, never looked up.
+#define STATE_MAX	64
+#define STATE_NAME	48
+
+typedef struct saved_state
+{
+	bool used;
+	bool exact;
+	char name[STATE_NAME];
+	pnes_snapshot_t *snap;
+	int branch;
+	u32 frame;
+	u32 lag;
+}
+saved_state_t;
+
+static saved_state_t g_states[STATE_MAX];
+
+static void state_drop(saved_state_t *s)
+{
+	free(s->snap);
+	memset(s, 0, sizeof(*s));
+}
+
+static void states_forget(int branch) // -1: all
+{
+	for(u32 i = 0; i < STATE_MAX; ++i)
+	{
+		if(g_states[i].used && ((branch < 0) || (branch == g_states[i].branch)))
+		{
+			state_drop(&g_states[i]);
+		}
+	}
+}
+
+static saved_state_t *state_find(const char *name)
+{
+	for(u32 i = 0; name && (i < STATE_MAX); ++i)
+	{
+		if(g_states[i].used && (0 == strcmp(g_states[i].name, name)))
+		{
+			return &g_states[i];
+		}
+	}
+	return NULL;
+}
+
 static bool cmd_load(void)
 {
 	const char *rom = arg("rom");
@@ -391,6 +439,7 @@ static bool cmd_load(void)
 	search_pool_stop();
 	g.have_search = false;
 	beam_forget(-1);
+	states_forget(-1);
 	pnes_debug_watch_clear();
 	if(g.t.loaded)
 	{
@@ -526,26 +575,36 @@ static bool cmd_until(void)
 
 	if(expr_text)
 	{
-		static expr_t e;
-		bool found = false;
+		static expr_t e, f;
+		const char *fail_text = arg("fail");
+		bool found = false, failed = false;
 		s64 frames = 0;
 
-		if(!parse_arg_expr(&e, "expr", expr_text))
+		if(!parse_arg_expr(&e, "expr", expr_text) || (fail_text && !parse_arg_expr(&f, "fail", fail_text)))
 		{
 			return false;
 		}
 		expr_compile(&e);
+		if(fail_text)
+		{
+			expr_compile(&f);
+		}
 		finish_frame();
-		for(; (frames < limit) && !found; ++frames)
+		for(; (frames < limit) && !found && !failed; ++frames)
 		{
 			expr_ctx_t ctx;
 			pnes_snapshot_save(g.scratch);
 			tas_run_frame(&g.t, fast ? tas_engine_jit : tas_engine_emu);
 			tas_expr_ctx(&g.t, &ctx, g.scratch);
 			found = (0 != expr_run(&e, &ctx));
+			failed = !found && fail_text && (0 != expr_run(&f, &ctx));
 		}
 		expr_free(&e);
-		jb("{\"ok\":true,\"found\":%s,\"frames_run\":%lld", found ? "true" : "false", (long long)frames);
+		if(fail_text)
+		{
+			expr_free(&f);
+		}
+		jb("{\"ok\":true,\"found\":%s,\"failed\":%s,\"frames_run\":%lld", found ? "true" : "false", failed ? "true" : "false", (long long)frames);
 		jb_where();
 		return true;
 	}
@@ -961,7 +1020,65 @@ static bool cmd_branch_delete(void)
 		g.have_search = false;
 	}
 	beam_forget((int)b);
+	states_forget((int)b);
 	jb("{\"ok\":true");
+	jb_where();
+	return true;
+}
+
+// Frames of one branch written over those of another (or of itself): both controllers and the commands.
+static bool cmd_branch_copy(void)
+{
+	s64 from, b, src, n, frame, truncate;
+
+	if(!need_loaded() || !branch_arg("from", 0, &from) || !branch_arg("b", g.t.cur, &b) || !num("src", 0, 0, max_frame(), &src)
+		|| !num("n", -1, -1, max_frame(), &n) || !num("frame", -1, 0, max_frame(), &frame) || !num("truncate", 0, 0, 1, &truncate))
+	{
+		return false;
+	}
+	if(0 == b)
+	{
+		return fail("branch 0 is the movie as loaded and cannot be edited: make a branch first");
+	}
+	if(frame < 0)
+	{
+		return fail("frame is required");
+	}
+	const u32 have = g.t.br[from].num_frames;
+	if(n < 0)
+	{
+		n = (src < (s64)have) ? ((s64)have - src) : 0;
+	}
+	if((frame + n) > max_frame())
+	{
+		return fail("the branch would get too long");
+	}
+
+	const u32 before = g.t.br[b].num_frames;
+	u8 *buf = malloc(n ? (size_t)n : 1);
+	if(!buf)
+	{
+		return fail("out of memory");
+	}
+	for(int what = 0; n && (what < 3); ++what)
+	{
+		for(s64 i = 0; i < n; ++i)
+		{
+			buf[i] = tas_branch_get(&g.t, (int)from, (u32)(src + i), what);
+		}
+		if(!tas_branch_set_many(&g.t, (int)b, (u32)frame, what, buf, (u32)n))
+		{
+			free(buf);
+			return fail("unable to set the frames from %u", (u32)frame);
+		}
+	}
+	free(buf);
+	if(truncate && ((s64)g.t.br[b].num_frames > (frame + n)))
+	{
+		tas_branch_splice(&g.t, (int)b, (u32)(frame + n), g.t.br[b].num_frames - (u32)(frame + n), 0);
+	}
+	beam_forget((int)b);
+	jb("{\"ok\":true,\"copied\":%lld,\"before\":%u,\"length\":%u", (long long)n, before, g.t.br[b].num_frames);
 	jb_where();
 	return true;
 }
@@ -1005,12 +1122,16 @@ static bool cmd_series(void)
 {
 	static expr_t e[SERIES_MAX_EXPRS];
 	u32 cnt = 0;
-	s64 from, to, step, fast;
+	s64 from, to, step, fast, live;
 
 	if(!need_loaded() || !num("from", g.t.frame, 0, max_frame(), &from) || !num("to", -1, 0, max_frame(), &to)
-		|| !num("step", 1, 1, 1000000, &step) || !num("fast", 0, 0, 1, &fast))
+		|| !num("step", 1, 1, 1000000, &step) || !num("fast", 0, 0, 1, &fast) || !num("live", 0, 0, 1, &live))
 	{
 		return false;
+	}
+	if(live && (g.t.mid || (from != (s64)g.t.frame)))
+	{
+		return fail("live starts at the current frame, at a frame boundary");
 	}
 	if(to < from)
 	{
@@ -1043,7 +1164,22 @@ static bool cmd_series(void)
 		return fail("out of memory");
 	}
 
-	tas_seek(&g.t, (u32)(from ? (from - 1) : 0), tas_engine_emu);
+	// Live: from the console as it is, pokes included, and back to it afterwards.
+	static pnes_snapshot_t *keep;
+	const u32 keep_lag = pnes->lag_frames;
+	const bool keep_pure = g.t.pure;
+	if(live)
+	{
+		if(!keep && (NULL == (keep = pnes_snapshot_create())))
+		{
+			return fail("out of memory");
+		}
+		pnes_snapshot_save(keep);
+	}
+	else
+	{
+		tas_seek(&g.t, (u32)(from ? (from - 1) : 0), tas_engine_emu);
+	}
 	pnes_snapshot_save(g.scratch);
 	size_t p = 0;
 	for(s64 f = from; f <= to; f += step, ++p)
@@ -1063,7 +1199,18 @@ static bool cmd_series(void)
 			values[(p * cnt) + i] = expr_eval(e + i, &ctx);
 		}
 	}
-	pos_restore(pos);
+	if(live)
+	{
+		pnes_snapshot_load(keep);
+		pnes->lag_frames = keep_lag;
+		g.t.frame = (u32)from;
+		g.t.mid = false;
+		g.t.pure = keep_pure;
+	}
+	else
+	{
+		pos_restore(pos);
+	}
 
 	jb("{\"ok\":true,\"from\":%lld,\"step\":%lld,\"points\":%zu,\"values\":[", (long long)from, (long long)step, points);
 	for(u32 i = 0; i < cnt; ++i)
@@ -1077,6 +1224,173 @@ static bool cmd_series(void)
 	}
 	jb("]");
 	jb_where();
+	return true;
+}
+
+// Expressions on the console as it is. prev() is the state itself.
+static bool cmd_eval(void)
+{
+	static expr_t e;
+	expr_ctx_t ctx;
+	u32 cnt = 0;
+
+	if(!need_loaded())
+	{
+		return false;
+	}
+	tas_expr_ctx(&g.t, &ctx, NULL);
+	jb("{\"ok\":true,\"values\":[");
+	for(; (cnt < SERIES_MAX_EXPRS) && arg_i("expr", cnt); ++cnt)
+	{
+		if(!parse_arg_expr(&e, "expr", arg_i("expr", cnt)))
+		{
+			return false;
+		}
+		jb("%s%lld", cnt ? "," : "", (long long)expr_eval(&e, &ctx));
+	}
+	if(0 == cnt)
+	{
+		return fail("expr0 is required");
+	}
+	jb("]");
+	jb_where();
+	return true;
+}
+
+static bool state_name_ok(const char *name)
+{
+	const size_t len = name ? strlen(name) : 0;
+	if((0 == len) || (len >= STATE_NAME))
+	{
+		return false;
+	}
+	for(size_t i = 0; i < len; ++i)
+	{
+		const char c = name[i];
+		if(!(((c >= 'a') && (c <= 'z')) || ((c >= 'A') && (c <= 'Z')) || ((c >= '0') && (c <= '9')) || ('_' == c) || ('-' == c) || ('.' == c)))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool cmd_state_save(void)
+{
+	const char *name = arg("name");
+	saved_state_t *s;
+
+	if(!need_loaded())
+	{
+		return false;
+	}
+	if(!state_name_ok(name))
+	{
+		return fail("name is required: up to %d letters, digits, _ - .", STATE_NAME - 1);
+	}
+	if(g.t.mid)
+	{
+		return fail("mid-frame: finish the frame first (run_frame)");
+	}
+	s = state_find(name);
+	for(u32 i = 0; !s && (i < STATE_MAX); ++i)
+	{
+		if(!g_states[i].used)
+		{
+			s = &g_states[i];
+		}
+	}
+	if(!s)
+	{
+		return fail("all %d states are in use: delete one", STATE_MAX);
+	}
+	if(!s->snap && (NULL == (s->snap = pnes_snapshot_create())))
+	{
+		return fail("out of memory");
+	}
+	pnes_snapshot_save(s->snap);
+	snprintf(s->name, sizeof(s->name), "%s", name);
+	s->used = true;
+	s->exact = g.t.pure;
+	s->branch = g.t.cur;
+	s->frame = g.t.frame;
+	s->lag = pnes->lag_frames;
+	jb("{\"ok\":true,\"exact\":%s", s->exact ? "true" : "false");
+	jb_where();
+	return true;
+}
+
+static bool cmd_state_load(void)
+{
+	saved_state_t *s = state_find(arg("name"));
+
+	if(!need_loaded())
+	{
+		return false;
+	}
+	if(!s)
+	{
+		return fail("no such state");
+	}
+	if((g.t.cur != s->branch) && !tas_branch_select(&g.t, s->branch))
+	{
+		return fail("the branch of the state is gone");
+	}
+	if(!pnes_snapshot_load(s->snap))
+	{
+		return fail("unable to load the state");
+	}
+	pnes->lag_frames = s->lag;
+	g.t.frame = s->frame;
+	g.t.mid = false;
+	g.t.pure = false;
+	jb("{\"ok\":true,\"exact\":%s", s->exact ? "true" : "false");
+	jb_where();
+	return true;
+}
+
+static bool cmd_state_list(void)
+{
+	bool first = true;
+	jb("{\"ok\":true,\"states\":[");
+	for(u32 i = 0; i < STATE_MAX; ++i)
+	{
+		const saved_state_t *s = &g_states[i];
+		if(!s->used)
+		{
+			continue;
+		}
+		jb("%s{\"name\":", first ? "" : ",");
+		jb_str(s->name);
+		jb(",\"branch\":%d,\"frame\":%u,\"exact\":%s}", s->branch, s->frame, s->exact ? "true" : "false");
+		first = false;
+	}
+	jb("]");
+	return true;
+}
+
+static bool cmd_state_delete(void)
+{
+	s64 all;
+	saved_state_t *s = state_find(arg("name"));
+
+	if(!num("all", 0, 0, 1, &all))
+	{
+		return false;
+	}
+	if(all)
+	{
+		states_forget(-1);
+	}
+	else if(s)
+	{
+		state_drop(s);
+	}
+	else
+	{
+		return fail("no such state");
+	}
+	jb("{\"ok\":true");
 	return true;
 }
 
@@ -1734,8 +2048,9 @@ static bool cmd_coverage(void)
 #define BEAM_MAX_WIDTH	(1 << 18)
 #define BEAM_MAX_DEPTH	3600
 #define BEAM_MAX_INPUTS	64
-#define BEAM_MAX_HITS	16
+#define BEAM_MAX_HITS	64
 #define BEAM_MAX_NODES	(64u << 20)
+#define BEAM_MAX_EXTRA	3
 
 typedef struct beam_cand
 {
@@ -1766,6 +2081,21 @@ g_beam;
 
 static bool g_beam_minimize;
 
+// More objectives than one: a candidate is as good as its best place among them, so the best by each stay.
+// Their values are kept by candidate, larger is better, and found again through what made the candidate.
+static struct
+{
+	expr_t expr[BEAM_MAX_EXTRA];
+	bool minimize[BEAM_MAX_EXTRA];
+	u32 num;
+	u32 num_inputs;
+	u8 input_index[256];
+	s64 *values;
+	const struct beam_cand *cand;
+	u32 by;
+}
+g_extra;
+
 static int cand_by_objective(const void *pa, const void *pb)
 {
 	const beam_cand_t *a = pa, *b = pb;
@@ -1792,6 +2122,32 @@ static int cand_by_bucket(const void *pa, const void *pb)
 		return (a->bucket < b->bucket) ? -1 : 1;
 	}
 	return cand_by_objective(pa, pb);
+}
+
+static pnes_inline s64 extra_of(const beam_cand_t *c, u32 o)
+{
+	const size_t k = ((size_t)c->parent * g_extra.num_inputs) + g_extra.input_index[c->input];
+	return g_extra.values[(k * g_extra.num) + o];
+}
+
+// Indices into g_extra.cand: by bucket, then best first by objective g_extra.by.
+static int order_by_extra(const void *pa, const void *pb)
+{
+	const beam_cand_t *a = g_extra.cand + *(const u32 *)pa, *b = g_extra.cand + *(const u32 *)pb;
+	if(a->bucket != b->bucket)
+	{
+		return (a->bucket < b->bucket) ? -1 : 1;
+	}
+	const s64 va = extra_of(a, g_extra.by), vb = extra_of(b, g_extra.by);
+	if(va != vb)
+	{
+		return (va > vb) ? -1 : 1;
+	}
+	if(a->parent != b->parent)
+	{
+		return (a->parent < b->parent) ? -1 : 1;
+	}
+	return (int)a->input - (int)b->input;
 }
 
 static void cand_select(beam_cand_t *a, u32 n, u32 k)
@@ -1994,6 +2350,11 @@ static void beam_expand(void *arg, u32 thread, u32 threads)
 				c->dead = 0;
 				c->hit = g_beam.has_cond && (0 != expr_eval(&g_beam.cond, &ctx));
 				c->objective = g_beam.has_objective ? expr_eval(&g_beam.objective_expr, &ctx) : 0;
+				for(u32 o = 0; o < g_extra.num; ++o)
+				{
+					const s64 v = expr_eval(&g_extra.expr[o], &ctx);
+					g_extra.values[((size_t)k * g_extra.num) + o] = g_extra.minimize[o] ? -v : v;
+				}
 				c->key = j->key ? (u64)expr_eval(j->key, &ctx) : ram_key();
 				c->bucket = j->bucket ? expr_eval(j->bucket, &ctx) : 0;
 				c->rank = 0;
@@ -2181,7 +2542,7 @@ static bool cmd_beam(void)
 	static u8 *slab[2];
 	static pnes_snapshot_t **pool[2];
 	static u32 pool_size;
-	s64 frame, depth, width, minimize, budget, threads, seconds, keep_ref;
+	s64 frame, depth, width, minimize, budget, threads, seconds, keep_ref, max_hits, live;
 	const char *text;
 	search_status_t running;
 	u8 inputs[BEAM_MAX_INPUTS];
@@ -2191,9 +2552,18 @@ static bool cmd_beam(void)
 	if(!need_loaded() || !num("frame", g.t.frame, 0, max_frame(), &frame) || !num("depth", 60, 1, BEAM_MAX_DEPTH, &depth)
 		|| !num("width", 512, 1, BEAM_MAX_WIDTH, &width) || !num("minimize", 0, 0, 1, &minimize)
 		|| !num("budget", 3000000, 1000, 1000000000000LL, &budget) || !num("threads", 0, 0, SEARCH_MAX_THREADS, &threads)
-		|| !num("seconds", 120, 1, 3600, &seconds) || !num("keep_ref", 1, 0, 1, &keep_ref))
+		|| !num("seconds", 120, 1, 3600, &seconds) || !num("keep_ref", 1, 0, 1, &keep_ref)
+		|| !num("results", 16, 1, BEAM_MAX_HITS, &max_hits) || !num("live", 0, 0, 1, &live))
 	{
 		return false;
+	}
+	if(live && g.t.mid)
+	{
+		return fail("live starts at a frame boundary: finish the frame first (run_frame)");
+	}
+	if(live)
+	{
+		frame = g.t.frame;
 	}
 	search_status(&running);
 	if(running.running)
@@ -2219,8 +2589,14 @@ static bool cmd_beam(void)
 	{
 		return fail("inputs is required");
 	}
+	g_extra.num_inputs = num_inputs;
+	for(u32 i = 0; i < num_inputs; ++i)
+	{
+		g_extra.input_index[inputs[i]] = (u8)i;
+	}
 
 	g_beam.have = false;
+	g_extra.num = 0;
 	g_beam.has_cond = (NULL != (text = arg("cond")));
 	if(g_beam.has_cond && !parse_arg_expr(&g_beam.cond, "cond", text)) return false;
 	g_beam.has_objective = (NULL != (text = arg("objective")));
@@ -2257,6 +2633,22 @@ static bool cmd_beam(void)
 	{
 		return fail("beam needs cond, objective or both");
 	}
+	u32 num_extra = 0;
+	for(; (num_extra < BEAM_MAX_EXTRA) && (NULL != (text = arg_i("objective", num_extra + 1))); ++num_extra)
+	{
+		s64 extra_min;
+		char name[32];
+		snprintf(name, sizeof(name), "minimize%u", num_extra + 1);
+		if(!parse_arg_expr(&g_extra.expr[num_extra], "objective", text) || !num(name, 0, 0, 1, &extra_min))
+		{
+			return false;
+		}
+		g_extra.minimize[num_extra] = (0 != extra_min);
+	}
+	if(num_extra && !g_beam.has_objective)
+	{
+		return fail("more objectives need a first one");
+	}
 	g_beam.minimize = g_beam_minimize = (0 != minimize);
 
 	// The snapshots of a level are one piece of memory: a wide search has a hundred thousand of them, which
@@ -2289,8 +2681,12 @@ static bool cmd_beam(void)
 	u8 *gone = malloc((size_t)width * num_inputs);
 	atomic_uint *slots = malloc(sizeof(atomic_uint) * 4 * (size_t)width * num_inputs);
 	u64 *ref_key = malloc(sizeof(u64) * (size_t)depth);
-	if(oom || !parents || !via || !lag[0] || !lag[1] || !cand || !sorted || !gone || !slots || !ref_key)
+	s64 *extra = num_extra ? malloc(sizeof(s64) * (size_t)width * num_inputs * num_extra) : NULL;
+	u32 *order = num_extra ? malloc(sizeof(u32) * (size_t)width * num_inputs) : NULL;
+	if(oom || !parents || !via || !lag[0] || !lag[1] || !cand || !sorted || !gone || !slots || !ref_key || (num_extra && (!extra || !order)))
 	{
+		free(extra);
+		free(order);
 		for(int k = 0; oom && (k < 2); ++k)
 		{
 			plat_aligned_free(slab[k]);
@@ -2312,11 +2708,18 @@ static bool cmd_beam(void)
 	struct timespec began, now;
 	clock_gettime(CLOCK_MONOTONIC, &began);
 
+	// Live: from the console as it is, pokes included, and back to it afterwards.
 	const pos_t pos = pos_save();
-	g.t.pure = false;
-	tas_seek(&g.t, (u32)frame, tas_engine_emu);
+	if(!live)
+	{
+		g.t.pure = false;
+		tas_seek(&g.t, (u32)frame, tas_engine_emu);
+	}
 	pnes_snapshot_save(g.start);
+	const u32 start_lag = pnes->lag_frames;
 	g.have_search = false;
+	g_extra.num = num_extra;
+	g_extra.values = extra;
 
 	memcpy(pool[0][0], g.start, sizeof(u32) + g.start->size);
 	lag[0][0] = pnes->lag_frames;
@@ -2327,7 +2730,7 @@ static bool cmd_beam(void)
 	u64 frames = 0;
 	bool truncated = false, out_of_budget = false, out_of_time = false;
 	u32 num_hits = 0;
-	beam_cand_t hits[BEAM_MAX_HITS];
+	static beam_cand_t hits[BEAM_MAX_HITS];
 	int cur = 0;
 	expr_ctx_t ctx;
 	ctx.state = pnes;
@@ -2414,7 +2817,7 @@ static bool cmd_beam(void)
 		// With buckets and more states than can stay, the candidates are ranked inside their bucket before they
 		// are put in order: all of them together, here.
 		u32 uniq = atomic_load(&job.uniq);
-		const bool ranked = has_bucket && (uniq > (u32)width);
+		const bool ranked = (has_bucket || num_extra) && (uniq > (u32)width);
 		const u32 segs = ((items / 512) < 1) ? 1 : (((items / 512) > used_threads) ? used_threads : (items / 512));
 		job.sort = !ranked;
 		job.segs = segs;
@@ -2432,16 +2835,16 @@ static bool cmd_beam(void)
 				u32 at = num_hits;
 				while(at && (cand_by_objective(c, &hits[at - 1]) < 0))
 				{
-					if(at < BEAM_MAX_HITS)
+					if(at < (u32)max_hits)
 					{
 						hits[at] = hits[at - 1];
 					}
 					--at;
 				}
-				if(at < BEAM_MAX_HITS)
+				if(at < (u32)max_hits)
 				{
 					hits[at] = *c;
-					num_hits += (num_hits < BEAM_MAX_HITS) ? 1 : 0;
+					num_hits += (num_hits < (u32)max_hits) ? 1 : 0;
 				}
 			}
 		}
@@ -2463,6 +2866,26 @@ static bool cmd_beam(void)
 			{
 				rank = (i && (cand[i].bucket == cand[i - 1].bucket)) ? (rank + 1) : 0;
 				cand[i].rank = rank;
+			}
+			g_extra.cand = cand;
+			for(u32 o = 0; o < num_extra; ++o)
+			{
+				for(u32 i = 0; i < uniq; ++i)
+				{
+					order[i] = i;
+				}
+				g_extra.by = o;
+				qsort(order, uniq, sizeof(*order), order_by_extra);
+				rank = 0;
+				for(u32 i = 0; i < uniq; ++i)
+				{
+					beam_cand_t *c = cand + order[i];
+					rank = (i && (c->bucket == cand[order[i - 1]].bucket)) ? (rank + 1) : 0;
+					if(rank < c->rank)
+					{
+						c->rank = rank;
+					}
+				}
 			}
 			for(u32 i = 0; ref_alive && (i < uniq); ++i)
 			{
@@ -2554,7 +2977,7 @@ static bool cmd_beam(void)
 	const bool final_states = !g_beam.has_cond && level && count;
 	if(final_states)
 	{
-		for(u32 i = 0; (i < count) && (num_hits < BEAM_MAX_HITS); ++i)
+		for(u32 i = 0; (i < count) && (num_hits < (u32)max_hits); ++i)
 		{
 			hits[num_hits].parent = parents[((size_t)(level - 1) * (size_t)width) + i];
 			hits[num_hits].input = via[((size_t)(level - 1) * (size_t)width) + i];
@@ -2596,6 +3019,10 @@ static bool cmd_beam(void)
 	}
 
 	free(ref_key);
+	free(extra);
+	free(order);
+	g_extra.values = NULL;
+	g_extra.num = 0;
 	free((void *)slots);
 	free(parents);
 	free(via);
@@ -2608,16 +3035,44 @@ static bool cmd_beam(void)
 	work_add(frames + (u64)depth, &began, used_threads); // the branch's own path ran too
 	live_stats_write(NULL, 0, 0, 0.0, 0, true);
 
-	jb("{\"ok\":true,\"start_frame\":%lld,\"levels\":%u,\"emulated\":%llu,\"max_states\":%u,\"truncated\":%s,\"out_of_budget\":%s,\"out_of_time\":%s,\"threads\":%u,\"found\":%s,\"results\":[",
+	jb("{\"ok\":true,\"start_frame\":%lld,\"levels\":%u,\"emulated\":%llu,\"max_states\":%u,\"truncated\":%s,\"out_of_budget\":%s,\"out_of_time\":%s,\"threads\":%u,\"found\":%s,\"live\":%s,\"results\":[",
 		(long long)frame, level, (unsigned long long)frames, max_states, truncated ? "true" : "false", out_of_budget ? "true" : "false",
 		out_of_time ? "true" : "false", used_threads,
-		(num_hits && !final_states) ? "true" : "false");
+		(num_hits && !final_states) ? "true" : "false", live ? "true" : "false");
 	for(u32 h = 0; h < num_hits; ++h)
 	{
-		const int b = tas_branch_new(&g.t, pos.branch);
+		const int b = live ? -1 : tas_branch_new(&g.t, pos.branch);
 		bool ok = false;
 		s64 objective = 0;
-		if(b >= 0)
+		s64 extras[BEAM_MAX_EXTRA] = { 0 };
+		if(live)
+		{
+			// No branch leads to where this started: the inputs are played on the interpreter from the start itself.
+			u8 in0 = 0, in1 = 0;
+			pnes_snapshot_load(g.start);
+			pnes->lag_frames = start_lag;
+			for(u32 f = 0; f < g_beam.len[h]; ++f)
+			{
+				in0 = g_beam.path[h][f];
+				in1 = tas_branch_get(&g.t, pos.branch, (u32)frame + f, 1);
+				pnes_set_input(0, in0);
+				pnes_set_input(1, in1);
+				pnes_emu_run_frame();
+			}
+			ctx.state = pnes;
+			ctx.prev = g.start->data;
+			ctx.frame = frame + g_beam.len[h];
+			ctx.lag = pnes->lag_frames;
+			ctx.input[0] = in0;
+			ctx.input[1] = in1;
+			objective = g_beam.has_objective ? expr_eval(&g_beam.objective_expr, &ctx) : 0;
+			ok = (!g_beam.has_cond || expr_eval(&g_beam.cond, &ctx)) && (objective == g_beam.objective[h]);
+			for(u32 o = 0; o < num_extra; ++o)
+			{
+				extras[o] = expr_eval(&g_extra.expr[o], &ctx);
+			}
+		}
+		else if(b >= 0)
 		{
 			for(u32 f = 0; f < g_beam.len[h]; ++f)
 			{
@@ -2628,18 +3083,38 @@ static bool cmd_beam(void)
 			tas_expr_ctx(&g.t, &ctx, g.start);
 			objective = g_beam.has_objective ? expr_eval(&g_beam.objective_expr, &ctx) : 0;
 			ok = (!g_beam.has_cond || expr_eval(&g_beam.cond, &ctx)) && (objective == g_beam.objective[h]);
+			for(u32 o = 0; o < num_extra; ++o)
+			{
+				extras[o] = expr_eval(&g_extra.expr[o], &ctx);
+			}
 			tas_branch_select(&g.t, pos.branch);
 			tas_branch_delete(&g.t, b);
 		}
-		jb("%s{\"index\":%u,\"frames\":%u,\"objective\":%lld,\"verified\":%s,\"interpreter_objective\":%lld,\"inputs\":", h ? "," : "", h,
+		jb("%s{\"index\":%u,\"frames\":%u,\"objective\":%lld,\"verified\":%s,\"interpreter_objective\":%lld,\"extras\":[", h ? "," : "", h,
 			g_beam.len[h], (long long)g_beam.objective[h], ok ? "true" : "false", (long long)objective);
+		for(u32 o = 0; o < num_extra; ++o)
+		{
+			jb("%s%lld", o ? "," : "", (long long)extras[o]);
+		}
+		jb("],\"inputs\":");
 		jb_hex(g_beam.path[h], g_beam.len[h]);
 		jb("}");
 	}
 	jb("],\"ref\":{\"alive\":%s,\"lost_level\":%lld,\"lost_rank\":%lld,\"lost_objective\":%lld,\"cutoff_objective\":%lld,\"worst_rank\":%lld,\"worst_level\":%lld,\"rescued\":%u}",
 		ref_alive ? "true" : "false", (long long)ref_lost_level, (long long)ref_lost_rank, (long long)ref_lost_objective, (long long)ref_lost_cutoff,
 		(long long)ref_worst_rank, (long long)ref_worst_level, ref_rescued);
-	pos_restore(pos);
+	if(live)
+	{
+		pnes_snapshot_load(g.start);
+		pnes->lag_frames = start_lag;
+		g.t.frame = (u32)frame;
+		g.t.mid = false;
+		g.t.pure = false;
+	}
+	else
+	{
+		pos_restore(pos);
+	}
 	jb_where();
 	return true;
 }
@@ -3096,7 +3571,9 @@ g_commands[] =
 	{ "watch_add", cmd_watch_add }, { "watch_remove", cmd_watch_remove }, { "watch_list", cmd_watch_list },
 	{ "branch_new", cmd_branch_new }, { "branch_select", cmd_branch_select }, { "branch_set", cmd_branch_set }, { "branch_splice", cmd_branch_splice },
 	{ "branch_list", cmd_branch_list }, { "branch_delete", cmd_branch_delete }, { "export", cmd_export }, { "branch_import", cmd_branch_import },
-	{ "series", cmd_series }, { "screenshot", cmd_screenshot },
+	{ "branch_copy", cmd_branch_copy },
+	{ "series", cmd_series }, { "eval", cmd_eval }, { "screenshot", cmd_screenshot },
+	{ "state_save", cmd_state_save }, { "state_load", cmd_state_load }, { "state_list", cmd_state_list }, { "state_delete", cmd_state_delete },
 	{ "search_estimate", cmd_search_estimate }, { "search_start", cmd_search_start }, { "search_status", cmd_search_status },
 	{ "search_cancel", cmd_search_cancel }, { "search_results", cmd_search_results }, { "search_apply", cmd_search_apply },
 	{ "poke", cmd_poke }, { "coverage", cmd_coverage }, { "beam", cmd_beam }, { "beam_apply", cmd_beam_apply }, { "glitch", cmd_glitch },

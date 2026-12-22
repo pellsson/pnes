@@ -55,15 +55,27 @@ static bool branch_reserve_kf(tas_branch_t *b, u32 idx)
 	return true;
 }
 
+static void kf_release(tas_keyframe_t *kf)
+{
+	if(kf->snap && (0 == --*kf->refs))
+	{
+		free(kf->snap);
+		free(kf->refs);
+	}
+	memset(kf, 0, sizeof(*kf));
+}
+
+static void kf_share(tas_keyframe_t *dst, const tas_keyframe_t *src)
+{
+	*dst = *src;
+	++*dst->refs;
+}
+
 static void branch_drop_kf_after(tas_branch_t *b, u32 first_idx)
 {
 	for(u32 i = first_idx; i < b->num_kf; ++i)
 	{
-		if(b->kf[i].snap)
-		{
-			free(b->kf[i].snap);
-		}
-		memset(&b->kf[i], 0, sizeof(b->kf[i]));
+		kf_release(&b->kf[i]);
 	}
 }
 
@@ -123,10 +135,17 @@ static void save_keyframe(tas_t *t)
 		return;
 	}
 
-	if(NULL == (b->kf[idx].snap = pnes_snapshot_create()))
+	if(NULL == (b->kf[idx].refs = malloc(sizeof(u32))))
 	{
 		return;
 	}
+	if(NULL == (b->kf[idx].snap = pnes_snapshot_create()))
+	{
+		free(b->kf[idx].refs);
+		b->kf[idx].refs = NULL;
+		return;
+	}
+	*b->kf[idx].refs = 1;
 	pnes_snapshot_save(b->kf[idx].snap);
 	b->kf[idx].lag = pnes->lag_frames;
 }
@@ -290,17 +309,10 @@ int tas_branch_new(tas_t *t, int from)
 
 		for(u32 k = 0; k < src->num_kf; ++k)
 		{
-			if(!src->kf[k].snap)
+			if(src->kf[k].snap)
 			{
-				continue;
+				kf_share(&b->kf[k], &src->kf[k]);
 			}
-			if(NULL == (b->kf[k].snap = pnes_snapshot_create()))
-			{
-				branch_free(b);
-				return -1;
-			}
-			memcpy(b->kf[k].snap, src->kf[k].snap, sizeof(u32) + src->kf[k].snap->size);
-			b->kf[k].lag = src->kf[k].lag;
 		}
 
 		b->used = true;
@@ -531,16 +543,14 @@ int tas_branch_import(tas_t *t, const char *path)
 		}
 
 		memset(b, 0, sizeof(*b));
-		if(!branch_reserve(b, rec->num_frames ? rec->num_frames : 1) || !branch_reserve_kf(b, 0)
-			|| (NULL == (b->kf[0].snap = pnes_snapshot_create())))
+		if(!branch_reserve(b, rec->num_frames ? rec->num_frames : 1) || !branch_reserve_kf(b, 0))
 		{
 			branch_free(b);
 			break;
 		}
 		branch_fill(b, rec);
 
-		memcpy(b->kf[0].snap, src->kf[0].snap, sizeof(u32) + src->kf[0].snap->size);
-		b->kf[0].lag = src->kf[0].lag;
+		kf_share(&b->kf[0], &src->kf[0]);
 		b->used = true;
 		pnes_recording_free(rec);
 		return i;

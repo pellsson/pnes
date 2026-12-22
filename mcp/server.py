@@ -475,7 +475,10 @@ def fmt_hits(hits):
 def t_load(a):
     rom = os.path.abspath(os.path.join(ROOT, a["rom"]))
     S.forget()  # a load that fails leaves the engine with nothing
-    r = S.engine.call("load", rom=rom, fm2=os.path.abspath(os.path.join(ROOT, a["fm2"])) if a.get("fm2") else None, threads=a.get("threads"))
+    threads = a.get("threads")
+    if threads is None and os.environ.get("PNES_TAS_THREADS", "").isdigit():  # several servers on one machine share its cores
+        threads = int(os.environ["PNES_TAS_THREADS"])
+    r = S.engine.call("load", rom=rom, fm2=os.path.abspath(os.path.join(ROOT, a["fm2"])) if a.get("fm2") else None, threads=threads)
     S.md5 = r["md5"]
     S.banked = bool(r.get("mapper"))
     S.rom = rom
@@ -563,8 +566,11 @@ def t_run_until(a):
     if len(given) != 1:
         raise ToolError("give exactly one of expr, pc, watch")
     if "expr" in given:
-        r = S.engine.call("until", expr=S.expr(a["expr"]), limit=a.get("limit"))
-        return "%s after %d frames.\n%s" % ("Condition holds" if r["found"] else "Condition never held", r["frames_run"], S.where(r))
+        r = S.engine.call("until", expr=S.expr(a["expr"]), limit=a.get("limit"), fail=S.expr(a["fail"]) if a.get("fail") else None, fast=a.get("fast", False))
+        return "%s after %d frames.\n%s" % ("Condition holds" if r["found"] else ("Stopped: the fail condition holds" if r.get("failed") else "Condition never held"),
+                                            r["frames_run"], S.where(r))
+    if a.get("fail") or a.get("fast"):
+        raise ToolError("fail and fast go with expr")
     if "pc" in given:
         r = S.engine.call("until", pc=S.addr(a["pc"]), bank=a.get("bank"), limit=a.get("limit"))
     else:
@@ -620,8 +626,13 @@ def t_disasm(a):
 
 
 def t_inputs(a):
-    r = S.engine.call("inputs", **{"from": a.get("from"), "n": a.get("n", 60), "branch": a.get("branch")})
+    n = a.get("n", 60)
+    if not 1 <= n <= 2000000:
+        raise ToolError("n is 1 to 2000000 frames")
+    r = S.engine.call("inputs", **{"from": a.get("from"), "n": min(n, INPUTS_CHUNK), "branch": a.get("branch")})
     p1, p2, cmd = (bytes.fromhex(r[k]) for k in ("pad1", "pad2", "cmd"))
+    if n > INPUTS_CHUNK:
+        p1, p2, cmd = (x + y for x, y in zip((p1, p2, cmd), read_inputs(r["of_branch"], r["from"] + INPUTS_CHUNK, n - INPUTS_CHUNK)))
     lines = ["branch %d, %d frames. Buttons: %s (T=start, S=select)" % (r["of_branch"], r["length"], BUTTONS)]
     i = 0
     while i < len(p1):
@@ -734,7 +745,9 @@ def t_series(a):
     exprs = a["exprs"]
     if not isinstance(exprs, list) or not 1 <= len(exprs) <= 8:
         raise ToolError("exprs is a list of 1 to 8 expressions")
-    args = {"from": a["from"], "to": a["to"], "step": a.get("step", 1), "fast": a.get("fast", False)}
+    args = {"from": a.get("from"), "to": a["to"], "step": a.get("step", 1), "fast": a.get("fast", False), "live": a.get("live", False)}
+    if "from" not in a and not a.get("live"):
+        raise ToolError("series needs from")
     for i, e in enumerate(exprs):
         args["expr%d" % i] = S.expr(e)
     r = S.engine.call("series", **args)
@@ -1005,15 +1018,26 @@ def t_beam_search(a):
         raise ToolError("maximize or minimize, not both")
     objective = a.get("maximize") or a.get("minimize")
     inputs = beam_inputs(a)
-    r = S.engine.call("beam", frame=a.get("frame"), depth=a.get("max_frames", 60), width=a.get("width", 512),
+    also = a.get("also", [])
+    if len(also) > 3 or not all(isinstance(o, dict) and len(o) == 1 and next(iter(o)) in ("maximize", "minimize") for o in also):
+        raise ToolError("also is up to 3 more objectives, each {maximize: expression} or {minimize: expression}")
+    if also and not objective:
+        raise ToolError("also adds objectives to the first: give maximize or minimize too")
+    more = {}
+    for i, o in enumerate(also):
+        more["objective%d" % (i + 1)] = S.expr(next(iter(o.values())))
+        more["minimize%d" % (i + 1)] = "minimize" in o
+    if a.get("live") and "frame" in a:
+        raise ToolError("live starts where the session is: no frame")
+    r = S.engine.call("beam", frame=a.get("frame"), depth=a.get("max_frames", 60), width=a.get("width", 512), results=a.get("results"), live=a.get("live", False),
                       inputs=",".join("%02x" % v for v in inputs), cond=S.expr(a["cond"]) if a.get("cond") else None,
                       objective=S.expr(objective) if objective else None, minimize=bool(a.get("minimize")),
                       prune=S.expr(a["prune"]) if a.get("prune") else None, key=S.expr(a["key"]) if a.get("key") else None, bucket=S.expr(a["bucket"]) if a.get("bucket") else None,
                       ignore=ignore_ranges(a.get("ignore")),
                       budget=a.get("max_emulated_frames"), threads=a.get("threads"), seconds=a.get("max_seconds"),
-                      keep_ref=a.get("keep_movie_path"))
-    lines = ["From frame %d with %d inputs per frame: %d frames deep, %d frames emulated on %d threads, at most %d states alive." % (
-        r["start_frame"], len(inputs), r["levels"], r["emulated"], r["threads"], r["max_states"])]
+                      keep_ref=a.get("keep_movie_path"), **more)
+    lines = ["From frame %d%s with %d inputs per frame: %d frames deep, %d frames emulated on %d threads, at most %d states alive." % (
+        r["start_frame"], " (the live state, as it was)" if r.get("live") else "", len(inputs), r["levels"], r["emulated"], r["threads"], r["max_states"])]
     early = " before the frame budget ran out" if r["out_of_budget"] else (" before the time ran out (max_seconds)" if r["out_of_time"] else "")
     if a.get("cond"):
         if r["found"]:
@@ -1042,11 +1066,14 @@ def t_beam_search(a):
         line = "#%d: %d frames" % (h["index"], h["frames"])
         if objective:
             line += ", %s = %d" % (objective, h["objective"])
+        for o, v in zip(also, h.get("extras", [])):
+            line += ", %s = %d" % (next(iter(o.values())), v)
         line += "  [verified on the interpreter]" if h["verified"] else "  [NOT confirmed by the interpreter (objective there: %d)]" % h["interpreter_objective"]
         lines.append(line)
         lines.append("     " + fold_inputs(bytes.fromhex(h["inputs"])))
     if r["results"]:
-        lines.append("beam_apply(index) puts a result in a new branch.")
+        lines.append("beam_apply(index) puts a result in a new branch." + (
+            " The branch does not have the live state the search started from: its inputs only do this from that state." if r.get("live") else ""))
     return "\n".join(lines)
 
 
@@ -1195,6 +1222,651 @@ def t_milestones(a):
                 cells.append("%d (%+d)" % (v, v - ref[i]))
         lines.append("%s\t%s" % (m["name"], "\t".join(cells)))
     lines.append("Frames are where each expression first holds, looking for them in order.")
+    return "\n".join(lines)
+
+
+INPUTS_CHUNK = 100000  # what the engine gives in one reply
+
+
+def read_inputs(branch, start, n):
+    """Controller 1, controller 2 and the commands of n frames of a branch, as bytes. Past its end they are zero."""
+    out = (bytearray(), bytearray(), bytearray())
+    while n > 0:
+        take = min(n, INPUTS_CHUNK)
+        r = S.engine.call("inputs", **{"from": start, "n": take, "branch": branch})
+        for buf, key in zip(out, ("pad1", "pad2", "cmd")):
+            buf += bytes.fromhex(r[key])
+        start += take
+        n -= take
+    return tuple(bytes(b) for b in out)
+
+
+def branch_length(branch):
+    return S.engine.call("inputs", **{"from": 0, "n": 1, "branch": branch})["length"]
+
+
+def write_inputs(branch, frame, data, pad=0):
+    for off in range(0, len(data), INPUTS_CHUNK):
+        S.engine.call("branch_set", b=branch, frame=frame + off, pad=pad, data=data[off:off + INPUTS_CHUNK].hex())
+
+
+def marks_of(a):
+    """The conditions a tool waits for, in order: marks, or cond alone. -> [(name, expression)]"""
+    if ("cond" in a) == ("marks" in a):
+        raise ToolError("give cond, or marks: [{name, expr}, ...] in the order they happen")
+    if "cond" in a:
+        return [("cond", S.expr(a["cond"]))]
+    marks = a["marks"]
+    if not marks or not all(isinstance(m, dict) and "name" in m and "expr" in m for m in marks):
+        raise ToolError("marks is a list of {name, expr}")
+    return [(str(m["name"]), S.expr(m["expr"])) for m in marks]
+
+
+def run_marks(marks, limit, fail=None, fast=False):
+    """From where the session is, each mark in order, each within limit frames of the one before.
+    -> (the frame of each, None from the first that never held; the frame at which fail held, or None)"""
+    frames = []
+    for _, expr in marks:
+        r = S.engine.call("until", expr=expr, limit=limit, fail=fail, fast=fast)
+        if not r["found"]:
+            return frames + [None] * (len(marks) - len(frames)), r["frame"] if r.get("failed") else None
+        frames.append(r["frame"])
+    return frames, None
+
+
+def eval_exprs(exprs):
+    out = []
+    for i in range(0, len(exprs), 8):
+        out += S.engine.call("eval", **{"expr%d" % k: S.expr(e) for k, e in enumerate(exprs[i:i + 8])})["values"]
+    return out
+
+
+def poke_list(item):
+    """{"$51B": 18, "lives": "$05"} -> [(addr, value)]"""
+    if not isinstance(item, dict) or not item:
+        raise ToolError("a poke is an object of address: byte")
+    out = []
+    for key, value in item.items():
+        value = parse_input(value) if isinstance(value, str) else value
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 255:
+            raise ToolError("poke %s: the value must be a byte" % key)
+        out.append((S.addr(key), value))
+    return out
+
+
+def run_variants(base, frame, variants, marks, limit, fail, report, fast, max_seconds, keep=False):
+    """Each variant is tried on a copy of the base branch: (label, delay, delay_input, inputs, pokes). -> rows, kept
+    A row: (label, frames per mark, the frame fail held at, the report values, whether it was tried)."""
+    status = S.engine.call("status")
+    work = S.engine.call("branch_new", **{"from": base})["new_branch"]
+    deadline = time.time() + max_seconds
+    rows = []
+    kept = None
+    last_flush = time.time()
+
+    def apply(v):
+        _, delay, delay_input, inputs, _ = v
+        undo = []
+        if delay:
+            S.engine.call("branch_splice", b=work, frame=frame, insert=delay)
+            undo.append(lambda: S.engine.call("branch_splice", b=work, frame=frame, delete=delay))
+            if delay_input:
+                write_inputs(work, frame, bytes([delay_input]) * delay)
+        if inputs:
+            was = read_inputs(work, frame + delay, len(inputs))[0]
+            write_inputs(work, frame + delay, bytes(inputs))
+            undo.append(lambda: write_inputs(work, frame + delay, was))
+        return undo
+
+    try:
+        for v in variants:
+            if time.time() > deadline:
+                rows.append((v[0], [None] * len(marks), None, [], False))
+                continue
+            undo = apply(v)
+            S.engine.call("branch_select", b=work, frame=frame)
+            for addr, value in v[4] or ():
+                S.engine.call("poke", addr=addr, value=value)
+            frames, failed = run_marks(marks, limit, fail, fast)
+            values = eval_exprs(report) if report else []
+            rows.append((v[0], frames, failed, values, True))
+            for fn in reversed(undo):
+                fn()
+            if time.time() - last_flush >= 0.5:
+                S.read_stats()
+                S.write_stats(active_tool="variants", active_since=deadline - max_seconds)
+                last_flush = time.time()
+        done = [i for i, r in enumerate(rows) if r[4] and r[1][-1] is not None]
+        if keep and done:
+            best = min(done, key=lambda i: (rows[i][1][-1], i))
+            if variants[best][4]:
+                kept = (best, None)  # a poked state is not something a branch has
+            else:
+                apply(variants[best])
+                kept = (best, work)
+    finally:
+        S.engine.call("branch_select", b=status["branch"], frame=status["frame"])
+        if not (kept and kept[1] is not None):
+            S.engine.call("branch_delete", b=work)
+    return rows, kept
+
+
+def fmt_variants(rows, marks, report, kept, what):
+    base = rows[0][1] if rows and rows[0][4] else None
+    tried = [r for r in rows if r[4]]
+    done = [r for r in tried if r[1][-1] is not None]
+    best = min((r[1][-1] for r in done), default=None)
+    lines = ["%s\t%s%s\tresult" % (what, "\t".join(n for n, _ in marks), "".join("\t" + e for e in report))]
+    for label, frames, failed, values, was_tried in rows:
+        if not was_tried:
+            continue
+        cells = []
+        for i, f in enumerate(frames):
+            if f is None:
+                cells.append("never")
+            elif base and base[i] is not None and frames is not base:
+                cells.append("%d (%+d)" % (f, f - base[i]))
+            else:
+                cells.append(str(f))
+        if frames[-1] is not None:
+            result = "ok" + (" *best" if frames[-1] == best else "")
+        elif failed is not None:
+            result = "FAILED at frame %d (the fail condition)" % failed
+        else:
+            result = "never reached %s" % marks[sum(f is not None for f in frames)][0]
+        lines.append("%s\t%s%s\t%s" % (label, "\t".join(cells), "".join("\t%d" % v for v in values), result))
+    lines.append("%d of %d reach the end%s." % (len(done), len(tried), "" if len(tried) == len(rows) else
+                                                " (out of time: %d were not tried, raise max_seconds)" % (len(rows) - len(tried))))
+    if kept:
+        lines.append("The best (%s) %s." % (rows[kept[0]][0], "is branch %d" % kept[1] if kept[1] is not None else
+                                            "starts from a poked state, which no branch has: nothing was kept"))
+    return "\n".join(lines)
+
+
+def t_variants(a):
+    status = S.engine.call("status")
+    base = a.get("branch", status["branch"])
+    frame = a["frame"]
+    marks = marks_of(a)
+    delays = a.get("delay", [0])
+    delays = list(range(delays + 1)) if isinstance(delays, int) else delays
+    if not delays or not all(isinstance(d, int) and not isinstance(d, bool) and 0 <= d <= 100000 for d in delays):
+        raise ToolError("delay is a number of frames (0 to that many are tried) or a list of them")
+    delay_input = parse_input(a.get("delay_input", ""))
+    alts = a.get("inputs") or [None]
+    if not all(alt is None or (isinstance(alt, list) and alt) for alt in alts):
+        raise ToolError("inputs is a list of alternatives, each a list of inputs: [[\"R\",\"RA\"],[\"RA\",\"R\"]]")
+    alts = [None if alt is None else [parse_input(i) for i in alt] for alt in alts]
+    pokes = [None if p is None else poke_list(p) for p in (a.get("pokes") or [None])]
+    variants = [("(unchanged)", 0, 0, None, None)]
+    for d in delays:
+        for alt in alts:
+            for poke in pokes:
+                if not (d or alt or poke):
+                    continue
+                parts = (["wait %d" % d] if d else []) + (["inputs " + " ".join(show_input(i) for i in alt)] if alt else []) + (
+                    ["poke " + " ".join("$%04X=$%02X" % p for p in poke)] if poke else [])
+                variants.append((", ".join(parts), d, delay_input, alt, poke))
+    if len(variants) > 5000:
+        raise ToolError("%d variants: at most 5000" % len(variants))
+    report = a.get("report", [])
+    rows, kept = run_variants(base, frame, variants, marks, a.get("limit", 3600), S.expr(a["fail"]) if a.get("fail") else None,
+                              report, a.get("fast", False), a.get("max_seconds", 120), a.get("keep_best", False))
+    return ("Branch %d changed at frame %d, %d variants; frames are where each condition first holds, with the difference to the unchanged branch.\n" % (
+        base, frame, len(variants) - 1)) + fmt_variants(rows, marks, report, kept, "variant")
+
+
+def addr_list(items):
+    """["$51A-$522", "lives"] -> [addresses]"""
+    out = []
+    for item in items if isinstance(items, list) else [items]:
+        parts = [p.strip() for p in str(item).split("-")] if not isinstance(item, int) else [item]
+        if not 1 <= len(parts) <= 2:
+            raise ToolError("addresses or ranges like \"$51A-$522\"")
+        lo, hi = S.addr(parts[0]), S.addr(parts[-1])
+        if hi < lo:
+            raise ToolError("the range %s is backwards" % item)
+        out += range(lo, hi + 1)
+    return out
+
+
+def t_seed_survey(a):
+    status = S.engine.call("status")
+    base = a.get("branch", status["branch"])
+    frame = a["frame"]
+    marks = marks_of(a)
+    addrs = addr_list(a["rng"])
+    if not 1 <= len(addrs) <= 64:
+        raise ToolError("rng is 1 to 64 bytes")
+    given = [k for k in ("advance", "values", "random") if k in a]
+    if len(given) != 1:
+        raise ToolError("give exactly one of advance, values, random")
+    seeds = []
+    if "advance" in a:
+        n = a["advance"]
+        if not 1 <= n <= 5000:
+            raise ToolError("advance is 1 to 5000 frames")
+        S.engine.call("branch_select", b=base, frame=frame)
+        cols = []
+        for i in range(0, len(addrs), 8):
+            args = {"from": frame + 1, "to": frame + n, "fast": a.get("fast", False)}
+            args.update({"expr%d" % k: "ram[%d]" % addr for k, addr in enumerate(addrs[i:i + 8])})
+            cols += S.engine.call("series", **args)["values"]
+        seen = set()
+        for k, row in enumerate(zip(*cols)):
+            if row not in seen:  # a register that stands still gives the same seed again
+                seen.add(row)
+                seeds.append(("as %d frames later" % (k + 1), list(row)))
+    elif "values" in a:
+        for text in a["values"]:
+            try:
+                row = list(bytes.fromhex(str(text).replace("$", "").replace(",", " ")))
+            except ValueError:
+                row = []
+            if len(row) != len(addrs):
+                raise ToolError("a value is %d bytes of hex, one for each byte of rng: %r is not" % (len(addrs), text))
+            seeds.append((" ".join("%02X" % v for v in row), row))
+    else:
+        n = a["random"]
+        if not 1 <= n <= 5000:
+            raise ToolError("random is 1 to 5000 seeds")
+        state = (a.get("seed", 1) * 0x9E3779B97F4A7C15 + 1) & 0xFFFFFFFFFFFFFFFF
+        for _ in range(n):
+            row = []
+            for _ in addrs:
+                state = (state * 6364136223846793005 + 1442695040888963407) & 0xFFFFFFFFFFFFFFFF
+                row.append(state >> 56)
+            seeds.append((" ".join("%02X" % v for v in row), row))
+    variants = [("(as it is)", 0, 0, None, None)] + [(label, 0, 0, None, list(zip(addrs, row))) for label, row in seeds]
+    report = a.get("report", [])
+    rows, _ = run_variants(base, frame, variants, marks, a.get("limit", 3600), S.expr(a["fail"]) if a.get("fail") else None,
+                           report, a.get("fast", False), a.get("max_seconds", 120))
+    return ("The inputs of branch %d from frame %d, with %s set to %d other values there (%s). A seed the inputs work under reaches the end.\n" % (
+        base, frame, "%s-%s" % (fmt_addr(addrs[0]), fmt_addr(addrs[-1])) if len(addrs) > 1 else fmt_addr(addrs[0]), len(seeds),
+        "what the branch has there later" if "advance" in a else ("given" if "values" in a else "random"))) + fmt_variants(rows, marks, report, None, "seed")
+
+
+def t_resync(a):
+    status = S.engine.call("status")
+    ref = a.get("ref", 0)
+    work = a.get("branch", status["branch"])
+    if work == 0 or work == ref:
+        raise ToolError("resync rewrites the branch it works on: it cannot be branch 0 or the reference (branch_new first)")
+    marks = marks_of(a)
+    ref_frame = a.get("ref_frame", 0)
+    frame = a.get("frame", ref_frame)
+    slack = a.get("slack", 120)
+    wait_input = parse_input(a["wait_input"]) if "wait_input" in a else None
+    fail = S.expr(a["fail"]) if a.get("fail") else None
+    fast = a.get("fast", False)
+    if slack < 0:
+        raise ToolError("slack is a number of frames")
+
+    ref_length = branch_length(ref)
+    S.engine.call("branch_select", b=ref, frame=ref_frame)
+    ref_marks, _ = run_marks(marks, max(1, min(1000000, ref_length + 600 - ref_frame)), None, fast)
+    if ref_marks[0] is None:
+        S.engine.call("branch_select", b=status["branch"], frame=status["frame"])
+        raise ToolError("the reference (branch %d) never reaches %s from frame %d" % (ref, marks[0][0], ref_frame))
+
+    # From here on the branch is the reference: what the reference does from ref_frame, the branch does from frame.
+    S.engine.call("branch_copy", **{"from": ref, "src": ref_frame, "b": work, "frame": frame, "truncate": 1})
+    lines = ["mark\treference\tbranch\tsegment\tresult"]
+    w, r = frame, ref_frame
+    broken = None
+    done = 0
+    for (name, expr), rf in zip(marks, ref_marks):
+        if rf is None:
+            lines.append("%s\tnever\t-\t-\tnot in the reference: stopped here" % name)
+            break
+        seg = rf - r
+        waited = 0
+        hit = None
+        for _ in range(8):
+            S.engine.call("branch_select", b=work, frame=w)
+            res = S.engine.call("until", expr=expr, limit=max(1, seg + waited + slack), fail=fail, fast=fast)
+            if not res["found"]:
+                break
+            got = res["frame"] - w
+            if got <= seg + waited:
+                # What is left of the segment's inputs, or of the wait, goes: the next segment starts at the mark.
+                if got < seg + waited:
+                    S.engine.call("branch_splice", b=work, frame=res["frame"], delete=seg + waited - got)
+                hit = res["frame"]
+                break
+            # It came late, on inputs of the next segment: a wait is put after the segment's own, and it is tried again.
+            more = got - (seg + waited)
+            at = w + seg + waited
+            fill = wait_input if wait_input is not None else (read_inputs(work, at - 1, 1)[0][0] if at else 0)
+            S.engine.call("branch_splice", b=work, frame=at, insert=more)
+            if fill:
+                write_inputs(work, at, bytes([fill]) * more)
+            waited += more
+        if hit is None:
+            if waited:
+                S.engine.call("branch_splice", b=work, frame=w + seg, delete=waited)
+            broken = (name, expr, w, seg)
+            why = "the fail condition held at frame %d" % res["frame"] if res.get("failed") else (
+                "not within %d frames" % (seg + waited + slack) if not res["found"] else "the wait does not settle")
+            lines.append("%s\t%d\tnever\t%d -> ?\tBROKEN: %s" % (name, rf, seg, why))
+            break
+        got = hit - w
+        lines.append("%s\t%d\t%d (%+d)\t%d -> %d%s\t%s" % (name, rf, hit, hit - rf, seg, got, " (%+d)" % (got - seg) if got != seg else "",
+                                                          "same" if got == seg else ("%d frames of wait added" % (got - seg) if got > seg else "%d frames earlier" % (seg - got))))
+        w, r = hit, rf
+        done += 1
+    length = branch_length(work)
+    S.engine.call("branch_select", b=work, frame=w)
+    lines.append("%d of %d segments replay with the reference's inputs. Branch %d is %d frames (the reference %d: %+d)." % (
+        done, len(marks), work, length, ref_length, length - ref_length))
+    if broken:
+        lines.append("The inputs stop working in the segment that ends at %s: it starts at frame %d of branch %d (selected, and there now) and took %d frames in the "
+                     "reference. Find new inputs for it (beam_search from frame %d with cond = that mark, or variants), then resync again from there: "
+                     "ref_frame=%d, frame=the frame the mark then holds at." % (broken[0], broken[2], work, broken[3], broken[2], r + broken[3]))
+    else:
+        lines.append("Everything after the last mark is the reference's inputs, moved with it.")
+    return "\n".join(lines)
+
+
+RULES = {
+    "no_lr": ("left+right", lambda p1, p2, cmd: (p1 & 0xC0) == 0xC0 or (p2 & 0xC0) == 0xC0),
+    "no_ud": ("up+down", lambda p1, p2, cmd: (p1 & 0x30) == 0x30 or (p2 & 0x30) == 0x30),
+    "no_reset": ("a reset or power cycle after frame 0", lambda p1, p2, cmd: cmd != 0),
+    "no_pad2": ("input on controller 2", lambda p1, p2, cmd: p2 != 0),
+}
+
+
+def rule_violations(branch, start, n, rules):
+    """-> {rule: [frames]}"""
+    for rule in rules:
+        if rule not in RULES:
+            raise ToolError("unknown rule %r (there are: %s)" % (rule, ", ".join(RULES)))
+    p1, p2, cmd = read_inputs(branch, start, n)
+    out = {}
+    for rule in rules:
+        test = RULES[rule][1]
+        out[rule] = [start + i for i in range(n) if (p1[i] | p2[i] | cmd[i]) and test(p1[i], p2[i], cmd[i]) and not (rule == "no_reset" and start + i == 0)]
+    return out
+
+
+def fmt_violations(found):
+    lines = []
+    for rule, frames in found.items():
+        if frames:
+            lines.append("  %s: %s on %d frames, first at %s%s" % (rule, RULES[rule][0], len(frames), ", ".join(str(f) for f in frames[:8]), " ..." if len(frames) > 8 else ""))
+        else:
+            lines.append("  %s: none (%s)" % (rule, RULES[rule][0]))
+    return lines
+
+
+def t_check_inputs(a):
+    r = S.engine.call("inputs", **{"from": 0, "n": 1, "branch": a.get("branch")})
+    first = a.get("from", 0)
+    last = a.get("to", r["length"] - 1)
+    if last < first:
+        return "Branch %d has no frames there." % r["of_branch"]
+    found = rule_violations(r["of_branch"], first, last - first + 1, a.get("rules", ["no_lr", "no_ud"]))
+    return "\n".join(["Branch %d, frames %d-%d:" % (r["of_branch"], first, last)] + fmt_violations(found))
+
+
+def import_movie(path):
+    full = os.path.abspath(os.path.join(ROOT, path))
+    if not os.path.exists(full):
+        raise ToolError("%s does not exist" % full)
+    return S.engine.call("branch_import", path=full)["new_branch"]
+
+
+def t_verify(a):
+    status = S.engine.call("status")
+    marks = [(str(m["name"]), S.expr(m["expr"])) for m in a.get("marks", [])] + [("end", S.expr(a["end"]))]
+    rules = a.get("rules", ["no_lr", "no_ud"])
+    tmp = None
+    b = None
+    try:
+        if a.get("movie"):
+            what = a["movie"]
+            b = import_movie(a["movie"])
+        else:
+            # The branch as a movie file, read back: what is checked is what an export gives, played from power-on.
+            src = a.get("branch", status["branch"])
+            what = "branch %d" % src
+            fd, tmp = tempfile.mkstemp(suffix=".fm2", prefix="pnes-verify-")
+            os.close(fd)
+            S.engine.call("export", b=src, path=tmp)
+            b = S.engine.call("branch_import", path=tmp)["new_branch"]
+        length = branch_length(b)
+        found = rule_violations(b, 0, length, rules)
+        p1, p2, cmd = read_inputs(b, 0, length)
+        last_input = max((i for i in range(length) if p1[i] | p2[i] | cmd[i]), default=-1)
+        S.engine.call("branch_select", b=b, frame=0)
+        frames, _ = run_marks(marks, max(1, min(1000000, length + a.get("past_end", 600))))
+    finally:
+        S.engine.call("branch_select", b=status["branch"], frame=status["frame"])
+        if b is not None:
+            S.engine.call("branch_delete", b=b)
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    ok = frames[-1] is not None and not any(found.values())
+    lines = ["%s: %s, played from power-on on the interpreter: %d frames, last input on frame %d." % ("PASS" if ok else "FAIL", what, length, last_input)]
+    for (name, _), f in zip(marks, frames):
+        lines.append("  %s: %s" % (name, "frame %d" % f if f is not None else "NEVER"))
+    lines.append("input rules:")
+    lines += fmt_violations(found)
+    return "\n".join(lines)
+
+
+def movie_hunks(A, B, window=24, reach=900, most=40):
+    """How movie B is made out of movie A (frames as tuples): [(kind, frame in A, frame in B, frames of A, frames of B)],
+    and whether it gave up."""
+    hunks = []
+    i = j = 0
+    la, lb = len(A), len(B)
+    while i < la and j < lb:
+        if A[i] == B[j]:
+            i += 1
+            j += 1
+            continue
+        if len(hunks) == most:
+            return hunks, True
+        best = None
+        for k in range(1, reach + 1):
+            # Told apart by what follows: a stretch that is the same again in both.
+            if A[i + k:i + k + window] == B[j + k:j + k + window] and (i + k < la or j + k < lb):
+                best = ("changed", k, k)
+            elif A[i + k:i + k + window] == B[j:j + window]:
+                best = ("removed", k, 0)
+            elif A[i:i + window] == B[j + k:j + k + window]:
+                best = ("added", 0, k)
+            if best:
+                break
+        if not best:
+            hunks.append(("rest", i, j, la - i, lb - j))
+            return hunks, False
+        hunks.append((best[0], i, j, best[1], best[2]))
+        i += best[1]
+        j += best[2]
+    if i < la or j < lb:
+        hunks.append(("removed" if i < la else "added", i, j, la - i, lb - j))
+    return hunks, False
+
+
+def t_movie_diff(a):
+    status = S.engine.call("status")
+    temp = []
+    try:
+        sides = []
+        for key in ("a", "b"):
+            v = a[key]
+            if isinstance(v, str):
+                b = import_movie(v)
+                temp.append(b)
+                sides.append((v, b))
+            else:
+                sides.append(("branch %d" % v, v))
+        data = []
+        for _, b in sides:
+            n = branch_length(b)
+            data.append(list(zip(*read_inputs(b, 0, n))) if n else [])
+        table = None
+        if a.get("marks"):
+            marks = [(str(m["name"]), S.expr(m["expr"])) for m in a["marks"]]
+            table = []
+            for (_, b), frames in zip(sides, data):
+                S.engine.call("branch_select", b=b, frame=0)
+                table.append(run_marks(marks, max(1, min(1000000, len(frames) + 600)), None, a.get("fast", False))[0])
+    finally:
+        S.engine.call("branch_select", b=status["branch"], frame=status["frame"])
+        for b in temp:
+            S.engine.call("branch_delete", b=b)
+    A, B = data
+    lines = ["a: %s, %d frames. b: %s, %d frames (%+d)." % (sides[0][0], len(A), sides[1][0], len(B), len(B) - len(A))]
+    if A == B:
+        lines.append("The inputs are identical.")
+    else:
+        hunks, more = movie_hunks(A, B)
+        lines.append("First difference at frame %d. How b is made out of a (frame in a / frame in b):" % hunks[0][1])
+
+        def show(frames):
+            text = fold_inputs(bytes(f[0] for f in frames[:64]))
+            extra = " (and controller 2 or a reset)" if any(f[1] or f[2] for f in frames) else ""
+            return text + (" ..." if len(frames) > 64 else "") + extra
+
+        for kind, i, j, na, nb in hunks:
+            if kind == "changed":
+                lines.append("  %d / %d: %d frames changed: %s  ->  %s" % (i, j, na, show(A[i:i + na]), show(B[j:j + nb])))
+            elif kind == "removed":
+                lines.append("  %d / %d: %d frames of a are not in b: %s" % (i, j, na, show(A[i:i + na])))
+            elif kind == "added":
+                lines.append("  %d / %d: %d frames of b are not in a: %s" % (i, j, nb, show(B[j:j + nb])))
+            else:
+                lines.append("  %d / %d: from here the two have nothing in common that was found (%d and %d frames left)" % (i, j, na, nb))
+        if more:
+            lines.append("  ... and more: only the first %d differences are listed." % len(hunks))
+    if table:
+        lines.append("milestone\ta\tb")
+        for i, (name, _) in enumerate(marks):
+            fa, fb = table[0][i], table[1][i]
+            lines.append("%s\t%s\t%s" % (name, "never" if fa is None else fa, "never" if fb is None else ("%d (%+d)" % (fb, fb - fa) if fa is not None else fb)))
+    return "\n".join(lines)
+
+
+def t_state_save(a):
+    r = S.engine.call("state_save", name=a["name"])
+    return "State %r saved%s.\n%s" % (a["name"], "" if r["exact"] else " (not a state the branch produces: poked, or run on the JIT)", S.where(r))
+
+
+def t_state_load(a):
+    r = S.engine.call("state_load", name=a["name"])
+    return ("Back in state %r. Running on from here follows the branch's inputs; a seek drops it again (it stays saved). "
+            "Tools that take live=true start from it.\n%s" % (a["name"], S.where(r)))
+
+
+def t_state_list(a):
+    r = S.engine.call("state_list")
+    if not r["states"]:
+        return "No states."
+    return "\n".join("%s: branch %d, frame %d%s" % (s["name"], s["branch"], s["frame"], "" if s["exact"] else " (poked or JIT)") for s in r["states"])
+
+
+def t_state_delete(a):
+    if bool(a.get("all")) == ("name" in a):
+        raise ToolError("give name, or all=true")
+    S.engine.call("state_delete", name=a.get("name"), all=a.get("all", False))
+    return "Deleted."
+
+
+def t_eval(a):
+    exprs = a["exprs"]
+    if not isinstance(exprs, list) or not exprs:
+        raise ToolError("exprs is a list of expressions")
+    values = eval_exprs(exprs)
+    r = S.engine.call("status")
+    return "\n".join("%s = %d ($%X)" % (e, v, v & 0xFFFFFFFFFFFFFFFF if v < 0 else v) for e, v in zip(exprs, values)) + "\n" + S.where(r)
+
+
+FCEUX = os.environ.get("PNES_TAS_FCEUX", "")  # the FCEUX program that verify_fceux starts: its path, or a command as a JSON list
+
+FCEUX_LUA = """-- written by pnes-tas: the RAM after the frames asked for, then out
+emu.speedmode("maximum")
+local want = {%s}
+local out = assert(io.open(%s, "wb"))
+local n, at = 0, 1
+while at <= #want do
+	emu.frameadvance()
+	n = n + 1
+	if n == want[at] then
+		out:write(memory.readbyterange(0, 2048))
+		out:flush()
+		at = at + 1
+	end
+end
+out:close()
+emu.exit()
+"""
+
+
+def lua_string(text):
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def t_verify_fceux(a):
+    if not FCEUX:
+        raise ToolError("PNES_TAS_FCEUX is not set: give the server the path of the FCEUX program in its environment")
+    if not S.rom:
+        raise ToolError("no ROM loaded")
+    status = S.engine.call("status")
+    b = a.get("branch", status["branch"])
+    length = branch_length(b)
+    frames = sorted(set(a.get("frames") or [max(1, length * k // 8) for k in range(1, 9)]))
+    if not frames or frames[0] < 1 or len(frames) > 256:
+        raise ToolError("frames is 1 to 256 frame numbers, from 1 on")
+    work = tempfile.mkdtemp(prefix="pnes-fceux-")
+    try:
+        movie, script, dump = (os.path.join(work, n) for n in ("movie.fm2", "dump.lua", "ram.bin"))
+        S.engine.call("export", b=b, path=movie)
+        with open(script, "w") as f:
+            f.write(FCEUX_LUA % (", ".join(str(n) for n in frames), lua_string(dump)))
+        cmd = (json.loads(FCEUX) if FCEUX.startswith("[") else [FCEUX]) + [
+            "-playmovie", movie, "-lua", script, "-readonly", "1", S.rom]
+        kwargs = {}
+        if os.name == "nt":  # minimized, and without taking the focus: it is the user's desktop
+            info = subprocess.STARTUPINFO()
+            info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            info.wShowWindow = 7
+            kwargs["startupinfo"] = info
+        try:
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
+        except OSError as e:
+            raise ToolError("unable to start %s: %s" % (cmd[0], e))
+        try:
+            proc.wait(timeout=a.get("max_seconds", 300))
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        try:
+            with open(dump, "rb") as f:
+                theirs = f.read()
+        except OSError:
+            theirs = b""
+        got = len(theirs) // 2048
+        lines = ["FCEUX played branch %d (%d frames) and gave its RAM at %d of %d frames. Bytes that differ from pnes, the stack page left out:" % (b, length, got, len(frames))]
+        bad = 0
+        for i, n in enumerate(frames[:got]):
+            S.engine.call("branch_select", b=b, frame=n)
+            ours = bytes.fromhex(S.engine.call("ram", addr=0, n=2048)["data"])
+            diff = [x for x in range(2048) if not 0x100 <= x < 0x200 and ours[x] != theirs[i * 2048 + x]]
+            bad += bool(diff)
+            lines.append("  frame %d: %s" % (n, "the same" if not diff else "%d bytes, first at %s" % (len(diff), ", ".join("$%04X (pnes %02X, FCEUX %02X)" % (x, ours[x], theirs[i * 2048 + x]) for x in diff[:6]))))
+        if got < len(frames):
+            lines.append("FCEUX did not get to frame %d: it stopped, was closed, or ran out of time (max_seconds). A Lua error leaves a dialog open in its window." % frames[got])
+        lines.append("%s" % ("IN SYNC at every frame compared." if got == len(frames) and not bad else
+                             "A frame that differs on a lag frame only (the two end such a frame a few instructions apart) is not a desync: compare a frame later, and the end state."))
+    finally:
+        S.engine.call("branch_select", b=status["branch"], frame=status["frame"])
+        shutil.rmtree(work, ignore_errors=True)
     return "\n".join(lines)
 
 
@@ -1667,13 +2339,14 @@ TOOLS = [
     ("step", "Execute up to n instructions on the interpreter. Stops early on a watch hit or at the end of the frame, never crosses a frame boundary.",
      {"n": INT("Instructions (default 1)"), "ignore_watches": BOOL("Do not stop on watches")}, [], t_step),
     ("run_until", "Run until something happens. expr: tested at every frame boundary, prev() is the frame before. pc: until that address is about to execute. watch: until any watch (watch_add) is hit. " + EXPR_HELP,
-     {"expr": STR("Expression"), "pc": ADDR("Code address"), "bank": INT("With pc, on a banked cartridge: only while this PRG bank (16K, 8K on mapper 9) is mapped there"), "watch": BOOL("Stop on any watch"), "limit": INT("Give up after this many frames (default 3600)")}, [], t_run_until),
+     {"expr": STR("Expression"), "pc": ADDR("Code address"), "bank": INT("With pc, on a banked cartridge: only while this PRG bank (16K, 8K on mapper 9) is mapped there"), "watch": BOOL("Stop on any watch"), "limit": INT("Give up after this many frames (default 3600)"),
+      "fail": STR("With expr: stop as soon as this holds instead (e.g. the player died), and say so"), "fast": BOOL("With expr: run on the JIT, faster, same results")}, [], t_run_until),
     ("read_ram", "Hex dump of CPU memory: $0000-$07FF RAM, $6000-$7FFF cartridge RAM, $8000+ ROM. Registers read as 00.",
      {"addr": ADDR("First address"), "n": INT("Bytes (default 64)")}, [], t_read_ram),
     ("read_state", "CPU registers, next instruction, PPU registers and the sprites on screen.", {}, [], t_read_state),
     ("disasm", "Disassemble from an address (default: the program counter).", {"addr": ADDR("Address"), "n": INT("Instructions (default 16)")}, [], t_disasm),
     ("inputs", "The inputs of a branch over a range of frames. " + INPUT_HELP,
-     {"from": INT("First frame (default: current)"), "n": INT("Frames (default 60)"), "branch": INT("Branch (default: selected)")}, [], t_inputs),
+     {"from": INT("First frame (default: current)"), "n": INT("Frames (default 60, as many as the movie is long)"), "branch": INT("Branch (default: selected)")}, [], t_inputs),
     ("watch_add", "Watch an address range for reads, writes or execution. To find who writes an address: watch_add it, then run_until(watch=true).",
      {"addr": ADDR("First address"), "last": ADDR("Last address (default: the same)"), "kinds": STR("Any of r, w, x (default 'w')"),
       "bank": INT("Banked cartridges: for ROM addresses, only while this PRG bank (16K, 8K on mapper 9) is mapped there (default: any bank)")}, ["addr"], t_watch_add),
@@ -1696,7 +2369,9 @@ TOOLS = [
     ("series", "Evaluate expressions at every frame boundary over a range of the selected branch. prev() is the frame before. " + EXPR_HELP,
      {"exprs": {"type": "array", "items": {"type": "string"}, "description": "1 to 8 expressions"}, "from": INT("First frame"), "to": INT("Last frame"),
       "step": INT("Sample every this many frames (default 1)"), "changes_only": BOOL("Leave out rows equal to the one before"),
-      "fast": BOOL("Run on the JIT: much faster over long ranges, same results")}, ["exprs", "from", "to"], t_series),
+      "fast": BOOL("Run on the JIT: much faster over long ranges, same results"),
+      "live": BOOL("Start from the state the session is in, as it is (poked, or a state_load), instead of going to `from` on the branch: what a poke leads to. The session is left in that state")},
+     ["exprs", "to"], t_series),
     ("search_estimate", "Size and duration of a search, measured: the search is run for a quarter of a second and the rest extrapolated from how far it got. Same arguments as search_start. Drops the results of an earlier search.", SEARCH_PROPS, ["segments", "cond"], t_search_estimate),
     ("search_start", "Brute force inputs on the JIT, in the background, on all threads: every input sequence of the window is tried from the start frame. "
                      "Controller 2 and everything after the window follow the selected branch. Then search_status / search_results.", SEARCH_PROPS, ["segments", "cond"], t_search_start),
@@ -1722,6 +2397,11 @@ TOOLS = [
       "always": STR("Buttons held in every input"), "exclude": {"type": "array", "items": {"type": "string"}, "description": "Combinations never pressed together"},
       "inputs": {"type": "array", "items": {"type": ["string", "integer"]}, "description": "Explicit inputs instead of buttons (at most 64)"},
       "cond": STR("Goal"), "maximize": STR("Objective, larger is better"), "minimize": STR("Objective, smaller is better"),
+      "also": {"type": "array", "items": {"type": "object"}, "description": "Up to 3 more objectives, each {maximize: expression} or {minimize: expression}. The width is then shared: "
+               "the best states by each objective are kept before any objective's second best, so a state that is good in one way is not pushed out by those that are good in "
+               "another (near the enemy / room behind him / near the middle). Results are ranked the same way"},
+      "results": INT("Results to return (default 16, max 64)"),
+      "live": BOOL("Start from the state the session is in, as it is (poked, or a state_load), not from a frame of the branch"),
       "prune": STR("Drop states where this holds"), "key": STR("States with the same key are the same state (default: all of RAM)"), "ignore": {"type": "array", "items": {"type": ["string", "integer"]}, "description": "RAM addresses or ranges left out of the default key, e.g. [\"$0A-$0C\", \"$200-$3FF\"]: bytes the game rewrites every frame without reading back (controller latches, sprite and name table buffers, sound) only make copies of the same state that use up the width"}, "bucket": STR("Share the width between groups of states: states with the same value form a bucket, and the best of every bucket is kept before any bucket's second best. Use it when the way to the goal first looks worse than the obvious states, e.g. s8(ram[$57])/4*64+ram[$CE]/4 for speed and height"),
       "width": INT("States kept per frame (default 512, max 262144; max_frames * width at most 64M)"), "max_emulated_frames": INT("Frame budget (default 3000000)"),
       "keep_movie_path": BOOL("Keep the branch's own path alive when the width would drop it (default true); the result says how it ranked either way"),
@@ -1750,6 +2430,68 @@ TOOLS = [
      {"marks": {"type": "array", "items": {"type": "object"}, "description": "[{name, expr}, ...] in the order they happen"},
       "branches": {"type": "array", "items": {"type": "integer"}, "description": "Branches to compare (default: 0 and the selected one)"},
       "from": INT("Frame to start looking from (default 0)"), "fast": BOOL("Use the JIT: faster, same results")}, ["marks"], t_milestones),
+    ("variants", "Try many small changes to a branch, one after the other, and say for each where the conditions then hold: the one tool for 'wait 0 to 8 frames here and see what "
+                 "the rest of the movie does', 'which of these inputs works', 'what if this byte were different'. Every variant is the branch with a change at `frame`: "
+                 "`delay` frames inserted there (the later inputs move), then one of the `inputs` alternatives written over what follows, then one of the `pokes` applied to "
+                 "the state. All combinations are tried; the unchanged branch is tried first and is what the differences are against. The rest of the branch's inputs are "
+                 "replayed as they are, on the interpreter. To see which luck a delay leads to, report the random number bytes.",
+     {"frame": INT("Where the change is made"), "branch": INT("Branch (default: selected). It is not changed: variants are tried on a copy"),
+      "delay": {"type": ["integer", "array"], "items": {"type": "integer"}, "description": "Frames to wait at `frame`: a number N tries 0 to N, a list tries those"},
+      "delay_input": {"type": ["string", "integer"], "description": "The input held while waiting (default: nothing)"},
+      "inputs": {"type": "array", "items": {"type": "array"}, "description": "Alternatives, each a list of inputs written from `frame` on (after the wait): [[\"R\",\"RA\"],[\"RA\",\"R\"]]"},
+      "pokes": {"type": "array", "items": {"type": "object"}, "description": "Alternatives, each an object of address: byte written to RAM at `frame`: [{\"$51B\": 18}, {\"$51B\": 96}]. Cheating, as poke is: to learn what a state would be worth"},
+      "cond": STR("What to wait for. " + EXPR_HELP), "marks": {"type": "array", "items": {"type": "object"}, "description": "Instead of cond: [{name, expr}, ...] waited for in order, as in milestones"},
+      "fail": STR("A variant is over as soon as this holds (e.g. the player died)"), "limit": INT("Frames to wait for each condition (default 3600)"),
+      "report": {"type": "array", "items": {"type": "string"}, "description": "Expressions to show for each variant, evaluated where it ended"},
+      "keep_best": BOOL("Leave the best variant (earliest last condition) as a new branch"), "fast": BOOL("Replay on the JIT: faster, same results"),
+      "max_seconds": P("number", "Stop trying after this long (default 120)")}, ["frame"], t_variants),
+    ("seed_survey", "Which luck do these inputs work under? Replays a branch from `frame` with the random number generator's bytes set to other values there, and says for each "
+                    "whether the conditions still hold and when. advance: the values the generator has 1 to N frames later on the branch (what arriving that much later gives, "
+                    "for a generator that steps once a frame whatever happens). values: given. random: drawn. A stretch that passes under every seed needs no luck; one that passes "
+                    "under few is where a change earlier in the movie breaks it.",
+     {"frame": INT("Where the stretch starts: the bytes are set here"), "rng": {"type": "array", "items": {"type": ["string", "integer"]}, "description": "The generator's bytes: addresses or ranges, e.g. [\"$51A-$522\"]"},
+      "advance": INT("Try the values of the next N frames (1 to 5000)"), "values": {"type": "array", "items": {"type": "string"}, "description": "Values to try, each as hex bytes: \"A5 01 ...\""},
+      "random": INT("Try this many random values"), "seed": INT("Seed for random (default 1)"), "branch": INT("Branch (default: selected)"),
+      "cond": STR("What to wait for. " + EXPR_HELP), "marks": {"type": "array", "items": {"type": "object"}, "description": "Instead of cond: [{name, expr}, ...] in order"},
+      "fail": STR("A try is over as soon as this holds"), "limit": INT("Frames to wait for each condition (default 3600)"),
+      "report": {"type": "array", "items": {"type": "string"}, "description": "Expressions to show for each seed, evaluated where it ended"},
+      "fast": BOOL("Replay on the JIT"), "max_seconds": P("number", "Stop trying after this long (default 120)")}, ["frame", "rng"], t_seed_survey),
+    ("resync", "Carry a change through the rest of a movie. The branch is made to do, from `frame` on, what the reference does from `ref_frame` on; then the reference's inputs are "
+               "replayed segment by segment (a segment ends where a mark first holds). A segment that ends earlier than in the reference has the rest of its inputs cut, "
+               "one that ends later gets a wait, so each segment's inputs start where the segment starts. It stops at the first segment whose end is not reached: that is the "
+               "one that needs new inputs (luck, subpixels, a frame rule), and it says where it starts.",
+     {"marks": {"type": "array", "items": {"type": "object"}, "description": "[{name, expr}, ...]: the end of each segment, in the order they happen (rooms, levels, phases)"},
+      "cond": STR("Instead of marks: one condition, one segment"),
+      "branch": INT("The branch to work on (default: selected). It is rewritten from `frame` on"), "ref": INT("The reference branch (default 0, the movie as loaded)"),
+      "ref_frame": INT("Where the stretch to carry over starts in the reference (default 0)"), "frame": INT("Where that same point is in the branch (default: ref_frame)"),
+      "slack": INT("Frames a segment may take longer than in the reference (default 120)"), "wait_input": {"type": ["string", "integer"], "description": "The input held in a wait that is added (default: the segment's last input, held on)"},
+      "fail": STR("A segment is broken as soon as this holds"), "fast": BOOL("Replay on the JIT")}, [], t_resync),
+    ("check_inputs", "Check the inputs of a branch against the rules of a category, without emulating: no_lr (left+right), no_ud (up+down), no_reset, no_pad2.",
+     {"branch": INT("Branch (default: selected)"), "rules": {"type": "array", "items": {"type": "string"}, "description": "Rules (default [\"no_lr\", \"no_ud\"])"},
+      "from": INT("First frame (default 0)"), "to": INT("Last frame (default: the last)")}, [], t_check_inputs),
+    ("verify", "The check a result needs before it is believed: the movie is written out, read back and played from power-on on the interpreter. Says PASS or FAIL: the end "
+               "condition holds, the marks hold in order, and the inputs break none of the rules.",
+     {"end": STR("The end condition of the run. " + EXPR_HELP), "branch": INT("Branch (default: selected)"), "movie": STR("Instead of a branch: a movie file (FM2 or BK2) of the loaded ROM"),
+      "marks": {"type": "array", "items": {"type": "object"}, "description": "[{name, expr}, ...] that have to hold on the way, in order"},
+      "rules": {"type": "array", "items": {"type": "string"}, "description": "Input rules, as in check_inputs (default [\"no_lr\", \"no_ud\"])"},
+      "past_end": INT("Frames to keep running after the last input (default 600)")}, ["end"], t_verify),
+    ("movie_diff", "Compare the inputs of two movies, each a branch or a movie file: where they first differ, and how one is made out of the other (frames changed, removed, added). "
+                   "With marks, also when each reaches them.",
+     {"a": {"type": ["integer", "string"], "description": "A branch number or a movie path"}, "b": {"type": ["integer", "string"], "description": "A branch number or a movie path"},
+      "marks": {"type": "array", "items": {"type": "object"}, "description": "[{name, expr}, ...] to time both against"}, "fast": BOOL("Find the marks on the JIT")}, ["a", "b"], t_movie_diff),
+    ("state_save", "Keep the state the session is in under a name: the console exactly as it is, pokes included. Unlike a frame of a branch it can be gone back to after a poke, "
+                   "so an experiment (poke, then run or search) can be repeated from the same start.",
+     {"name": STR("Name: letters, digits, _ - .")}, ["name"], t_state_save),
+    ("state_load", "Go back to a saved state. run_frame, run_until and step carry on from it with the branch's inputs; series and beam_search start from it with live=true.",
+     {"name": STR("Name")}, ["name"], t_state_load),
+    ("state_list", "The saved states.", {}, [], t_state_list),
+    ("state_delete", "Delete a saved state, or all.", {"name": STR("Name"), "all": BOOL("Delete every state")}, [], t_state_delete),
+    ("eval", "Evaluate expressions on the state the session is in, as it is (also after a poke). prev() is the state itself. " + EXPR_HELP,
+     {"exprs": {"type": "array", "items": {"type": "string"}, "description": "Expressions"}}, ["exprs"], t_eval),
+    ("verify_fceux", "Play a branch in FCEUX and compare its RAM with pnes at a few frames: the check outside pnes. Needs the FCEUX program (PNES_TAS_FCEUX in the server's "
+                     "environment). FCEUX opens minimized, plays at full speed and closes by itself.",
+     {"branch": INT("Branch (default: selected)"), "frames": {"type": "array", "items": {"type": "integer"}, "description": "Frames to compare at (default: 8 over the movie, the last being its end)"},
+      "max_seconds": P("number", "Give FCEUX this long (default 300)")}, [], t_verify_fceux),
     ("open_gui", "Open a branch in the pnes window to watch it.", {"branch": INT("Branch (default: selected)")}, [], t_open_gui),
     ("play", "Open the pnes window for the user to play in, on the keyboard: rewind, save states, frame advance, and B to bookmark a frame with a note. "
              "From power-on, or from a frame of a branch. Returns at once; the user says when they are done. Then: bookmark_list, bookmark_import.",
@@ -1782,6 +2524,9 @@ TOOLS = [
                    "items": {"type": "object"}}}, ["summary", "findings"], t_report_findings),
 ]
 HANDLERS = {name: fn for name, _, _, _, fn in TOOLS}
+# Tools that leave everything as it was: the session where it is, nothing written. A client can run these unasked.
+READ_ONLY = {"status", "read_ram", "read_state", "disasm", "inputs", "watch_list", "branch_list", "series", "search_status", "label_list", "note_list",
+             "bookmark_list", "state_list", "eval", "check_inputs", "milestones", "coverage"}
 
 
 def check_args(name, args):
@@ -1919,7 +2664,8 @@ def handle(msg):
     if method == "ping":
         return {}
     if method == "tools/list":
-        return {"tools": [{"name": n, "description": d, "inputSchema": {"type": "object", "properties": p, "required": r}} for n, d, p, r, _ in TOOLS]}
+        return {"tools": [dict({"name": n, "description": d, "inputSchema": {"type": "object", "properties": p, "required": r}},
+                               **({"annotations": {"readOnlyHint": True}} if n in READ_ONLY else {})) for n, d, p, r, _ in TOOLS]}
     if method == "tools/call":
         params = msg.get("params") or {}
         name = params.get("name")

@@ -153,7 +153,7 @@ def test_protocol(data):
 
     tools = c.rpc("tools/list")["result"]["tools"]
     names = [t["name"] for t in tools]
-    check(len(names) == len(set(names)) == 48, "48 tools, got %d" % len(names))
+    check(len(names) == len(set(names)) == 60, "60 tools, got %d" % len(names))
     for want in ("load", "seek", "step", "run_until", "read_ram", "watch_add", "branch_set_input", "branch_splice", "export_fm2", "series",
                  "search_estimate", "search_start", "search_status", "search_cancel", "search_results", "screenshot", "label_set", "note_add"):
         check(want in names, "tool %s is missing" % want)
@@ -497,6 +497,188 @@ def test_extras(c, data, h330):
 
     text = c.call("open_gui", branch=1)
     check("Opened branch 1" in text and os.path.exists(os.path.join(data, "8e3630186e35d477231bf8fd50e54cdd", "gui-branch1.fm2")), "open_gui: %s" % text)
+
+
+def test_features(data, tmp):
+    print("=== Variants, seeds, resync, states, verify, diff ===")
+    stub = os.path.join(tmp, "fake_fceux.py")
+    with open(stub, "w") as f:
+        f.write("import re, sys\n"
+                "lua = open(sys.argv[sys.argv.index('-lua') + 1]).read()\n"
+                "want = re.search(r'local want = \\{(.*?)\\}', lua).group(1).split(',')\n"
+                "path = re.search(r'io\\.open\\(\"(.*?)\", \"wb\"\\)', lua).group(1).replace('\\\\\\\\', '\\\\')\n"
+                "open(path, 'wb').write(bytes(2048) * (len(want) - 1))\n")
+    c = Client(data, {"PNES_TAS_FCEUX": json.dumps([sys.executable, stub])})
+    tools = {t["name"]: t for t in c.rpc("tools/list")["result"]["tools"]}
+    check(tools["read_ram"].get("annotations") == {"readOnlyHint": True} and "annotations" not in tools["seek"] and "annotations" not in tools["note_add"],
+          "only tools that change nothing are marked read-only")
+    c.call("load", rom=ROM, fm2=MOVIE)
+    page2 = "ram[$6D] >= 2"
+    metric = "ram[$6D] * 256 + ram[$86]"
+    h330 = hash_of(c.call("seek", frame=330))
+    goal = int(re.search(r"frame (\d+),", c.call("run_until", expr=page2, limit=2000)).group(1))
+    c.call("seek", frame=330)
+
+    text = c.call("inputs", branch=0, n=150000, **{"from": 0})
+    check("branch 0, 67413 frames" in text and re.search(r"-149999: \.{8}", text) is not None, "inputs of more frames than one reply holds: %s" % text[-80:])
+    check("n is 1 to" in c.err("inputs", n=0), "inputs of nothing")
+
+    text = c.call("run_until", expr="ram[$6D] >= 9", fail=page2, limit=5000)
+    check("the fail condition holds" in text and "frame %d," % goal in text, "run_until stops on fail: %s" % text)
+    c.call("seek", frame=330)
+    check("frame %d," % goal in c.call("run_until", expr=page2, limit=2000, fast=True), "run_until on the JIT")
+    check("go with expr" in c.err("run_until", pc="$8000", fail="1"), "fail without expr")
+
+    # A state with a name: what a poke made, gone back to.
+    c.call("seek", frame=330)
+    x330 = int(re.search(r"= (\d+) ", c.call("eval", exprs=["ram[$86]"])).group(1))
+    check("$0086: %02X" % x330 in c.call("read_ram", addr="$86", n=1), "eval reads the state")
+    c.call("poke", addr="$75A", value=9)
+    text = c.call("state_save", name="nine")
+    check("saved (not a state the branch produces" in text and "frame 330," in text, "state_save: %s" % text)
+    poked = hash_of(text)
+    check(poked != h330 and hash_of(c.call("seek", frame=400)) != poked, "the poke is in the state")
+    text = c.call("state_load", name="nine")
+    check(hash_of(text) == poked and "frame 330," in text and "ram[$75A] = 9 " in c.call("eval", exprs=["ram[$75A]"]), "state_load brings the poke back: %s" % text)
+    check("frame 340," in c.call("run_frame", n=10) and "$075A: 09" in c.call("read_ram", addr="$75A", n=1), "the branch's inputs run on from the state")
+    c.call("state_load", name="nine")
+    s = c.call("series", exprs=["ram[$75A]", "ram[$86]"], to=335, live=True)
+    rows = s.split("\n")[1:]
+    check(len(rows) == 6 and all(r.split("\t")[1] == "9" for r in rows) and rows[0] == "330\t9\t%d" % x330, "series from the live state: %s" % s)
+    check(hash_of(c.call("status")) == poked, "series live leaves the state as it was")
+    check("series needs from" in c.err("series", exprs=["1"], to=5), "series without from")
+    check("nine: branch 0, frame 330 (poked" in c.call("state_list"), "state_list")
+    plain = c.call("beam_search", frame=330, max_frames=5, buttons="RLA", maximize=metric, width=4096)
+    c.call("state_load", name="nine")
+    live = c.call("beam_search", live=True, max_frames=5, buttons="RLA", maximize=metric, width=4096)
+    best = lambda t: re.search(r"#0: \d+ frames, .*? = (-?\d+)  \[verified", t).group(1)
+    check("(the live state, as it was)" in live and best(live) == best(plain) and "NOT" not in live, "beam from the live state: %s" % live[:300])
+    check(hash_of(c.call("status")) == poked, "beam live leaves the state as it was")
+    check("no frame" in c.err("beam_search", live=True, frame=330, buttons="R", cond="1"), "beam live with a frame")
+    check("letters, digits" in c.err("state_save", name="a b") and "no such state" in c.err("state_load", name="nope"), "state names")
+    check("give name, or all" in c.err("state_delete"), "state_delete of nothing")
+    c.call("state_delete", name="nine")
+    check(c.call("state_list") == "No states." and "no such state" in c.err("state_load", name="nine"), "state_delete")
+    c.call("seek", frame=330)
+
+    # More objectives than one share the width.
+    wide = dict(frame=330, max_frames=40, inputs=["R", "RB", "RA", "RBA", "L", "LB", 0], width=40, results=40)
+    one = c.call("beam_search", maximize=metric, **wide)
+    two = c.call("beam_search", maximize=metric, also=[{"minimize": metric}], **wide)
+    firsts = lambda t: [int(v) for v in re.findall(r"^#\d+: \d+ frames, .*? = (-?\d+)[, ]", t, re.M)]
+    check(len(firsts(two)) > 16 and min(firsts(two)) < min(firsts(one)) and max(firsts(two)) > x330 + 256,
+          "two objectives keep both ends: %d..%d against %d..%d" % (min(firsts(two)), max(firsts(two)), min(firsts(one)), max(firsts(one))))
+    check(re.search(r"#0: 40 frames, .*? = \d+, .*? = \d+  \[verified", two) is not None and "NOT" not in two, "every objective is reported: %s" % two.split("\n")[1])
+    strip = lambda t: re.sub(r" on \d+ threads", "", t)
+    check(strip(c.call("beam_search", maximize=metric, also=[{"minimize": metric}], threads=1, **wide)) == strip(two), "two objectives: the same on one thread")
+    check("give maximize or minimize too" in c.err("beam_search", frame=330, buttons="R", cond="1", also=[{"maximize": "1"}]), "also without a first objective")
+    check("up to 3 more" in c.err("beam_search", frame=330, buttons="R", maximize="1", also=[{"maximize": "1"}] * 4), "too many objectives")
+    check(hash_of(c.call("status")) == h330, "beam leaves the session where it was")
+
+    # Variants of a branch.
+    text = c.call("variants", frame=330, delay=2, cond=page2, limit=2000, report=["ram[$86]"])
+    rows = text.split("\n")
+    check(rows[1] == "variant\tcond\tram[$86]\tresult" and rows[2].startswith("(unchanged)\t%d\t" % goal) and rows[3].startswith("wait 1\t") and rows[4].startswith("wait 2\t")
+          and re.search(r"\d of 3 reach the end\.", rows[-1]) is not None, "variants: %s" % text)
+    check(hash_of(c.call("status")) == h330 and len(c.call("branch_list").split("\n")) == 1, "variants leave the session and the branches as they were")
+    text = c.call("variants", frame=330, inputs=[["L", "L", "L"], ["RA"]], pokes=[{"$75A": 5}], delay=[0], marks=[{"name": "p2", "expr": page2}], limit=2000, report=["ram[$75A]"])
+    check("inputs .L...... .L...... .L......, poke $075A=$05\t" in text and "inputs R......A, poke $075A=$05\t" in text and "2 variants" in text, "variants of inputs and pokes: %s" % text)
+    text = c.call("variants", frame=330, delay=1, cond=page2, fail="ram[$86] > 0 || 1", limit=50)
+    check(text.count("FAILED at frame 331") == 2, "variants with a fail condition: %s" % text)
+    text = c.call("variants", frame=330, delay=[0], cond=page2, limit=2000, keep_best=True)
+    m = re.search(r"The best \(\(unchanged\)\) is branch (\d+)\.", text)
+    check(m is not None, "variants keep_best: %s" % text)
+    if m:
+        check("branch %s: 67413 frames, identical to the movie" % m.group(1) in c.call("branch_list"), "the kept branch")
+        c.call("branch_delete", branch=int(m.group(1)))
+    check("give cond, or marks" in c.err("variants", frame=330) and "give cond, or marks" in c.err("variants", frame=330, cond="1", marks=[{"name": "a", "expr": "1"}]), "variants without a goal")
+    check(re.search(r"out of time: [23] were not tried", c.call("variants", frame=330, delay=2, cond=page2, limit=2000, max_seconds=0)) is not None, "variants time limit")
+
+    # The same inputs under other random numbers.
+    text = c.call("seed_survey", frame=330, rng=["$7A7-$7AD"], advance=4, cond=page2, limit=2000, report=["ram[$7A7]"])
+    rows = text.split("\n")
+    check(rows[2].startswith("(as it is)\t%d\t" % goal) and rows[3].startswith("as 1 frames later\t") and re.search(r"\d of [2-5] reach the end\.", rows[-1]) is not None, "seed_survey advance: %s" % text)
+    text = c.call("seed_survey", frame=330, rng=["$7A7-$7AD"], values=["00 01 02 03 04 05 06", "A5 A5 A5 A5 A5 A5 A5"], cond=page2, limit=2000)
+    check("\n00 01 02 03 04 05 06\t" in text and "of 3 reach the end" in text, "seed_survey values: %s" % text)
+    text = c.call("seed_survey", frame=330, rng=["$7A7", "$7A8"], random=3, seed=7, cond=page2, limit=2000)
+    check("of 4 reach the end" in text and text == c.call("seed_survey", frame=330, rng=["$7A7", "$7A8"], random=3, seed=7, cond=page2, limit=2000), "seed_survey random is repeatable: %s" % text)
+    check("exactly one of" in c.err("seed_survey", frame=330, rng=["$7A7"], cond="1") and "7 bytes of hex" in c.err("seed_survey", frame=330, rng=["$7A7-$7AD"], values=["00"], cond="1"),
+          "seed_survey arguments")
+    check(hash_of(c.call("status")) == h330, "seed_survey leaves the session where it was")
+
+    # Input rules, verify, diff.
+    text = c.call("check_inputs", branch=0)
+    check("no_lr: left+right on 564 frames, first at 196, " in text and "no_ud: none" in text, "the movie presses left+right, never up+down: %s" % text)
+    bad = int(re.search(r"Branch (\d+)", c.call("branch_new", **{"from": 0})).group(1))
+    c.call("branch_set_input", frame=500, inputs=["RL", "UD"])
+    text = c.call("check_inputs", rules=["no_lr", "no_ud", "no_pad2", "no_reset"])
+    check("no_lr: left+right on 565 frames, first at 196, 500, " in text and "no_ud: up+down on 1 frames, first at 501" in text and "no_pad2: none" in text, "check_inputs: %s" % text)
+    check("unknown rule" in c.err("check_inputs", rules=["no_fun"]), "unknown rule")
+    c.call("branch_select", branch=0, frame=330)
+    lines = len(c.call("branch_list").split("\n"))
+    text = c.call("verify", branch=0, end="ram[$75C] == 1", marks=[{"name": "page 2", "expr": page2}], rules=["no_ud"])
+    check(text.startswith("PASS: branch 0, played from power-on") and "  page 2: frame %d" % goal in text and re.search(r"  end: frame 19\d\d\n", text) is not None, "verify: %s" % text)
+    check(c.call("verify", movie=MOVIE, end="ram[$75C] == 1", rules=["no_ud"]).split("\n")[1:] == [l for l in text.split("\n")[1:] if "page 2" not in l], "verify of the movie file says the same")
+    check(c.call("verify", branch=0, end="ram[$75C] == 1").startswith("FAIL"), "verify with the default rules: the movie presses left+right")
+    text = c.call("verify", branch=bad, end="ram[$75C] == 1", rules=["no_ud"])
+    check(text.startswith("FAIL: branch %d" % bad) and "up+down on 1 frames" in text, "verify of a branch that breaks a rule: %s" % text)
+    check(c.call("verify", branch=0, end="ram[$75C] == 99", past_end=10, rules=[]).startswith("FAIL") and len(c.call("branch_list").split("\n")) == lines and hash_of(c.call("status")) == h330,
+          "verify of an end that never comes, and nothing left behind")
+    check("does not exist" in c.err("verify", movie="no-such.fm2", end="1"), "verify of a missing movie")
+
+    check("The inputs are identical." in c.call("movie_diff", a=0, b=MOVIE), "movie_diff of the movie with itself")
+    c.call("branch_set_input", branch=bad, frame=500, inputs=["R", "R"])  # as the movie has them? whatever they were: the diff says
+    c.call("branch_splice", branch=bad, frame=1000, insert=3)
+    c.call("branch_set_input", branch=bad, frame=2000, inputs=["S", "S"])
+    c.call("branch_splice", branch=bad, frame=3000, delete=4)
+    text = c.call("movie_diff", a=0, b=bad, marks=[{"name": "page 2", "expr": page2}])
+    check("b: branch %d, 67412 frames (-1)" % bad in text and "3 frames of b are not in a" in text and "frames changed" in text and "4 frames of a are not in b" in text
+          and "page 2\t%d\t%d (+0)" % (goal, goal) in text, "movie_diff: %s" % text)
+    out = os.path.join(tmp, "diff.fm2")
+    c.call("export_fm2", path=out, branch=bad)
+    check(c.call("movie_diff", a=0, b=out).split("\n")[1:] == [l for l in text.split("\n")[1:] if "page 2" not in l and "milestone" not in l], "movie_diff with a file says the same")
+
+    # Resync: the reference's inputs laid onto a branch, segment by segment.
+    marks = [{"name": "page 2", "expr": page2}, {"name": "page 3", "expr": "ram[$6D] >= 3"}]
+    c.call("branch_select", branch=bad, frame=330)
+    text = c.call("resync", marks=marks, ref_frame=330)
+    check("2 of 2 segments replay" in text and text.count("\tsame") == 2 and "(the reference 67413: +0)" in text, "resync of a branch onto the reference: %s" % text)
+    check("branch %d: 67413 frames, identical to the movie" % bad in c.call("branch_list"), "resync made the branch the reference again")
+    for ref_frame, frame in ((335, 330), (330, 335)):
+        text = c.call("resync", marks=marks, ref_frame=ref_frame, frame=frame, slack=300)
+        m = re.search(r"^page 2\t(\d+)\t(\d+) ", text, re.M)
+        if m:  # where the segment ends, the inputs that follow are those that follow it in the reference
+            rf, hit = int(m.group(1)), int(m.group(2))
+            c.call("branch_select", branch=bad, frame=frame)
+            check("frame %d," % hit in c.call("run_until", expr=page2, limit=3000), "resync %d -> %d: the mark holds where it says: %s" % (ref_frame, frame, text))
+            body = lambda t: [l.split(": ", 1)[1] for l in t.split("\n")[1:]]
+            check(body(c.call("inputs", branch=bad, n=40, **{"from": hit})) == body(c.call("inputs", branch=0, n=40, **{"from": rf})), "resync %d -> %d: the next segment's inputs start at the mark" % (ref_frame, frame))
+        else:
+            check("BROKEN" in text and "it starts at frame %d" % frame in text, "resync %d -> %d: %s" % (ref_frame, frame, text))
+    text = c.call("resync", marks=marks, ref_frame=330, fail="1")
+    check("BROKEN: the fail condition held at frame 331" in text and "0 of 2 segments replay" in text and "starts at frame 330" in text, "resync that breaks: %s" % text)
+    check("cannot be branch 0" in c.err("resync", branch=0, marks=marks), "resync of branch 0")
+    c.call("branch_select", branch=0, frame=330)
+    c.call("branch_delete", branch=bad)
+
+    # More branches than there used to be room for: they share what they have in common.
+    made = [int(re.search(r"Branch (\d+)", c.call("branch_new", select=False, **{"from": 0})).group(1)) for _ in range(100)]
+    check(len(set(made)) == 100 and hash_of(c.call("branch_select", branch=made[-1], frame=330)) == h330, "a hundred branches")
+    c.call("branch_set_input", frame=331, inputs=["L"], repeat=4)
+    check(hash_of(c.call("seek", frame=340)) != hash_of(c.call("branch_select", branch=made[0], frame=340)), "a branch that is edited leaves the others as they were")
+    c.call("branch_select", branch=0, frame=330)
+    for b in made:
+        c.call("branch_delete", branch=b)
+    check(hash_of(c.call("seek", frame=5000)) == hash_of(c.call("branch_select", branch=0, frame=5000)) and len(c.call("branch_list").split("\n")) == 1, "the movie is still whole")
+
+    # The check outside pnes, with a stand-in for FCEUX that knows nothing.
+    text = c.call("verify_fceux", branch=0, frames=[100, 200, 300])
+    check("gave its RAM at 2 of 3 frames" in text and "frame 100: " in text and "bytes, first at $" in text and "did not get to frame 300" in text, "verify_fceux: %s" % text)
+    c.close()
+    c = Client(data, {"PNES_TAS_FCEUX": None})
+    c.call("load", rom=ROM, fm2=MOVIE)
+    check("PNES_TAS_FCEUX is not set" in c.err("verify_fceux"), "verify_fceux without FCEUX")
+    c.close()
 
 
 def stat_rows(text):
@@ -1181,6 +1363,7 @@ def main():
         test_units()
         c = test_protocol(os.path.join(tmp, "data"))
         test_session(c, os.path.join(tmp, "data"), tmp)
+        test_features(os.path.join(tmp, "datafeat"), tmp)
         test_stats(os.path.join(tmp, "datastats"))
         test_studio_session(tmp)
         test_gui(os.path.join(tmp, "datagui"), tmp)

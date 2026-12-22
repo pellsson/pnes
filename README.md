@@ -119,9 +119,11 @@ Switch tabs with `Alt+1` through `Alt+4`:
 
 ### MCP Tooling (`mcp/server.py` + `bin/pnes-tas`)
 
-The MCP server exposes ~49 tools covering:
+The MCP server exposes ~60 tools covering:
 
-- **Search:** Exhaustive brute-force (`search_start`, up to 64 frames with custom goal/prune expressions), multi-threaded beam search (`beam_search`, with custom score, bucket, and state-hash expressions), randomized glitch fuzzing (`glitch_hunt`), and frame-by-frame movie scanning (`scan`).
+- **Search:** Exhaustive brute-force (`search_start`, up to 64 frames with custom goal/prune expressions), multi-threaded beam search (`beam_search`, with custom score, bucket, and state-hash expressions, and up to four objectives that share the width), randomized glitch fuzzing (`glitch_hunt`), and frame-by-frame movie scanning (`scan`).
+- **Experiments:** Batches of small changes replayed against a condition (`variants`: waits, alternative inputs, pokes), the same inputs under other random numbers (`seed_survey`), carrying a change through the rest of a movie segment by segment (`resync`), and named states that keep a poked console to return to (`state_save`, `state_load`).
+- **Checks:** Category input rules (`check_inputs`), a pass/fail replay of the exported movie from power-on (`verify`), input comparison of two movies (`movie_diff`), and a RAM comparison against FCEUX (`verify_fceux`, needs `PNES_TAS_FCEUX`).
 - **Movies & Branches:** Non-destructive branching (`branch_new`, `branch_select`, `branch_set_input`, `branch_splice`, `branch_delete`), `.fm2` export (`export_fm2`), and side-by-side GUI launch (`open_gui`).
 - **Inspection & Debugging:** Frame stepping, breakpoints (`run_until`), 6502 disassembly (`disasm`), RAM read/write (`read_ram`, `poke`), watchpoints, code coverage (`coverage`), split tables (`milestones`), and multi-frame telemetry (`series`).
 - **Persistence:** Per-ROM RAM labels (`label_set`, `label_list`) and research notes (`note_add`, `note_list`) stored under `mcp/data/<rom-md5>/`.
