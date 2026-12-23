@@ -76,13 +76,14 @@ static bool jfind_str(const char *s, const char *key, char *out, size_t cap)
 
 static void parse_history(stats_view_t *sv, const char *json)
 {
+	const int had = sv->num_history;
 	sv->num_history = 0;
 	const char *p = strstr(json, "\"history\"");
 	if(!p) return;
 	p = strchr(p, '[');
 	if(!p) return;
 	++p;
-	while(*p && (']' != *p) && (sv->num_history < STATS_MAX_HISTORY))
+	while(*p && (']' != *p))
 	{
 		const char *ob = strchr(p, '{');
 		if(!ob) break;
@@ -94,8 +95,18 @@ static void parse_history(stats_view_t *sv, const char *json)
 		{
 			memcpy(item, ob, ilen);
 			item[ilen] = 0;
+			if(sv->num_history == sv->cap_history)
+			{
+				sv->cap_history = sv->cap_history ? (sv->cap_history * 2) : 256;
+				sv->history = (stats_hist_item_t *)realloc(sv->history, (size_t)sv->cap_history * sizeof(*sv->history));
+				if(!sv->history)
+				{
+					abort();
+				}
+			}
 			stats_hist_item_t *h = sv->history + sv->num_history;
 			memset(h, 0, sizeof(*h));
+			jfind_dbl(item, "ts", &h->ts);
 			jfind_str(item, "tool", h->tool, sizeof(h->tool));
 			jfind_u64(item, "delta_frames", &h->delta_frames);
 			jfind_dbl(item, "delta_seconds", &h->delta_seconds);
@@ -105,6 +116,19 @@ static void parse_history(stats_view_t *sv, const char *json)
 		}
 		p = cb + 1;
 	}
+	// A list that is scrolled down stays on the rows it shows: the new ones come in above them.
+	if((sv->log_scroll > 0) && (sv->num_history > had))
+	{
+		sv->log_scroll += sv->num_history - had;
+	}
+}
+
+void stats_view_free(stats_view_t *sv)
+{
+	free(sv->history);
+	sv->history = NULL;
+	sv->num_history = 0;
+	sv->cap_history = 0;
 }
 
 void stats_view_init(stats_view_t *sv, const char *save_dir)
@@ -124,6 +148,7 @@ void stats_view_reset_files(stats_view_t *sv)
 	char saved_stats[1024], saved_live[1024];
 	snprintf(saved_stats, sizeof(saved_stats), "%s", sv->stats_path);
 	snprintf(saved_live, sizeof(saved_live), "%s", sv->live_path);
+	stats_view_free(sv);
 	memset(sv, 0, sizeof(*sv));
 	snprintf(sv->stats_path, sizeof(sv->stats_path), "%s", saved_stats);
 	snprintf(sv->live_path, sizeof(sv->live_path), "%s", saved_live);
@@ -325,7 +350,7 @@ static bool hist_rate_meaningful(const stats_hist_item_t *h)
 	return true;
 }
 
-void stats_view_draw(const stats_view_t *sv, Rectangle rect, Font font_reg, Font font_bold)
+void stats_view_draw(stats_view_t *sv, Rectangle rect, Font font_reg, Font font_bold, bool allow_input)
 {
 	DrawRectangleRec(rect, TUI_BG);
 	BeginScissorMode((int)rect.x, (int)rect.y, (int)rect.width, (int)rect.height);
@@ -530,14 +555,22 @@ void stats_view_draw(const stats_view_t *sv, Rectangle rect, Font font_reg, Font
 			tui_hline(chart_r.x + 1.0f, gy, chart_r.width - 2.0f, (Color){ 26, 32, 46, 255 });
 		}
 
-		if(sv->num_history > 0)
+		// The last calls that emulated anything, the newest to the right.
+		int shown[36];
+		int bars = 0;
+		for(int i = sv->num_history - 1; (i >= 0) && (bars < 36); --i)
 		{
-			const int bars = (sv->num_history > 36) ? 36 : sv->num_history;
-			const int start = sv->num_history - bars;
+			if(sv->history[i].delta_frames > 0)
+			{
+				shown[bars++] = i;
+			}
+		}
+		if(bars > 0)
+		{
 			const float bw = (chart_r.width - 12.0f) / (float)bars;
 			for(int i = 0; i < bars; ++i)
 			{
-				const stats_hist_item_t *h = sv->history + start + i;
+				const stats_hist_item_t *h = sv->history + shown[bars - 1 - i];
 				const float frac = (float)h->delta_frames / (float)max_df;
 				float bh = frac * (chart_r.height - 14.0f);
 				if(bh < 3.0f) bh = 3.0f;
@@ -555,21 +588,87 @@ void stats_view_draw(const stats_view_t *sv, Rectangle rect, Font font_reg, Font
 
 		// Monospace table header + rows
 		float ty = chart_r.y + chart_r.height + 12.0f;
-		DrawTextEx(font_bold, "TOOL                FRAMES ADDED     DURATION    RATE", (Vector2){ right_r.x + 16.0f, ty }, 12.5f, 0.0f, TUI_MUTED);
+		char head[96];
+		snprintf(head, sizeof(head), "TIME      TOOL                FRAMES ADDED     DURATION    RATE     (%d calls)", sv->num_history);
+		DrawTextEx(font_bold, head, (Vector2){ right_r.x + 16.0f, ty }, 12.5f, 0.0f, TUI_MUTED);
 		ty += 18.0f;
 		tui_hline(right_r.x + 14.0f, ty, right_r.width - 28.0f, TUI_BORDER);
 		ty += 6.0f;
 
+		// Every call, the newest first: as many rows as there is room for, and the rest scrolled to with the
+		// wheel, the keys or the bar.
 		const float max_ty = right_r.y + right_r.height - 18.0f;
+		const float row_h = 20.0f;
+		const int vis = ((max_ty - ty) > row_h) ? (int)((max_ty - ty) / row_h) : 1;
+		const int max_scroll = (sv->num_history > vis) ? (sv->num_history - vis) : 0;
+		const Rectangle list_r = { right_r.x + 14.0f, ty - 2.0f, right_r.width - 28.0f, (float)vis * row_h };
+		const Rectangle bar_r = { right_r.x + right_r.width - 12.0f, list_r.y, 8.0f, list_r.height };
+		if(allow_input)
+		{
+			const Vector2 mp = GetMousePosition();
+			if(CheckCollisionPointRec(mp, right_r))
+			{
+				const float wh = GetMouseWheelMove();
+				if(0.0f != wh) sv->log_scroll -= (int)(wh * 3.0f);
+			}
+			if(tui_key_repeat(KEY_PAGE_DOWN, &sv->key_repeat_ms)) sv->log_scroll += (vis > 2) ? (vis - 1) : 1;
+			else if(tui_key_repeat(KEY_PAGE_UP, &sv->key_repeat_ms)) sv->log_scroll -= (vis > 2) ? (vis - 1) : 1;
+			else if(tui_key_repeat(KEY_DOWN, &sv->key_repeat_ms)) sv->log_scroll += 1;
+			else if(tui_key_repeat(KEY_UP, &sv->key_repeat_ms)) sv->log_scroll -= 1;
+			else if(IsKeyPressed(KEY_HOME)) sv->log_scroll = 0;
+			else if(IsKeyPressed(KEY_END)) sv->log_scroll = max_scroll;
+
+			if(max_scroll > 0)
+			{
+				float thumb_h = bar_r.height * ((float)vis / (float)sv->num_history);
+				if(thumb_h < 24.0f) thumb_h = 24.0f;
+				const float travel = bar_r.height - thumb_h;
+				const float thumb_y = bar_r.y + ((travel > 0.0f) ? (travel * ((float)sv->log_scroll / (float)max_scroll)) : 0.0f);
+				const Rectangle grab_r = { bar_r.x - 4.0f, bar_r.y, bar_r.width + 8.0f, bar_r.height };
+				if(!sv->log_drag && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(mp, grab_r))
+				{
+					sv->log_drag = true;
+					sv->log_drag_offset = ((mp.y >= thumb_y) && (mp.y <= (thumb_y + thumb_h))) ? (mp.y - thumb_y) : (thumb_h * 0.5f);
+				}
+				if(sv->log_drag && IsMouseButtonDown(MOUSE_BUTTON_LEFT) && (travel > 0.0f))
+				{
+					sv->log_scroll = (int)((((mp.y - sv->log_drag_offset - bar_r.y) / travel) * (float)max_scroll) + 0.5f);
+				}
+			}
+		}
+		if(!allow_input || !IsMouseButtonDown(MOUSE_BUTTON_LEFT) || (0 == max_scroll))
+		{
+			sv->log_drag = false;
+		}
+		if(sv->log_scroll > max_scroll) sv->log_scroll = max_scroll;
+		if(sv->log_scroll < 0) sv->log_scroll = 0;
+		if(max_scroll > 0)
+		{
+			float thumb_h = bar_r.height * ((float)vis / (float)sv->num_history);
+			if(thumb_h < 24.0f) thumb_h = 24.0f;
+			const float thumb_y = bar_r.y + ((bar_r.height - thumb_h) * ((float)sv->log_scroll / (float)max_scroll));
+			DrawRectangleRec(bar_r, (Color){ 16, 20, 30, 255 });
+			DrawRectangle((int)bar_r.x, (int)thumb_y, (int)bar_r.width, (int)thumb_h, sv->log_drag ? TUI_CYAN : (Color){ 100, 116, 139, 200 });
+		}
+
 		int row_n = 0;
-		for(int i = sv->num_history - 1; (i >= 0) && (ty < max_ty); --i, ++row_n)
+		for(int i = sv->num_history - 1 - sv->log_scroll; (i >= 0) && (row_n < vis); --i, ++row_n)
 		{
 			const stats_hist_item_t *h = sv->history + i;
-			if(0 == (row_n & 1))
+			if(0 == ((sv->num_history - 1 - i) & 1))
 			{
 				DrawRectangle((int)(right_r.x + 14.0f), (int)(ty - 2.0f), (int)(right_r.width - 28.0f), 19, TUI_BG);
 			}
-			char dfc[40], rate_str[40], line[180];
+			char dfc[40], rate_str[40], line[200], when[16] = "--:--:--";
+			if(h->ts > 0.0)
+			{
+				const time_t at = (time_t)h->ts;
+				const struct tm *tm = localtime(&at);
+				if(tm)
+				{
+					strftime(when, sizeof(when), "%H:%M:%S", tm);
+				}
+			}
 			if(h->delta_frames > 0)
 			{
 				char tmp[32];
@@ -590,9 +689,9 @@ void stats_view_draw(const stats_view_t *sv, Rectangle rect, Font font_reg, Font
 			{
 				snprintf(rate_str, sizeof(rate_str), "-");
 			}
-			snprintf(line, sizeof(line), "%-18s  %14s   %7.2fs   %s", h->tool, dfc, h->delta_seconds, rate_str);
-			DrawTextEx(font_reg, line, (Vector2){ right_r.x + 16.0f, ty }, 13.0f, 0.0f, (0 == row_n) ? TUI_BRIGHT : TUI_TEXT);
-			ty += 20.0f;
+			snprintf(line, sizeof(line), "%s  %-18.18s  %14s   %7.2fs   %s", when, h->tool, dfc, h->delta_seconds, rate_str);
+			DrawTextEx(font_reg, line, (Vector2){ right_r.x + 16.0f, ty }, 13.0f, 0.0f, (i == (sv->num_history - 1)) ? TUI_BRIGHT : TUI_TEXT);
+			ty += row_h;
 		}
 	}
 

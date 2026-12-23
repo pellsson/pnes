@@ -44,8 +44,17 @@ bool agent_clean_all(const char *repo_root);
 // Clean all targets, then install the selected agent's config from repo_root/.no-agent-access/.
 bool agent_install(const char *repo_root, agent_kind_t kind, char *err, size_t err_size);
 
-// Build the initial prompt string for the selected workflow.
-void agent_build_prompt(studio_workflow_t wf, const char *rom_rel, const char *replay_rel, const char *goal, const studio_bookmark_list_t *bms, char *out, size_t out_size);
+// A goal longer than this is not handed to the agent on its command line, which has its limits: it is put in a
+// file, and the prompt says where.
+#define AGENT_GOAL_INLINE_MAX	1500
+
+// Build the initial prompt string for the selected workflow. goal_file is where a goal that is too long for the
+// command line was written (agent_goal_file): the prompt then names it in place of the goal. NULL to have the
+// goal in the prompt whatever its length, which is how the user is shown it.
+void agent_build_prompt(studio_workflow_t wf, const char *rom_rel, const char *replay_rel, const char *goal, const char *goal_file, const studio_bookmark_list_t *bms, char *out, size_t out_size);
+// Writes a goal that is too long for the command line to `path`. False when the goal is not that long, or could
+// not be written: it is then to go in the prompt.
+bool agent_goal_file(const char *goal, const char *path);
 
 // Which conversation a launch is for. All NULL or empty: a new one, with whatever id the CLI gives it.
 typedef struct agent_launch

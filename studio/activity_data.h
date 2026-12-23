@@ -6,18 +6,21 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-#define ACTIVITY_MAX_ITEMS		200
-#define ACTIVITY_MAX_FINDINGS	128
-#define ACTIVITY_MAX_PASSES		16
+// There is no most of anything here: every update, pass and finding of the files is kept, and every text whole.
+// The texts are never NULL.
 
 typedef struct activity_item
 {
 	int id;
 	char time[16];
 	char kind[24];
-	char message[256];
+	char *message;
 	int frame;
 	char screenshot[1024];
+	// The view's, and forgotten when the file is read again: its picture, and how high its message is at a width.
+	int thumb;
+	float text_w;
+	float text_h;
 }
 activity_item_t;
 
@@ -25,14 +28,15 @@ typedef struct finding_item
 {
 	int id;
 	char type[32];
-	char title[160];
-	char description[1024];
+	char *title;
+	char *description;
 	int start_frame;
 	int hit_frame;
 	int frames_saved;
 	bool verified;
 	char fm2[1024];
 	char screenshot[1024];
+	int thumb;	// the view's
 }
 finding_item_t;
 
@@ -43,7 +47,7 @@ typedef struct finding_pass
 	int id;
 	char started[32];
 	char ended[32];			// empty while it is still going on
-	char summary[1024];
+	char *summary;
 	char movie[1024];		// the whole movie the pass made, and the one it was made from: empty where there is none
 	char original[1024];
 	int movie_frames;
@@ -65,17 +69,19 @@ typedef struct activity_data
 	u64 activity_mtime;
 	u64 findings_mtime;
 
-	activity_item_t items[ACTIVITY_MAX_ITEMS];
+	activity_item_t *items;
 	int num_items;
+	int cap_items;
 
-	// The passes, oldest first. When there are more of them or of their findings than there is room for, the
-	// oldest passes are the ones left out.
+	// The passes, oldest first.
 	bool has_findings;
 	char findings_rom[256];
-	finding_pass_t passes[ACTIVITY_MAX_PASSES];
+	finding_pass_t *passes;
 	int num_passes;
-	finding_item_t findings[ACTIVITY_MAX_FINDINGS];
+	int cap_passes;
+	finding_item_t *findings;
 	int num_findings;
+	int cap_findings;
 
 	// What was there when the tab was last looked at: its badge says what came since.
 	int seen_item;			// the id of the last update
@@ -91,7 +97,9 @@ bool jfind_str_in(const char *s, const char *end, const char *key, char *out, si
 // Lower case letters and digits with single dashes between them: "item" if nothing is left.
 void studio_make_slug(const char *src, char *out, size_t cap);
 
+// Of one that was not initialized before: what it holds is not freed.
 void activity_data_init(activity_data_t *ad, const char *dir);
+void activity_data_free(activity_data_t *ad);
 void activity_data_reset_files(activity_data_t *ad);
 // Returns true if either activity or findings changed on disk.
 bool activity_data_poll(activity_data_t *ad);

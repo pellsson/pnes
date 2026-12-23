@@ -7,6 +7,10 @@
 typedef struct hit_list
 {
 	u32 count;
+	// Of a full list, the hit that every other is better than: one that is no better than it is not looked at
+	// any further, which is most of them. Not known after the list was written to.
+	u32 worst;
+	bool worst_known;
 	search_hit_t hit[SEARCH_MAX_RESULTS];
 }
 hit_list_t;
@@ -262,6 +266,12 @@ static void hit_list_add(const search_spec_t *spec, hit_list_t *l, const search_
 	const bool dedup = dedups(spec);
 	u32 worst = 0;
 
+	// No better than the worst of a full list: no better than the one with its key either, if there is one.
+	if((SEARCH_MAX_RESULTS == l->count) && l->worst_known && !search_hit_better(spec, h, l->hit + l->worst))
+	{
+		return;
+	}
+
 	for(u32 i = 0; i < l->count; ++i)
 	{
 		search_hit_t *o = l->hit + i;
@@ -275,6 +285,7 @@ static void hit_list_add(const search_spec_t *spec, hit_list_t *l, const search_
 			if(search_hit_better(spec, h, o))
 			{
 				*o = *h;
+				l->worst_known = false;
 			}
 			return;
 		}
@@ -287,10 +298,17 @@ static void hit_list_add(const search_spec_t *spec, hit_list_t *l, const search_
 	if(l->count < SEARCH_MAX_RESULTS)
 	{
 		l->hit[l->count++] = *h;
+		l->worst_known = false;
 	}
 	else if(search_hit_better(spec, h, l->hit + worst))
 	{
 		l->hit[worst] = *h;
+		l->worst_known = false;
+	}
+	else
+	{
+		l->worst = worst;
+		l->worst_known = true;
 	}
 }
 

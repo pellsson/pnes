@@ -37,13 +37,17 @@ endef
 	CWARNFLAGS+=/W4 /wd4200 /wd4201 /wd5287 /WX
 	CFLAGS=/nologo
 	LDFLAGS=/NOLOGO kernel32.lib user32.lib
+	# The CRT is linked statically (/MT, /MTd in debug): nothing we build needs the VC++
+	# redistributable. thirdparty/raylib has a library for each.
 	ifeq ($(debug),yes)
-		CFLAGS+=/Od /Zi
+		CFLAGS+=/MTd /Od /Zi
+		RAYLIB_LIB=raylibd.lib
 		DEFINES+=PNES_DEBUG
 		LDFLAGS+=/DEBUG
 		AFLAGS+=-DPNES_DEBUG
 	else
-		CFLAGS+=/O2
+		CFLAGS+=/MT /O2
+		RAYLIB_LIB=raylib.lib
 	endif
 	LDOUT=/OUT:
 else

@@ -14,6 +14,8 @@ AGENTS.md
 GEMINI.md
 *.nes
 /pnes-v*.exe
+/pnes-win64-v*.zip
+/pnes-win64-v*.zip.tmp
 __pycache__/
 save/
 results/

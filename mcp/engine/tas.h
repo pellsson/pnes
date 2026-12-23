@@ -10,7 +10,7 @@
 // The engines do not leave bit-identical states: keyframes only come from the interpreter.
 
 #define TAS_KEYFRAME_INTERVAL	128
-#define TAS_MAX_BRANCHES		256
+#define TAS_MAX_BRANCHES		4096
 
 #define TAS_CMD_RESET	0x01
 #define TAS_CMD_POWER	0x02

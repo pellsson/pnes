@@ -18,6 +18,9 @@
 #define SESSION_LOGS		"logs"			// what was said and done: the chat, the activity, the statistics
 #define SESSION_ACTIVITY	"logs/activity"	// the pictures of the activity
 #define SESSION_TEMP		"temp"			// what is of use only while the session is open: where the Playground was, how far a search is
+// What the user asks for is as long as the field it is typed into takes (TEXT_EDIT_CAP).
+#define SESSION_GOAL_MAX	16384
+
 typedef struct studio_session
 {
 	char id[128];			// the directory's name: the session's name, or its ROM without one, numbered if taken
@@ -35,7 +38,7 @@ typedef struct studio_session
 	char rom_id[41];
 	char replay_path[1024];
 	char replay_rel[1024];
-	char goal[1024];
+	char goal[SESSION_GOAL_MAX];
 	char native_id[128];	// the agent CLI's id for the conversation, where studio chose it (Claude)
 	bool setup;				// it has its bookmarks, but no agent was started on it yet
 	bool has_findings;		// not in session.json: whether findings were reported

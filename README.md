@@ -20,7 +20,8 @@ Accuracy is targeted to game execution and FCEUX/BizHawk movie sync. Audio (APU)
 - **Compiler:** GCC or Clang on Linux; MSVC (`cl.exe`) on Windows
 - **Assembler:** `nasm`
 - **Python 3:** Required at build time to generate opcode/decoder/emitter tables (`libpnes/gen/`) and at runtime for `mcp/server.py`
-- **Raylib:** System `-lraylib` on Linux; bundled in `thirdparty/raylib/` on Windows
+- **Raylib:** System `-lraylib` on Linux; bundled in `thirdparty/raylib/` on Windows (6.2, static, one library for `/MT` and one for `/MTd`; `thirdparty\raylib\build-windows.bat [tag]` rebuilds them)
+- **C runtime (Windows):** linked statically (`/MT`, `/MTd` with `debug=yes`), so the binaries need no VC++ redistributable
 
 ### Commands
 
@@ -60,6 +61,20 @@ Pass as `key=value` arguments to `make` or `make-windows.bat`:
 - `pnes-studio` / `pnes-studio.exe` — Desktop TAS studio
 - `pnes-tas` / `pnes-tas.exe` — Native search/branch engine driven by `mcp/server.py`
 - `test`, `tas-test`, `studio-test` — Test executables
+
+### Release (Windows)
+
+```bat
+release-windows.bat 1.0             :: clean build, then pnes-win64-v1.0.zip in the repository root
+```
+
+The zip is plain, with no installer: `bin/` (`pnes.exe`, `pnes-studio.exe`, `pnes-tas.exe`), `mcp/server.py`, the agent templates and skills (`.no-agent-access/`), the fonts, the README and the licences. ROMs, movies and labels are not in it, and Python 3 is something the user installs. `build/release.py` decides what goes in, and refuses binaries that are not linked against the static CRT.
+
+Pushing a tag `pnes-v<version>` runs the same script on GitHub (`.github/workflows/release.yml`) and attaches the zip to a release of that tag:
+
+```bash
+git tag pnes-v1.0 && git push origin pnes-v1.0
+```
 
 ### Running Tests
 
@@ -133,7 +148,7 @@ The MCP server exposes ~60 tools covering:
 - **User configuration:** `~/.config/pnes-studio/config` (or `$XDG_CONFIG_HOME/pnes-studio/config`) on Linux; `%APPDATA%\pnes-studio\config` on Windows.
 - **Sessions:** Stored under `<config-dir>/session/<session-id>/` with:
   - `session.json` — Metadata, ROM/replay paths, agent/model/effort, workflow, goal
-  - `findings/` — `findings.json`, `report.md`, exported `.fm2` movies, and finding screenshots
+  - `findings/` — `findings.json`, `report.md` (the write-up of each pass as the agent wrote it when it ended the pass, with a table of the files), exported `.fm2` movies, and finding screenshots
   - `bookmarks/` — Session `.pnessave` bookmarks
   - `logs/` — `activity.json`, `stats.json`, activity screenshots, and terminal chat logs
   - `temp/` — Live stats and temporary playground state
@@ -258,3 +273,9 @@ Supported iNES mappers (sub-mapper 0 only):
 - **Replay formats:** FCEUX `.fm2` (`recording_fm2.c`), BizHawk `.bk2` (`recording_bk2.c`), and native `.pnessave` save states/bookmarks (`savestate.c`, which store snapshot + full input/command log for rebuild and rewind).
 - **FCEUX quirk mode (`pnes_set_fceux_quirks`):** Enabled automatically when loading `.fm2` movies; matches FCEUX's 2-frame power-on/reset NMI suppression, 512-cycle OAM DMA stall, odd-frame dot skipping, NMI timing, controller open-bus (`$40`/`$41`), and `$2004` bus-value read behavior.
 - **Known limitations:** No APU/audio emulation; mid-frame `$2007`/`$2002` reads that depend on dot-by-dot rendering state (`RefreshAddr`) are not emulated.
+
+---
+
+## License
+
+MIT: see `LICENSE`. raylib (zlib licence) is linked into the Windows binaries, and the DejaVu fonts are shipped in `studio/assets/`; their licences are in `thirdparty/raylib/LICENSE` and `studio/assets/DejaVu-LICENSE.txt`.

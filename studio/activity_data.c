@@ -68,6 +68,63 @@ bool jfind_str_in(const char *s, const char *end, const char *key, char *out, si
 	return true;
 }
 
+// The same, whole, however long it is: to be freed. Empty when there is none.
+static char *jfind_str_dup(const char *s, const char *end, const char *key)
+{
+	const size_t cap = (size_t)(end - s) + 1;
+	char *out = (char *)malloc(cap);
+	if(!out)
+	{
+		abort();
+	}
+	if(!jfind_str_in(s, end, key, out, cap))
+	{
+		out[0] = 0;
+	}
+	char *fit = (char *)realloc(out, strlen(out) + 1);
+	return fit ? fit : out;
+}
+
+// Room for one more of what an array holds.
+static void *one_more(void *arr, int num, int *cap, size_t size)
+{
+	if(num < *cap)
+	{
+		return arr;
+	}
+	*cap = *cap ? (*cap * 2) : 32;
+	arr = realloc(arr, (size_t)*cap * size);
+	if(!arr)
+	{
+		abort();
+	}
+	return arr;
+}
+
+static void drop_items(activity_data_t *ad)
+{
+	for(int i = 0; i < ad->num_items; ++i)
+	{
+		free(ad->items[i].message);
+	}
+	ad->num_items = 0;
+}
+
+static void drop_findings(activity_data_t *ad)
+{
+	for(int i = 0; i < ad->num_findings; ++i)
+	{
+		free(ad->findings[i].title);
+		free(ad->findings[i].description);
+	}
+	for(int i = 0; i < ad->num_passes; ++i)
+	{
+		free(ad->passes[i].summary);
+	}
+	ad->num_findings = 0;
+	ad->num_passes = 0;
+}
+
 // Find matching '}' for an object starting at `ob` (respecting quoted strings).
 static const char *find_obj_end(const char *ob)
 {
@@ -122,19 +179,20 @@ static void find_media(const activity_data_t *ad, char *path, size_t size)
 
 static void parse_activity_json(activity_data_t *ad, const char *json)
 {
-	ad->num_items = 0;
+	drop_items(ad);
 	const char *p = strstr(json, "\"items\"");
 	if(!p) return;
 	p = strchr(p, '[');
 	if(!p) return;
 	++p;
-	while(*p && (']' != *p) && (ad->num_items < ACTIVITY_MAX_ITEMS))
+	while(*p && (']' != *p))
 	{
 		while(*p && ('{' != *p) && (']' != *p)) ++p;
 		if('{' != *p) break;
 		const char *cb = find_obj_end(p);
 		if(!cb) break;
 
+		ad->items = (activity_item_t *)one_more(ad->items, ad->num_items, &ad->cap_items, sizeof(*ad->items));
 		activity_item_t *it = ad->items + ad->num_items;
 		memset(it, 0, sizeof(*it));
 		s64 id = 0, fr = 0;
@@ -142,32 +200,12 @@ static void parse_activity_json(activity_data_t *ad, const char *json)
 		if(jfind_int_in(p, cb, "frame", &fr)) it->frame = (int)fr;
 		jfind_str_in(p, cb, "time", it->time, sizeof(it->time));
 		jfind_str_in(p, cb, "kind", it->kind, sizeof(it->kind));
-		jfind_str_in(p, cb, "message", it->message, sizeof(it->message));
+		it->message = jfind_str_dup(p, cb, "message");
 		jfind_str_in(p, cb, "screenshot", it->screenshot, sizeof(it->screenshot));
 		find_media(ad, it->screenshot, sizeof(it->screenshot));
 		++ad->num_items;
 		p = cb + 1;
 	}
-}
-
-// Room for one more pass, or for one more finding of the last pass: the oldest pass is left out for it. There
-// is none to leave out when the last pass is all there is.
-static bool drop_oldest_pass(activity_data_t *ad)
-{
-	if(ad->num_passes < 2)
-	{
-		return false;
-	}
-	const int n = ad->passes[0].count;
-	memmove(ad->findings, ad->findings + n, (size_t)(ad->num_findings - n) * sizeof(*ad->findings));
-	ad->num_findings -= n;
-	memmove(ad->passes, ad->passes + 1, (size_t)(ad->num_passes - 1) * sizeof(*ad->passes));
-	--ad->num_passes;
-	for(int i = 0; i < ad->num_passes; ++i)
-	{
-		ad->passes[i].first -= n;
-	}
-	return true;
 }
 
 // The object an array has next, from inside the array: NULL when it has no more.
@@ -187,16 +225,14 @@ static void parse_pass(activity_data_t *ad, const char *json, const char *end)
 	const char *hdr_end = (arr && (arr < end)) ? arr : end;
 	s64 v = 0;
 
-	while((ad->num_passes >= ACTIVITY_MAX_PASSES) && drop_oldest_pass(ad))
-	{
-	}
+	ad->passes = (finding_pass_t *)one_more(ad->passes, ad->num_passes, &ad->cap_passes, sizeof(*ad->passes));
 	finding_pass_t *ps = ad->passes + ad->num_passes;
 	memset(ps, 0, sizeof(*ps));
 	ps->id = ad->num_passes ? (ps[-1].id + 1) : 1;
 	if(jfind_int_in(json, hdr_end, "pass", &v)) ps->id = (int)v;
 	jfind_str_in(json, hdr_end, "started", ps->started, sizeof(ps->started));
 	jfind_str_in(json, hdr_end, "ended", ps->ended, sizeof(ps->ended));
-	jfind_str_in(json, hdr_end, "summary", ps->summary, sizeof(ps->summary));
+	ps->summary = jfind_str_dup(json, hdr_end, "summary");
 	jfind_str_in(json, hdr_end, "movie", ps->movie, sizeof(ps->movie));
 	jfind_str_in(json, hdr_end, "original", ps->original, sizeof(ps->original));
 	ps->movie_frames = jfind_int_in(json, hdr_end, "movie_frames", &v) ? (int)v : 0;
@@ -211,12 +247,7 @@ static void parse_pass(activity_data_t *ad, const char *json, const char *end)
 	{
 		const char *cb = find_obj_end(p);
 		if(!cb || (cb >= end)) break;
-		while((ad->num_findings >= ACTIVITY_MAX_FINDINGS) && drop_oldest_pass(ad))
-		{
-		}
-		if(ad->num_findings >= ACTIVITY_MAX_FINDINGS) break;
-
-		ps = ad->passes + ad->num_passes - 1;
+		ad->findings = (finding_item_t *)one_more(ad->findings, ad->num_findings, &ad->cap_findings, sizeof(*ad->findings));
 		finding_item_t *f = ad->findings + ad->num_findings;
 		memset(f, 0, sizeof(*f));
 		f->start_frame = -1;
@@ -229,8 +260,8 @@ static void parse_pass(activity_data_t *ad, const char *json, const char *end)
 		if(jfind_int_in(p, cb, "frames_saved", &v)) f->frames_saved = (int)v;
 		jfind_bool_in(p, cb, "verified", &f->verified);
 		jfind_str_in(p, cb, "type", f->type, sizeof(f->type));
-		jfind_str_in(p, cb, "title", f->title, sizeof(f->title));
-		jfind_str_in(p, cb, "description", f->description, sizeof(f->description));
+		f->title = jfind_str_dup(p, cb, "title");
+		f->description = jfind_str_dup(p, cb, "description");
 		jfind_str_in(p, cb, "fm2", f->fm2, sizeof(f->fm2));
 		jfind_str_in(p, cb, "screenshot", f->screenshot, sizeof(f->screenshot));
 		find_media(ad, f->fm2, sizeof(f->fm2));
@@ -251,8 +282,7 @@ static void parse_findings_json(activity_data_t *ad, const char *json)
 
 	ad->has_findings = true;
 	ad->findings_rom[0] = 0;
-	ad->num_passes = 0;
-	ad->num_findings = 0;
+	drop_findings(ad);
 	jfind_str_in(json, hdr_end, "rom", ad->findings_rom, sizeof(ad->findings_rom));
 
 	if(!arr)
@@ -283,6 +313,22 @@ void activity_data_init(activity_data_t *ad, const char *dir)
 	studio_session_path(ad->dir, SESSION_FINDINGS, NULL, ad->findings_dir, sizeof(ad->findings_dir));
 }
 
+void activity_data_free(activity_data_t *ad)
+{
+	drop_items(ad);
+	drop_findings(ad);
+	free(ad->items);
+	free(ad->passes);
+	free(ad->findings);
+	ad->items = NULL;
+	ad->passes = NULL;
+	ad->findings = NULL;
+	ad->cap_items = 0;
+	ad->cap_passes = 0;
+	ad->cap_findings = 0;
+	ad->has_findings = false;
+}
+
 void activity_data_reset_files(activity_data_t *ad)
 {
 	plat_remove_file(ad->activity_path);
@@ -291,10 +337,9 @@ void activity_data_reset_files(activity_data_t *ad)
 	ad->activity_mtime = 0;
 	ad->findings_mtime = 0;
 	ad->last_poll_ms = 0;
-	ad->num_items = 0;
+	drop_items(ad);
+	drop_findings(ad);
 	ad->has_findings = false;
-	ad->num_passes = 0;
-	ad->num_findings = 0;
 	activity_data_seen(ad);
 }
 

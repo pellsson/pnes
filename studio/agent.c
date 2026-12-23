@@ -659,8 +659,21 @@ bool agent_install(const char *repo_root, agent_kind_t kind, char *err, size_t e
 	return true;
 }
 
-void agent_build_prompt(studio_workflow_t wf, const char *rom_rel, const char *replay_rel, const char *goal, const studio_bookmark_list_t *bms, char *out, size_t out_size)
+bool agent_goal_file(const char *goal, const char *path)
 {
+	const size_t len = goal ? strlen(goal) : 0;
+	return (len > AGENT_GOAL_INLINE_MAX) && plat_write_file_atomic(path, goal, len);
+}
+
+void agent_build_prompt(studio_workflow_t wf, const char *rom_rel, const char *replay_rel, const char *goal, const char *goal_file, const studio_bookmark_list_t *bms, char *out, size_t out_size)
+{
+	// A long goal is read from its file: all of it, before anything else is done.
+	char by_file[1400];
+	if(goal_file && *goal_file && goal && (strlen(goal) > AGENT_GOAL_INLINE_MAX))
+	{
+		snprintf(by_file, sizeof(by_file), "the user wrote it at length, in the file \"%.1200s\": read all of it before anything else, and follow it", goal_file);
+		goal = by_file;
+	}
 	if(WORKFLOW_PLAYGROUND == wf)
 	{
 		out[0] = 0;
@@ -674,6 +687,7 @@ void agent_build_prompt(studio_workflow_t wf, const char *rom_rel, const char *r
 		if(goal && *goal && ((n + 64) < out_size))
 		{
 			n += (size_t)snprintf(out + n, out_size - n, " User goal/constraints: %s.", goal);
+			n = (n < out_size) ? n : (out_size - 1);
 		}
 		if((n + 140) < out_size)
 		{
@@ -691,6 +705,7 @@ void agent_build_prompt(studio_workflow_t wf, const char *rom_rel, const char *r
 	if(goal && *goal && ((n + 64) < out_size))
 	{
 		n += (size_t)snprintf(out + n, out_size - n, " Goal: %s.", goal);
+		n = (n < out_size) ? n : (out_size - 1);
 	}
 
 	if(bms && (bms->count > 0) && ((n + 64) < out_size))

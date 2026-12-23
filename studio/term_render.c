@@ -328,8 +328,76 @@ void term_renderer_input(term_renderer_t *tr, term_state_t *t, term_write_fn wri
 		}
 	}
 
+	// A program that asked for the mouse is told of the left button and of where it is dragged: the selection is
+	// its own then, of text it can scroll, which the terminal cannot for it. A drag held past the top or the bottom
+	// turns its wheel, as a selection does that is to go further than what is in sight.
+	const bool fwd_can = t->mouse_tracking && t->mouse_sgr && (NULL != write_fn);
+	bool fwd = false;
+	if(tr->fwd_down && (!fwd_can || !IsMouseButtonDown(MOUSE_BUTTON_LEFT)))
+	{
+		if(fwd_can)
+		{
+			char seq[32];
+			snprintf(seq, sizeof(seq), "\x1b[<0;%d;%dm", tr->fwd_col, tr->fwd_row);
+			send_str(write_fn, write_ctx, seq);
+		}
+		tr->fwd_down = false;
+		fwd = true; // the release is not the end of a selection of the terminal's own
+	}
+	if(fwd_can && !tr->sb_dragging && !tr->dragging && (tr->fwd_down || (hover && !shift)))
+	{
+		const int mods = (alt ? 8 : 0) | (ctrl ? 16 : 0);
+		int col = (int)((mp.x - rect.x - TERM_PAD_X) / tr->cell_w) + 1;
+		int row = (int)((mp.y - rect.y - TERM_PAD_Y) / tr->cell_h) + 1;
+		char seq[32];
+		col = (col < 1) ? 1 : ((col > t->cols) ? t->cols : col);
+		row = (row < 1) ? 1 : ((row > t->rows) ? t->rows : row);
+		fwd = true;
+
+		if(!tr->fwd_down && hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
+		{
+			tr->fwd_down = true;
+			tr->fwd_col = col;
+			tr->fwd_row = row;
+			tr->drag_scroll_next = now + 250;
+			t->sel_active = false;
+			snprintf(seq, sizeof(seq), "\x1b[<%d;%d;%dM", mods, col, row);
+			send_str(write_fn, write_ctx, seq);
+		}
+		else if(tr->fwd_down)
+		{
+			const float top_edge = rect.y + TERM_PAD_Y + (tr->cell_h * 0.6f);
+			const float bot_edge = rect.y + rect.height - TERM_PAD_Y - (tr->cell_h * 0.6f);
+			const bool past_top = mp.y < top_edge;
+			const bool past_bot = mp.y > bot_edge;
+			bool moved = (col != tr->fwd_col) || (row != tr->fwd_row);
+			if((past_top || past_bot) && (now >= tr->drag_scroll_next))
+			{
+				const float dist = past_top ? (top_edge - mp.y) : (mp.y - bot_edge);
+				snprintf(seq, sizeof(seq), "\x1b[<%d;%d;%dM", (past_top ? 64 : 65) | mods, col, row);
+				send_str(write_fn, write_ctx, seq);
+				tr->drag_scroll_next = now + ((dist > 80.0f) ? 40 : 90);
+				moved = true; // what is under the mouse is other text now
+			}
+			if(moved)
+			{
+				tr->fwd_col = col;
+				tr->fwd_row = row;
+				snprintf(seq, sizeof(seq), "\x1b[<%d;%d;%dM", 32 | mods, col, row);
+				send_str(write_fn, write_ctx, seq);
+			}
+		}
+		else if(t->mouse_motion && hover && ((col != tr->fwd_col) || (row != tr->fwd_row)))
+		{
+			tr->fwd_col = col;
+			tr->fwd_row = row;
+			snprintf(seq, sizeof(seq), "\x1b[<%d;%d;%dM", 35 | mods, col, row);
+			send_str(write_fn, write_ctx, seq);
+		}
+	}
+
 	// Mouse click/drag selection with edge auto-scroll into scrollback (auto-copies on release!)
-	if(!tr->sb_dragging)
+	if(!tr->sb_dragging && !fwd)
 	{
 		const int mc = (int)((mp.x - rect.x - TERM_PAD_X) / tr->cell_w);
 		const int mr = (int)((mp.y - rect.y - TERM_PAD_Y) / tr->cell_h);

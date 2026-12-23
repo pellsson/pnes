@@ -11,7 +11,8 @@ ifeq ($(platform),windows)
 	ICON_RES=$(OBJDIR)/pnes.res
 	INCLUDES+=../thirdparty/raylib/include
 	LIBDIRS=../thirdparty/raylib/lib
-	LIBS=gdi32.lib msvcrt.lib winmm.lib shell32.lib user32.lib raylib.lib
+	# raylib first: it has a CloseWindow and a ShowCursor of its own, and user32 must not be asked before it.
+	LIBS=$(RAYLIB_LIB) gdi32.lib winmm.lib shell32.lib user32.lib
 else
 	LIBS=-lraylib
 endif
@@ -36,7 +37,7 @@ $(OBJECTS): $(wildcard *.h) $(wildcard ../libpnes/*.h) ../libpnes/pnes.hybrid
 
 $(OUTDIR)/$(PNESEMU): $(OBJDIR) $(OBJECTS) $(ICON_RES) $(OUTDIR)/$(LIBPNES)
 	@echo Linking pnes binary...
-	$(V)$(LD) $(OBJECTS) $(ICON_RES) $(LDFLAGS) $(LDDIRS) $(LIBS) $(OUTDIR)/$(LIBPNES) $(LDOUT)$@
+	$(V)$(LD) $(OBJECTS) $(ICON_RES) $(LDDIRS) $(LIBS) $(LDFLAGS) $(OUTDIR)/$(LIBPNES) $(LDOUT)$@
 
 clean:
 	@echo Cleaning up build...

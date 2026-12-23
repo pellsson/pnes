@@ -10,8 +10,9 @@
 // clicks are handed to it and the width of a character is asked for, so all of it runs in a test. text_field
 // puts one on the screen.
 
-#define TEXT_EDIT_CAP		1024
-#define TEXT_EDIT_UNDO_SIZE	8192
+// A field holds what is pasted into it, a prompt of some pages too: what does not fit is cut off without a word.
+#define TEXT_EDIT_CAP		16384
+#define TEXT_EDIT_UNDO_SIZE	65536
 
 #define TEXT_EDIT_MULTILINE	0x01	// line breaks are kept and long lines wrap
 #define TEXT_EDIT_ASCII		0x02	// nothing but 0x20..0x7E gets in

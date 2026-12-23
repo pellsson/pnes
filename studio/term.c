@@ -596,7 +596,12 @@ static void handle_csi(term_state_t *t, char cmd)
 				if(set) begin_sync(t);
 				else t->sync_active = false;
 			}
-			else if((1000 == m) || (1002 == m) || (1003 == m)) t->mouse_tracking = set;
+			else if((1000 == m) || (1002 == m)) t->mouse_tracking = set;
+			else if(1003 == m)
+			{
+				t->mouse_tracking = set;
+				t->mouse_motion = set;
+			}
 			else if(1006 == m) t->mouse_sgr = set;
 			else if(1049 == m)
 			{

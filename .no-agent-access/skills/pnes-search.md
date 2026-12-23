@@ -54,8 +54,18 @@ change the formulation (earlier start, other buttons, looser condition, a bucket
 beam) before calling the bookmark a dead end. A find at one bookmark does not end the work:
 all of them are searched.
 
-Results are only real once confirmed on the interpreter (`search_results` does this; apply
-beam and glitch results to a branch and check the condition with `series`).
+`glitch_hunt` is run more than once. The first run is blind: it says which RAM addresses are
+odd, in how many trials each, and which of them are odd in most trials. Look at those (`ram`,
+the map, `label_set` what they turn out to be): timers, counters, RNG and sound are noise, and
+go in `ignore` from then on, which is what lets the rare ones stand out. When it is known
+which addresses matter (the player's state, position, the level), `watch` them instead. As
+soon as there is a lead, say it: `keep` with the state value, the position past the wall or
+the level number keeps every trial that got there, cut at the frame it did, with `maximize`
+or `minimize` to order them. Follow what a run finds with another run from it, not by hand.
+
+Results are only real once confirmed on the interpreter (`search_results` does this, and
+`glitch_hunt` for the results it replays; apply beam and glitch results to a branch and
+check the condition with `series`).
 
 ## 4. Report
 
@@ -64,8 +74,15 @@ beam and glitch results to a branch and check the condition with `series`).
 2. Every confirmed result is posted with `report_finding` the moment it is confirmed
    (`shared-instruction.md`, section 7): an `"input_sequence"` (or `"glitch"`) with its
    `branch`, `start_frame`, and `hit_frame`, and a `"mechanic"` or `"dead_end"` for anything
-   established or ruled out. Post what is still missing, then call `end_pass(summary)`.
-3. Give a concise plain-English summary in chat (one short row per bookmark by its title,
-   what was tried, and whether a solution was found). Do not mention internal branch numbers,
-   raw MCP tool names, or print a stats table — the user can replay any find from the
-   Activity tab, and everything is kept in the session's directory.
+   established or ruled out. Post what is still missing, then call
+   `end_pass(summary, report)`.
+3. `report` is the write-up of the whole search, in full (`shared-instruction.md`,
+   section 7): it becomes the session's `report.md` as you wrote it. For a search it has at
+   least a table with a row per bookmark by its title (what was asked, what was tried,
+   whether a solution was found, at which frame), and then for each bookmark the solution
+   with its inputs and how it works, what came close, every approach that failed with how
+   much was searched and why it fails, and what is left to try.
+4. Give a concise plain-English reply in chat (one short row per bookmark by its title and
+   whether a solution was found), and say that the details are in `report.md`. Do not
+   mention internal branch numbers or raw MCP tool names — the user can replay any find from
+   the Activity tab, and everything is kept in the session's directory.

@@ -375,7 +375,7 @@ static void on_end_of_frame(pnes_state_t *inst, void *context)
 
 // A state with a name: the console as it was, pokes included, and where in which branch that was. It is not
 // something a branch produces, so it is only ever gone back to, never looked up.
-#define STATE_MAX	64
+#define STATE_MAX	1024
 #define STATE_NAME	48
 
 typedef struct saved_state
@@ -1116,7 +1116,7 @@ static bool cmd_export(void)
 	return true;
 }
 
-#define SERIES_MAX_EXPRS 8
+#define SERIES_MAX_EXPRS 16
 
 static bool cmd_series(void)
 {
@@ -1137,9 +1137,9 @@ static bool cmd_series(void)
 	{
 		return fail("to is required and must not be before from");
 	}
-	if(((to - from) / step) >= 20000)
+	if(((to - from) / step) >= 500000)
 	{
-		return fail("more than 20000 points: use a larger step");
+		return fail("more than 500000 points: use a larger step");
 	}
 	for(; (cnt < SERIES_MAX_EXPRS) && arg_i("expr", cnt); ++cnt)
 	{
@@ -1583,7 +1583,7 @@ static double spec_frames(const search_spec_t *s)
 	return frames + (prefix * s->tail_frames);
 }
 
-#define ESTIMATE_SAMPLE_MS 250
+#define ESTIMATE_SAMPLE_MS 2000
 
 static bool cmd_search_estimate(void)
 {
@@ -1591,7 +1591,7 @@ static bool cmd_search_estimate(void)
 	char err[160];
 	search_status_t st;
 
-	if(!need_loaded() || !num("threads", 0, 0, SEARCH_MAX_THREADS, &threads) || !num("sample_ms", ESTIMATE_SAMPLE_MS, 10, 5000, &sample_ms))
+	if(!need_loaded() || !num("threads", 0, 0, SEARCH_MAX_THREADS, &threads) || !num("sample_ms", ESTIMATE_SAMPLE_MS, 10, 60000, &sample_ms))
 	{
 		return false;
 	}
@@ -2048,9 +2048,9 @@ static bool cmd_coverage(void)
 #define BEAM_MAX_WIDTH	(1 << 18)
 #define BEAM_MAX_DEPTH	3600
 #define BEAM_MAX_INPUTS	64
-#define BEAM_MAX_HITS	64
+#define BEAM_MAX_HITS	1024
 #define BEAM_MAX_NODES	(64u << 20)
-#define BEAM_MAX_EXTRA	3
+#define BEAM_MAX_EXTRA	8
 
 typedef struct beam_cand
 {
@@ -2528,12 +2528,23 @@ static u64 ram_key(void)
 // Snapshots for this many states are kept from one search to the next.
 #define BEAM_POOL_KEEP 16384
 
+// What the glitch hunt takes for normal (g_base) was made of these frames of these inputs: see cmd_glitch.
+static bool g_base_have;
+static s64 g_base_from, g_base_to;
+static u64 g_base_hash;
+static void glitch_forget(int branch);
+
 static void beam_forget(int branch)
 {
 	if((branch < 0) || (branch == g_beam.branch))
 	{
 		g_beam.have = false;
 	}
+	if(branch < 0)
+	{
+		g_base_have = false; // another game
+	}
+	glitch_forget(branch);
 }
 
 static bool cmd_beam(void)
@@ -2551,7 +2562,7 @@ static bool cmd_beam(void)
 
 	if(!need_loaded() || !num("frame", g.t.frame, 0, max_frame(), &frame) || !num("depth", 60, 1, BEAM_MAX_DEPTH, &depth)
 		|| !num("width", 512, 1, BEAM_MAX_WIDTH, &width) || !num("minimize", 0, 0, 1, &minimize)
-		|| !num("budget", 3000000, 1000, 1000000000000LL, &budget) || !num("threads", 0, 0, SEARCH_MAX_THREADS, &threads)
+		|| !num("budget", 1000000000000LL, 1000, 1000000000000LL, &budget) || !num("threads", 0, 0, SEARCH_MAX_THREADS, &threads)
 		|| !num("seconds", 120, 1, 3600, &seconds) || !num("keep_ref", 1, 0, 1, &keep_ref)
 		|| !num("results", 16, 1, BEAM_MAX_HITS, &max_hits) || !num("live", 0, 0, 1, &live))
 	{
@@ -3148,52 +3159,117 @@ static bool cmd_beam_apply(void)
 	return true;
 }
 
-#define GLITCH_KEEP 16
+// The glitch hunt: random inputs from a frame, on every thread of the pool, and what they do that the baseline (a
+// stretch of the branch) never does. What is odd is told by what it is, not by the trial: every RAM address that
+// took a value it never has, every place a frame ended at that none does, a jam, a stack deeper or higher than
+// ever. Of each the trial is kept that got there first, and its inputs only as far as there. With a condition to
+// keep, the trials it held in are kept whatever else they did.
 
-typedef struct glitch_trial
-{
-	u64 seed;
-	u64 signature;
-	u32 score;
-	u32 novel;
-	u32 first_frame;
-	bool odd_pc;
-	bool deep_stack;
-	bool jammed;
-}
-glitch_trial_t;
+#define GLITCH_KEEP_MAX	1024	// trials kept for their condition
+#define GLITCH_PCS		512		// new places a frame ends at that are told apart: a power of two
+#define GLITCH_RESULTS	4096	// trials that can be put in a branch after
+#define GLITCH_REPLAYS	128		// of them gone through on the interpreter, when there is the time
+#define GLITCH_ENUM		24		// an address with no more values than this in the baseline is one of states: any other value is odd
+#define GLITCH_LIST		12		// values of an address that are listed
+
+#define GLITCH_JAM	0
+#define GLITCH_DEEP	1
+#define GLITCH_HIGH	2
 
 static struct
 {
 	u8 cov[PNES_DEBUG_COVERAGE_SIZE];
 	u8 pcs[0x10000];
+	u8 seen[0x800][32];	// the values every address had, a bit each
 	u8 lo[0x800], hi[0x800];
-	u8 min_sp;
+	u8 min_sp, max_sp;
 }
 g_base;
 
-static u64 g_glitch_rng;
-
-static u32 glitch_rnd(void)
+// How often something odd was seen, the trial that got to it first in its frames, and the first trial that had it.
+typedef struct glitch_seen
 {
-	g_glitch_rng ^= g_glitch_rng << 13;
-	g_glitch_rng ^= g_glitch_rng >> 7;
-	g_glitch_rng ^= g_glitch_rng << 17;
-	return (u32)(g_glitch_rng >> 16);
+	u32 trials;
+	u32 best_frame;
+	s64 best_trial;
+	s64 first_trial;
+}
+glitch_seen_t;
+
+typedef struct glitch_addr
+{
+	glitch_seen_t seen;
+	u8 best_value;
+	u8 values[32];	// every odd value it took, a bit each
+}
+glitch_addr_t;
+
+typedef struct glitch_pc
+{
+	glitch_seen_t seen;
+	u32 pc_plus;	// 0: free
+}
+glitch_pc_t;
+
+typedef struct glitch_hit
+{
+	s64 trial;
+	s64 objective;
+	u32 frame;
+	u32 odd;	// the addresses that were odd on the way
+}
+glitch_hit_t;
+
+// What one thread saw, and then what all of them did.
+typedef struct glitch_agg
+{
+	glitch_addr_t addr[0x800];
+	glitch_pc_t pc[GLITCH_PCS];
+	glitch_seen_t flag[3];
+	glitch_hit_t hits[GLITCH_KEEP_MAX];
+	u32 num_hits;
+	u64 all_hits;
+}
+glitch_agg_t;
+
+// What can be put in a branch: the inputs of a trial come of its seed, and are cut where it got to what it is for.
+static struct
+{
+	bool have;
+	int branch;
+	u32 start_frame;
+	u32 frames;
+	u32 hold;
+	u64 seed;
+	u8 alphabet[BEAM_MAX_INPUTS];
+	u32 num_inputs;
+	u32 num;
+	s64 trial[GLITCH_RESULTS];
+	u32 cut[GLITCH_RESULTS];
+}
+g_glitch;
+
+// The inputs of a trial: all of them come of its seed.
+static u32 glitch_rnd(u64 *rng)
+{
+	*rng ^= *rng << 13;
+	*rng ^= *rng >> 7;
+	*rng ^= *rng << 17;
+	return (u32)(*rng >> 16);
 }
 
 static void glitch_inputs(u64 seed, u8 *out, u32 frames, const u8 *alphabet, u32 num_inputs, u32 hold)
 {
-	g_glitch_rng = (seed * 0x9E3779B97F4A7C15ULL) | 1;
+	u64 rng = (seed * 0x9E3779B97F4A7C15ULL) | 1;
 	for(u32 i = 0; i < 4; ++i)
 	{
-		glitch_rnd();
+		glitch_rnd(&rng);
 	}
 	for(u32 f = 0; f < frames; )
 	{
-		const u8 input = alphabet[glitch_rnd() % num_inputs];
-		const u32 n = 1 + (glitch_rnd() % hold);
-		for(u32 k = 0; (k < n) && (f < frames); ++k)
+		const u8 input = alphabet[glitch_rnd(&rng) % num_inputs];
+		const u32 n = 1 + (glitch_rnd(&rng) % hold);
+		for(u32 i = 0; (i < n) && (f < frames); ++i)
 		{
 			out[f++] = input;
 		}
@@ -3205,51 +3281,496 @@ static void base_observe(void)
 	for(u32 a = 0; a < 0x800; ++a)
 	{
 		const u8 v = pnes->ram[a];
+		g_base.seen[a][v >> 3] |= (u8)(1 << (v & 7));
 		g_base.lo[a] = (v < g_base.lo[a]) ? v : g_base.lo[a];
 		g_base.hi[a] = (v > g_base.hi[a]) ? v : g_base.hi[a];
 	}
 	g_base.pcs[pnes->pc] = 1;
 	g_base.min_sp = (pnes->sp < g_base.min_sp) ? pnes->sp : g_base.min_sp;
+	g_base.max_sp = (pnes->sp > g_base.max_sp) ? pnes->sp : g_base.max_sp;
 }
 
-static pnes_inline u32 novel_ram(u8 *seen)
+static u32 bits_set(const u8 *bits, u32 bytes)
 {
 	u32 n = 0;
-	for(u32 a = 0; a < 0x800; ++a)
+	for(u32 i = 0; i < bytes; ++i)
 	{
-		const u8 v = pnes->ram[a];
-		if(((v < g_base.lo[a]) || (v > g_base.hi[a])) && !seen[a] && ((a < 0x100) || (a >= 0x200)))
+		for(u8 b = bits[i]; b; b &= (u8)(b - 1))
 		{
-			seen[a] = 1;
 			++n;
 		}
 	}
 	return n;
 }
 
-static int trial_better(const glitch_trial_t *a, const glitch_trial_t *b)
+// Whether an address is one of states (few values, any other is odd) or of amounts (odd outside of what it spans).
+static bool base_is_enum(u32 a)
 {
-	if(a->score != b->score)
+	return bits_set(g_base.seen[a], 32) <= GLITCH_ENUM;
+}
+
+static void seen_note(glitch_seen_t *s, u32 frame, s64 trial)
+{
+	if(!s->trials || (frame < s->best_frame) || ((frame == s->best_frame) && (trial < s->best_trial)))
 	{
-		return a->score > b->score;
+		s->best_frame = frame;
+		s->best_trial = trial;
 	}
-	return a->seed < b->seed;
+	if(!s->trials || (trial < s->first_trial))
+	{
+		s->first_trial = trial;
+	}
+	++s->trials;
+}
+
+// False when what is merged in is the better of the two: its other fields are then to be taken too.
+static bool seen_merge(glitch_seen_t *to, const glitch_seen_t *from)
+{
+	bool kept = true;
+	if(!from->trials)
+	{
+		return true;
+	}
+	if(!to->trials || (from->best_frame < to->best_frame) || ((from->best_frame == to->best_frame) && (from->best_trial < to->best_trial)))
+	{
+		to->best_frame = from->best_frame;
+		to->best_trial = from->best_trial;
+		kept = false;
+	}
+	if(!to->trials || (from->first_trial < to->first_trial))
+	{
+		to->first_trial = from->first_trial;
+	}
+	to->trials += from->trials;
+	return kept;
+}
+
+static glitch_pc_t *glitch_pc_slot(glitch_agg_t *agg, u16 pc)
+{
+	u32 at = ((u32)pc * 2654435761u) >> 23; // 9 bits
+	for(u32 n = 0; n < GLITCH_PCS; ++n, at = (at + 1) & (GLITCH_PCS - 1))
+	{
+		if((0 == agg->pc[at].pc_plus) || (agg->pc[at].pc_plus == ((u32)pc + 1)))
+		{
+			agg->pc[at].pc_plus = (u32)pc + 1;
+			return agg->pc + at;
+		}
+	}
+	return NULL; // more places than are told apart
+}
+
+// The trials that were tried, by their inputs: two seeds that come to the same inputs are one trial, and only run
+// once. Which of them runs does not depend on the threads: the one of the lowest number. (A later one may have
+// been run before that one came, and is then run for nothing: that is rare, and changes no result.)
+#define GLITCH_TRIED		(1u << 21)	// a power of two
+#define GLITCH_TRIED_MOST	((GLITCH_TRIED / 4) * 3)	// trials after that many are not told apart
+#define GLITCH_SAME_RUN		20000		// so many in a row that were tried before: there are no others left
+
+// The trials are run by all the threads of the pool: each takes the next few, until there are no more or the
+// time is up, and keeps what it saw. Trial i has seed + i, whoever runs it.
+#define GLITCH_CHUNK 8
+
+typedef struct glitch_job
+{
+	const expr_t *prune;
+	const expr_t *keep;
+	const expr_t *objective;
+	bool minimize;
+	const u8 *alphabet;
+	const u8 *pad1;		// controller 2, on every frame of a trial
+	u32 num_inputs;
+	u32 hold;
+	u32 frames;
+	u32 start_lag;
+	s64 frame;
+	u64 seed;
+	s64 trials;			// 0: as many as there is time for
+	double seconds;
+	struct timespec began;
+	u32 threads;
+	const pnes_state_t *caller;	// the console of the thread that asked: it says how far the others are
+	u8 start_ram[0x800];
+	u8 allowed[0x800][32];		// the values that are normal for every address, a bit each
+	atomic_llong next;
+	atomic_uint stop;
+	atomic_uint out_of_time;
+	atomic_ullong emulated;
+	atomic_ullong odd;
+	atomic_ullong done;
+	glitch_agg_t *agg;			// of every thread
+	atomic_ullong *tried;		// the inputs of a trial, hashed: 0 is free
+	atomic_ullong *tried_by;	// the lowest trial that had them, plus one
+	atomic_uint tried_count;
+	atomic_ullong skipped;
+	atomic_uint exhausted;
+}
+glitch_job_t;
+
+// Whether a lower trial has the same inputs: this one is not run then.
+static bool glitch_tried(glitch_job_t *j, const u8 *path, s64 trial)
+{
+	const unsigned long long mine = (unsigned long long)trial + 1;
+	unsigned long long h = 0xcbf29ce484222325ULL;
+	for(u32 f = 0; f < j->frames; ++f)
+	{
+		h = (h ^ path[f]) * 0x100000001b3ULL;
+	}
+	h ^= h >> 29;
+	h = h ? h : 1;
+
+	u32 at = (u32)(h >> 8) & (GLITCH_TRIED - 1);
+	for(u32 n = 0; n < 64; ++n, at = (at + 1) & (GLITCH_TRIED - 1))
+	{
+		unsigned long long cur = atomic_load(&j->tried[at]);
+		if(0 == cur)
+		{
+			if(atomic_load(&j->tried_count) >= GLITCH_TRIED_MOST)
+			{
+				return false;
+			}
+			if(atomic_compare_exchange_strong(&j->tried[at], &cur, h))
+			{
+				atomic_fetch_add(&j->tried_count, 1);
+				cur = h;
+			}
+		}
+		if(cur == h)
+		{
+			unsigned long long by = atomic_load(&j->tried_by[at]);
+			while((0 == by) || (mine < by))
+			{
+				if(atomic_compare_exchange_weak(&j->tried_by[at], &by, mine))
+				{
+					return false;
+				}
+			}
+			return by != mine;
+		}
+	}
+	return false;
+}
+
+// The better of two trials that were kept for the condition: by what is to be the most or the least, then the
+// one that got there first. No two compare equal, so which are kept does not depend on who ran them.
+static bool glitch_hit_better(const glitch_job_t *j, const glitch_hit_t *a, const glitch_hit_t *b)
+{
+	if(j->objective && (a->objective != b->objective))
+	{
+		return (a->objective > b->objective) != j->minimize;
+	}
+	if(a->frame != b->frame)
+	{
+		return a->frame < b->frame;
+	}
+	return a->trial < b->trial;
+}
+
+static void glitch_hit_keep(const glitch_job_t *j, glitch_agg_t *agg, const glitch_hit_t *h)
+{
+	if(agg->num_hits < GLITCH_KEEP_MAX)
+	{
+		agg->hits[agg->num_hits++] = *h;
+		return;
+	}
+	u32 worst = 0;
+	for(u32 i = 1; i < agg->num_hits; ++i)
+	{
+		if(glitch_hit_better(j, agg->hits + worst, agg->hits + i))
+		{
+			worst = i;
+		}
+	}
+	if(glitch_hit_better(j, h, agg->hits + worst))
+	{
+		agg->hits[worst] = *h;
+	}
+}
+
+static void glitch_work(void *arg, u32 thread, u32 threads)
+{
+	glitch_job_t *j = arg;
+	glitch_agg_t *agg = j->agg + thread;
+	u8 *path = malloc(j->frames);
+	u8 prev[0x800], flags[0x800], value[0x800];
+	u16 odd_at[0x800], odd_frame[0x800];
+	struct { u16 pc; u32 frame; } new_pc[8];
+	u32 same_run = 0;
+	expr_ctx_t ctx;
+
+	(void)threads;
+	memset(&ctx, 0, sizeof(ctx));
+	memset(flags, 0, sizeof(flags));
+	ctx.state = pnes;
+	ctx.prev = g.start->data;
+
+	while(path && !atomic_load(&j->stop))
+	{
+		const s64 first = atomic_fetch_add(&j->next, GLITCH_CHUNK);
+		if(j->trials && (first >= j->trials))
+		{
+			break;
+		}
+		if(elapsed_since(&j->began) >= j->seconds)
+		{
+			atomic_store(&j->out_of_time, 1);
+			atomic_store(&j->stop, 1);
+			break;
+		}
+		const s64 end = (j->trials && ((first + GLITCH_CHUNK) > j->trials)) ? j->trials : (first + GLITCH_CHUNK);
+		u64 emulated = 0, odd = 0, skipped = 0;
+
+		for(s64 i = first; i < end; ++i)
+		{
+			glitch_inputs(j->seed + (u64)i, path, j->frames, j->alphabet, j->num_inputs, j->hold);
+			if(j->tried && glitch_tried(j, path, i))
+			{
+				++skipped;
+				++same_run;
+				continue;
+			}
+			same_run = 0;
+
+			u32 num_odd = 0, num_pc = 0, when[3] = { 0, 0, 0 }, kept_at = 0;
+			memcpy(prev, j->start_ram, sizeof(prev));
+			pnes_snapshot_load(g.start);
+			pnes->lag_frames = j->start_lag;
+
+			for(u32 f = 0; f < j->frames; ++f)
+			{
+				pnes_set_input(0, path[f]);
+				pnes_set_input(1, j->pad1[f]);
+				pnes_jit_run_frame();
+				++emulated;
+
+				if(j->prune || j->keep)
+				{
+					ctx.frame = j->frame + f + 1;
+					ctx.lag = pnes->lag_frames;
+					ctx.input[0] = path[f];
+					ctx.input[1] = j->pad1[f];
+				}
+				if(j->prune && expr_eval(j->prune, &ctx))
+				{
+					break;
+				}
+
+				// Only what changed in the frame can have become odd, and that is little: the rest is passed
+				// over eight at a time.
+				const u8 *ram = pnes->ram;
+				for(u32 w = 0; w < 0x800; w += 8)
+				{
+					u64 now, was;
+					memcpy(&now, ram + w, sizeof(now));
+					memcpy(&was, prev + w, sizeof(was));
+					if(now == was)
+					{
+						continue;
+					}
+					for(u32 a = w; a < (w + 8); ++a)
+					{
+						const u8 v = ram[a];
+						if((v != prev[a]) && !flags[a] && !(j->allowed[a][v >> 3] & (1 << (v & 7))))
+						{
+							flags[a] = 1;
+							value[a] = v;
+							odd_frame[num_odd] = (u16)(f + 1);
+							odd_at[num_odd++] = (u16)a;
+						}
+					}
+					memcpy(prev + w, &now, sizeof(now));
+				}
+				if(!g_base.pcs[pnes->pc])
+				{
+					u32 k = 0;
+					while((k < num_pc) && (new_pc[k].pc != pnes->pc))
+					{
+						++k;
+					}
+					if((k == num_pc) && (num_pc < 8))
+					{
+						new_pc[num_pc].pc = pnes->pc;
+						new_pc[num_pc++].frame = f + 1;
+					}
+				}
+				if(!when[GLITCH_DEEP] && (pnes->sp < g_base.min_sp)) when[GLITCH_DEEP] = f + 1;
+				if(!when[GLITCH_HIGH] && (pnes->sp > g_base.max_sp)) when[GLITCH_HIGH] = f + 1;
+				if(pnes->jammed)
+				{
+					when[GLITCH_JAM] = f + 1;
+				}
+				if(j->keep && expr_eval(j->keep, &ctx))
+				{
+					kept_at = f + 1;
+					break; // it is kept for getting here: as far as its inputs are needed
+				}
+				if(pnes->jammed)
+				{
+					break; // nothing more happens
+				}
+			}
+
+			if(num_odd || num_pc || when[0] || when[1] || when[2])
+			{
+				++odd;
+			}
+			for(u32 k = 0; k < num_odd; ++k)
+			{
+				const u32 a = odd_at[k];
+				glitch_addr_t *ga = agg->addr + a;
+				if(!ga->seen.trials || (odd_frame[k] < ga->seen.best_frame) || ((odd_frame[k] == ga->seen.best_frame) && (i < ga->seen.best_trial)))
+				{
+					ga->best_value = value[a];
+				}
+				seen_note(&ga->seen, odd_frame[k], i);
+				ga->values[value[a] >> 3] |= (u8)(1 << (value[a] & 7));
+				flags[a] = 0;
+			}
+			for(u32 k = 0; k < num_pc; ++k)
+			{
+				glitch_pc_t *gp = glitch_pc_slot(agg, new_pc[k].pc);
+				if(gp)
+				{
+					seen_note(&gp->seen, new_pc[k].frame, i);
+				}
+			}
+			for(u32 k = 0; k < 3; ++k)
+			{
+				if(when[k])
+				{
+					seen_note(agg->flag + k, when[k], i);
+				}
+			}
+			if(kept_at)
+			{
+				glitch_hit_t h;
+				h.trial = i;
+				h.frame = kept_at;
+				h.odd = num_odd;
+				h.objective = j->objective ? expr_eval(j->objective, &ctx) : 0;
+				++agg->all_hits;
+				glitch_hit_keep(j, agg, &h);
+			}
+		}
+
+		atomic_fetch_add(&j->emulated, emulated);
+		atomic_fetch_add(&j->odd, odd);
+		atomic_fetch_add(&j->skipped, skipped);
+		if(!j->trials && (same_run >= GLITCH_SAME_RUN))
+		{
+			// Nothing but what was tried before, for a long while: every sequence there is has been tried.
+			atomic_store(&j->exhausted, 1);
+			atomic_store(&j->stop, 1);
+		}
+		atomic_fetch_add(&j->done, (unsigned long long)(end - first));
+		if(pnes == j->caller)
+		{
+			live_stats_write("glitch_hunt", atomic_load(&j->emulated), atomic_load(&j->done), elapsed_since(&j->began), j->threads, false);
+		}
+	}
+	free(path);
+}
+
+// The inputs the baseline was made of: every frame up to its end, as that is what leads there.
+static u64 base_inputs_hash(int branch, u32 to)
+{
+	u64 h = 0xcbf29ce484222325ULL;
+	for(u32 f = 0; f < to; ++f)
+	{
+		for(int what = 0; what < 3; ++what)
+		{
+			h = (h ^ tas_branch_get(&g.t, branch, f, what)) * 0x100000001b3ULL;
+		}
+	}
+	return h;
+}
+
+// What a trial that is gone through on the interpreter is gone through for.
+typedef struct glitch_replay
+{
+	u32 index;		// of g_glitch
+	u8 what;		// 'k' kept, 'j' 'd' 'h' a flag, 'p' a place, 'a' an address
+	u16 at;			// the place, or the address
+	u8 value;
+	bool confirmed;
+	u32 new_code, ram_exec;
+	u16 first_new;
+	int first_new_bank;
+}
+glitch_replay_t;
+
+static int addr_rarer(const void *pa, const void *pb)
+{
+	const glitch_addr_t *a = *(const glitch_addr_t *const *)pa, *b = *(const glitch_addr_t *const *)pb;
+	if(a->seen.trials != b->seen.trials)
+	{
+		return (a->seen.trials < b->seen.trials) ? -1 : 1;
+	}
+	return (a < b) ? -1 : ((a > b) ? 1 : 0);
+}
+
+static int pc_rarer(const void *pa, const void *pb)
+{
+	const glitch_pc_t *a = *(const glitch_pc_t *const *)pa, *b = *(const glitch_pc_t *const *)pb;
+	if(a->seen.trials != b->seen.trials)
+	{
+		return (a->seen.trials < b->seen.trials) ? -1 : 1;
+	}
+	return (a->pc_plus < b->pc_plus) ? -1 : ((a->pc_plus > b->pc_plus) ? 1 : 0);
+}
+
+static const glitch_job_t *g_hit_job;
+
+static int hit_order(const void *pa, const void *pb)
+{
+	const glitch_hit_t *a = pa, *b = pb;
+	return glitch_hit_better(g_hit_job, a, b) ? -1 : (glitch_hit_better(g_hit_job, b, a) ? 1 : 0);
+}
+
+// Another trial that can be put in a branch: which it is, -1 when there is no room for more.
+static int glitch_result(s64 trial, u32 cut)
+{
+	if(g_glitch.num == GLITCH_RESULTS)
+	{
+		return -1;
+	}
+	g_glitch.trial[g_glitch.num] = trial;
+	g_glitch.cut[g_glitch.num] = cut;
+	return (int)g_glitch.num++;
+}
+
+static void jb_values(const u8 *bits)
+{
+	u32 n = 0;
+	jb("[");
+	for(u32 v = 0; (v < 256) && (n < GLITCH_LIST); ++v)
+	{
+		if(bits[v >> 3] & (1 << (v & 7)))
+		{
+			jb("%s%u", n++ ? "," : "", v);
+		}
+	}
+	jb("]");
 }
 
 static bool cmd_glitch(void)
 {
-	static expr_t prune;
-	static u8 seen[0x800], cov[PNES_DEBUG_COVERAGE_SIZE];
-	s64 frame, frames, trials, hold, seed, base_from, base_to, budget;
+	static expr_t prune, keep, objective;
+	static u8 cov[PNES_DEBUG_COVERAGE_SIZE];
+	static glitch_job_t job;
+	static const glitch_addr_t *addr_by[0x800];
+	static const glitch_pc_t *pc_by[GLITCH_PCS];
+	static glitch_replay_t replay[GLITCH_REPLAYS];
+	s64 frame, frames, trials, hold, seed, base_from, base_to, seconds, threads, minimize;
 	u8 alphabet[BEAM_MAX_INPUTS];
 	u32 num_inputs = 0;
-	bool has_prune = false;
+	bool has_prune = false, has_keep = false, has_objective = false;
 	const char *text;
 
 	if(!need_loaded() || !num("frame", g.t.frame, 0, max_frame(), &frame) || !num("frames", 120, 1, BEAM_MAX_DEPTH, &frames)
-		|| !num("trials", 2000, 1, 10000000, &trials) || !num("hold", 8, 1, 600, &hold) || !num("seed", 1, 0, (s64)1 << 40, &seed)
+		|| !num("trials", 0, 0, (s64)1 << 40, &trials) || !num("hold", 8, 1, 600, &hold) || !num("seed", 1, 0, (s64)1 << 62, &seed)
 		|| !num("base_from", -1, 0, max_frame(), &base_from) || !num("base_to", -1, 0, max_frame(), &base_to)
-		|| !num("budget", 3000000, 1000, 200000000, &budget))
+		|| !num("seconds", 120, 1, 3600, &seconds) || !num("threads", 0, 0, SEARCH_MAX_THREADS, &threads)
+		|| !num("minimize", 0, 0, 1, &minimize))
 	{
 		return false;
 	}
@@ -3258,7 +3779,7 @@ static bool cmd_glitch(void)
 	search_status(&running);
 	if(running.running)
 	{
-		return fail("a search is running (search_cancel it first): the glitch hunt uses its start state");
+		return fail("a search is running (search_cancel it first): the glitch hunt uses its threads");
 	}
 
 	text = arg("inputs");
@@ -3279,6 +3800,18 @@ static bool cmd_glitch(void)
 	{
 		return false;
 	}
+	if((NULL != (text = arg("keep"))) && !(has_keep = parse_arg_expr(&keep, "keep", text)))
+	{
+		return false;
+	}
+	if((NULL != (text = arg("objective"))) && !(has_objective = parse_arg_expr(&objective, "objective", text)))
+	{
+		return false;
+	}
+	if(has_objective && !has_keep)
+	{
+		return fail("what is to be the most or the least is of the trials that are kept: give keep");
+	}
 
 	const u32 length = g.t.br[g.t.cur].num_frames;
 	if(base_from < 0)
@@ -3298,198 +3831,322 @@ static bool cmd_glitch(void)
 	const pos_t pos = pos_save();
 	pnes_debug_result_t r;
 
-	memset(&g_base, 0, sizeof(g_base));
-	memset(g_base.lo, 0xFF, sizeof(g_base.lo));
-	g_base.min_sp = 0xFF;
+	// What is normal is made once for a stretch of inputs: a hunt after another over the same one starts at once.
+	const u64 base_hash = base_inputs_hash(pos.branch, (u32)base_to);
+	const bool base_cached = g_base_have && (g_base_from == base_from) && (g_base_to == base_to) && (g_base_hash == base_hash);
 	g.t.pure = false;
-	tas_seek(&g.t, (u32)base_from, tas_engine_emu);
-	base_observe();
-	pnes_debug_set_coverage(g_base.cov);
-	while((s64)g.t.frame < base_to)
+	g_glitch.have = false;
+	if(!base_cached)
 	{
-		tas_step(&g.t, ~(u64)0, true, &r);
-		if(r.frame_ended)
+		g_base_have = false;
+		memset(&g_base, 0, sizeof(g_base));
+		memset(g_base.lo, 0xFF, sizeof(g_base.lo));
+		g_base.min_sp = 0xFF;
+		tas_seek(&g.t, (u32)base_from, tas_engine_emu);
+		base_observe();
+		pnes_debug_set_coverage(g_base.cov);
+		while((s64)g.t.frame < base_to)
 		{
-			base_observe();
+			tas_step(&g.t, ~(u64)0, true, &r);
+			if(r.frame_ended)
+			{
+				base_observe();
+			}
 		}
+		pnes_debug_set_coverage(NULL);
+		g_base_have = true;
+		g_base_from = base_from;
+		g_base_to = base_to;
+		g_base_hash = base_hash;
 	}
-	pnes_debug_set_coverage(NULL);
 
 	tas_seek(&g.t, (u32)frame, tas_engine_emu);
 	pnes_snapshot_save(g.start);
 	g.have_search = false;
-	const u32 start_lag = pnes->lag_frames;
 
-	glitch_trial_t keep[GLITCH_KEEP];
-	u32 num_keep = 0;
-	u64 emulated = 0, odd = 0;
-	s64 done = 0;
+	const u32 used_threads = (search_pool_threads() && ((0 == threads) || ((u32)threads > search_pool_threads()))) ? search_pool_threads() : (threads ? (u32)threads : 1);
 	u8 *path = malloc((size_t)frames);
-	expr_ctx_t ctx;
-	ctx.state = pnes;
-	ctx.prev = g.start->data;
-
-	struct timespec began;
-	clock_gettime(CLOCK_MONOTONIC, &began);
-
-	for(; (done < trials) && ((emulated + (u64)frames) <= (u64)budget); ++done)
+	u8 *pad1 = malloc((size_t)frames);
+	for(u32 f = 0; f < (u32)frames; ++f)
 	{
-		if(0 == (done & 63))
+		pad1[f] = tas_branch_get(&g.t, pos.branch, (u32)frame + f, 1);
+	}
+
+	memset(&job, 0, sizeof(job));
+	job.prune = has_prune ? &prune : NULL;
+	job.keep = has_keep ? &keep : NULL;
+	job.objective = has_objective ? &objective : NULL;
+	job.minimize = (0 != minimize);
+	job.alphabet = alphabet;
+	job.pad1 = pad1;
+	job.num_inputs = num_inputs;
+	job.hold = (u32)hold;
+	job.frames = (u32)frames;
+	job.start_lag = pnes->lag_frames;
+	job.frame = frame;
+	job.seed = (u64)seed;
+	job.trials = trials;
+	job.seconds = (double)seconds;
+	job.threads = used_threads;
+	job.caller = pnes;
+	memcpy(job.start_ram, pnes->ram, sizeof(job.start_ram));
+
+	// What is normal for every address: the values it had where they are few, and all it spans where they are
+	// many. The stack is never odd, and neither is what was asked to be left out (ignore=first-last,... in hex).
+	for(u32 a = 0; a < 0x800; ++a)
+	{
+		if(base_is_enum(a))
 		{
-			live_stats_write("glitch_hunt", emulated, (u64)done, elapsed_since(&began), 1, false);
+			memcpy(job.allowed[a], g_base.seen[a], 32);
 		}
-		glitch_trial_t t;
-		memset(&t, 0, sizeof(t));
-		t.seed = (u64)seed + (u64)done;
-		t.signature = 0xcbf29ce484222325ULL;
-		glitch_inputs(t.seed, path, (u32)frames, alphabet, num_inputs, (u32)hold);
-
-		memset(seen, 0, sizeof(seen));
-		pnes_snapshot_load(g.start);
-		pnes->lag_frames = start_lag;
-
-		for(u32 f = 0; f < (u32)frames; ++f)
+		else
 		{
-			const u8 pad1 = tas_branch_get(&g.t, pos.branch, (u32)frame + f, 1);
-			pnes_set_input(0, path[f]);
-			pnes_set_input(1, pad1);
-			pnes_jit_run_frame();
-			++emulated;
-
-			if(has_prune)
+			for(u32 v = g_base.lo[a]; v <= g_base.hi[a]; ++v)
 			{
-				ctx.frame = frame + f + 1;
-				ctx.lag = pnes->lag_frames;
-				ctx.input[0] = path[f];
-				ctx.input[1] = pad1;
-				if(expr_eval(&prune, &ctx))
-				{
-					break;
-				}
-			}
-
-			const u32 n = novel_ram(seen);
-			const bool odd_pc = !g_base.pcs[pnes->pc];
-			const bool deep = (pnes->sp < g_base.min_sp);
-			if((n || odd_pc || deep) && !t.score)
-			{
-				t.first_frame = f + 1;
-			}
-			t.novel += n;
-			t.odd_pc = t.odd_pc || odd_pc;
-			t.deep_stack = t.deep_stack || deep;
-			t.jammed = (0 != pnes->jammed);
-			t.score = t.novel + (t.odd_pc ? 1000 : 0) + (t.deep_stack ? 100 : 0) + (t.jammed ? 5000 : 0);
-			if(t.jammed)
-			{
-				break; // nothing more happens
+				job.allowed[a][v >> 3] |= (u8)(1 << (v & 7));
 			}
 		}
-
-		if(0 == t.score)
+	}
+	memset(job.allowed[0x100], 0xFF, 0x100 * 32);
+	// With watch only the addresses of it can be odd, and with ignore those of it never are.
+	for(u32 pass = 0; pass < 2; ++pass)
+	{
+		static u8 in[0x800];
+		text = arg(pass ? "ignore" : "watch");
+		memset(in, 0, sizeof(in));
+		for(const char *p = text ? text : ""; *p; )
 		{
-			continue;
+			char *e = NULL;
+			const unsigned long lo = strtoul(p, &e, 16);
+			unsigned long hi = lo;
+			if((e != p) && ('-' == *e))
+			{
+				p = e + 1;
+				hi = strtoul(p, &e, 16);
+			}
+			if((e == p) || (*e && (',' != *e)) || (lo > hi) || (hi >= 0x800))
+			{
+				free(path);
+				free(pad1);
+				pos_restore(pos);
+				return fail("%s must be hex ranges of RAM below $0800: first-last,first-last,...", pass ? "ignore" : "watch");
+			}
+			memset(in + lo, 1, (size_t)(hi - lo + 1));
+			p = *e ? (e + 1) : e;
 		}
-		++odd;
+		for(u32 a = 0; text && (a < 0x800); ++a)
+		{
+			if(pass ? in[a] : !in[a])
+			{
+				memset(job.allowed[a], 0xFF, 32);
+			}
+		}
+	}
+
+	job.agg = calloc(used_threads + 1, sizeof(*job.agg)); // and one for all of them
+	job.tried = calloc(GLITCH_TRIED, sizeof(*job.tried));
+	job.tried_by = calloc(GLITCH_TRIED, sizeof(*job.tried_by));
+	if(!job.agg || !path || !pad1)
+	{
+		free(job.agg);
+		free((void *)job.tried);
+		free((void *)job.tried_by);
+		free(path);
+		free(pad1);
+		pos_restore(pos);
+		return fail("out of memory");
+	}
+	if(!job.tried || !job.tried_by)
+	{
+		free((void *)job.tried);
+		free((void *)job.tried_by);
+		job.tried = NULL; // without them every trial is run
+		job.tried_by = NULL;
+	}
+	clock_gettime(CLOCK_MONOTONIC, &job.began);
+	const struct timespec began = job.began;
+
+	if(!search_pool_run(glitch_work, &job, used_threads))
+	{
+		glitch_work(&job, 0, 1);
+	}
+
+	// What all of them saw.
+	glitch_agg_t *all = job.agg + used_threads;
+	for(u32 t = 0; t < used_threads; ++t)
+	{
+		const glitch_agg_t *one = job.agg + t;
 		for(u32 a = 0; a < 0x800; ++a)
 		{
-			if(seen[a])
+			if(!seen_merge(&all->addr[a].seen, &one->addr[a].seen))
 			{
-				t.signature = (t.signature ^ a) * 0x100000001b3ULL;
+				all->addr[a].best_value = one->addr[a].best_value;
+			}
+			for(u32 k = 0; k < 32; ++k)
+			{
+				all->addr[a].values[k] |= one->addr[a].values[k];
 			}
 		}
-		t.signature ^= (t.odd_pc ? 1 : 0) | (t.deep_stack ? 2 : 0) | (t.jammed ? 4 : 0);
-
-		bool dup = false;
-		u32 worst = 0;
-		for(u32 i = 0; i < num_keep; ++i)
+		for(u32 k = 0; k < GLITCH_PCS; ++k)
 		{
-			if(keep[i].signature == t.signature)
+			glitch_pc_t *to = one->pc[k].pc_plus ? glitch_pc_slot(all, (u16)(one->pc[k].pc_plus - 1)) : NULL;
+			if(to)
 			{
-				dup = true;
-				if(trial_better(&t, keep + i) || (t.first_frame < keep[i].first_frame))
-				{
-					keep[i] = t;
-				}
-				break;
-			}
-			if(trial_better(keep + worst, keep + i))
-			{
-				worst = i;
+				seen_merge(&to->seen, &one->pc[k].seen);
 			}
 		}
-		if(!dup)
+		for(u32 k = 0; k < 3; ++k)
 		{
-			if(num_keep < GLITCH_KEEP)
-			{
-				keep[num_keep++] = t;
-			}
-			else if(trial_better(&t, keep + worst))
-			{
-				keep[worst] = t;
-			}
+			seen_merge(all->flag + k, one->flag + k);
 		}
+		for(u32 k = 0; k < one->num_hits; ++k)
+		{
+			glitch_hit_keep(&job, all, one->hits + k);
+		}
+		all->all_hits += one->all_hits;
 	}
-	work_add(emulated, &began, 1);
+	g_hit_job = &job;
+	qsort(all->hits, all->num_hits, sizeof(all->hits[0]), hit_order);
+
+	const u64 emulated = atomic_load(&job.emulated), odd = atomic_load(&job.odd), skipped = atomic_load(&job.skipped);
+	const s64 done = (s64)atomic_load(&job.done);
+	const u64 ran = (u64)done - skipped;
+	const bool out_of_time = (0 != atomic_load(&job.out_of_time));
+	const double took = elapsed_since(&began);
+	work_add(emulated, &began, used_threads);
 	live_stats_write(NULL, 0, 0, 0.0, 0, true);
+	free((void *)job.tried);
+	free((void *)job.tried_by);
+	free(pad1);
 
-	typedef struct confirmed
+	// The addresses and the places, the rarest first: what nearly every trial does says little.
+	u32 num_addr = 0, num_pc = 0;
+	s64 last_new = -1;
+	for(u32 a = 0; a < 0x800; ++a)
 	{
-		glitch_trial_t t;
-		u32 new_code, ram_exec, novel;
-		u16 first_new;
-		int first_new_bank;
-		u16 novel_addr[8];
-		u8 novel_val[8];
+		if(all->addr[a].seen.trials)
+		{
+			addr_by[num_addr++] = all->addr + a;
+			last_new = (all->addr[a].seen.first_trial > last_new) ? all->addr[a].seen.first_trial : last_new;
+		}
 	}
-	confirmed_t;
-	confirmed_t conf[GLITCH_KEEP];
-
-	for(u32 i = 0; i < num_keep; ++i)
+	for(u32 k = 0; k < GLITCH_PCS; ++k)
 	{
-		confirmed_t *c = conf + i;
-		memset(c, 0, sizeof(*c));
-		c->t = keep[i];
-		glitch_inputs(c->t.seed, path, (u32)frames, alphabet, num_inputs, (u32)hold);
+		if(all->pc[k].pc_plus)
+		{
+			pc_by[num_pc++] = all->pc + k;
+			last_new = (all->pc[k].seen.first_trial > last_new) ? all->pc[k].seen.first_trial : last_new;
+		}
+	}
+	for(u32 k = 0; k < 3; ++k)
+	{
+		if(all->flag[k].trials && (all->flag[k].first_trial > last_new))
+		{
+			last_new = all->flag[k].first_trial;
+		}
+	}
+	qsort((void *)addr_by, num_addr, sizeof(addr_by[0]), addr_rarer);
+	qsort((void *)pc_by, num_pc, sizeof(pc_by[0]), pc_rarer);
 
-		const int b = tas_branch_new(&g.t, pos.branch);
-		if(b < 0)
-		{
-			continue;
+	// What can be put in a branch, and of that what is gone through on the interpreter: first what is the most
+	// telling, then as much of the rest as there is the time for.
+	g_glitch.num = 0;
+	g_glitch.branch = pos.branch;
+	g_glitch.start_frame = (u32)frame;
+	g_glitch.frames = (u32)frames;
+	g_glitch.hold = (u32)hold;
+	g_glitch.seed = (u64)seed;
+	g_glitch.num_inputs = num_inputs;
+	memcpy(g_glitch.alphabet, alphabet, num_inputs);
+
+	u32 num_replay = 0;
+	#define REPLAY(i, w, where, v) \
+		if(((i) >= 0) && (num_replay < GLITCH_REPLAYS)) \
+		{ \
+			memset(replay + num_replay, 0, sizeof(replay[0])); \
+			replay[num_replay].index = (u32)(i); \
+			replay[num_replay].what = (w); \
+			replay[num_replay].at = (u16)(where); \
+			replay[num_replay++].value = (u8)(v); \
 		}
-		for(u32 f = 0; f < (u32)frames; ++f)
+	const u32 hit_first = g_glitch.num;
+	for(u32 k = 0; k < all->num_hits; ++k)
+	{
+		glitch_result(all->hits[k].trial, all->hits[k].frame);
+	}
+	int flag_index[3];
+	static const char flag_what[3] = { 'j', 'd', 'h' };
+	for(u32 k = 0; k < 3; ++k)
+	{
+		flag_index[k] = all->flag[k].trials ? glitch_result(all->flag[k].best_trial, all->flag[k].best_frame) : -1;
+		REPLAY(flag_index[k], flag_what[k], 0, 0);
+	}
+	const u32 pc_first = g_glitch.num;
+	for(u32 k = 0; k < num_pc; ++k)
+	{
+		const int i = glitch_result(pc_by[k]->seen.best_trial, pc_by[k]->seen.best_frame);
+		if(k < 16)
 		{
-			tas_branch_set(&g.t, b, (u32)frame + f, 0, path[f]);
+			REPLAY(i, 'p', pc_by[k]->pc_plus - 1, 0);
 		}
-		tas_branch_select(&g.t, b);
+	}
+	for(u32 k = 0; (k < all->num_hits) && (k < 8); ++k)
+	{
+		REPLAY((int)(hit_first + k), 'k', 0, 0);
+	}
+	const u32 addr_first = g_glitch.num;
+	for(u32 k = 0; k < num_addr; ++k)
+	{
+		const int i = glitch_result(addr_by[k]->seen.best_trial, addr_by[k]->seen.best_frame);
+		if(((u64)addr_by[k]->seen.trials * 4) <= ran) // not what most trials do
+		{
+			REPLAY(i, 'a', addr_by[k] - all->addr, addr_by[k]->best_value);
+		}
+	}
+	#undef REPLAY
+
+	const double replay_seconds = ((double)seconds / 8.0 < 4.0) ? 4.0 : ((double)seconds / 8.0 > 30.0 ? 30.0 : (double)seconds / 8.0);
+	struct timespec replay_began;
+	clock_gettime(CLOCK_MONOTONIC, &replay_began);
+	u32 replayed = 0;
+	const int scratch = num_replay ? tas_branch_new(&g.t, pos.branch) : -1;
+	for(u32 k = 0; (scratch >= 0) && (k < num_replay) && ((k < 8) || (elapsed_since(&replay_began) < replay_seconds)); ++k)
+	{
+		glitch_replay_t *c = replay + k;
+		const u32 cut = g_glitch.cut[c->index];
+		glitch_inputs((u64)seed + (u64)g_glitch.trial[c->index], path, (u32)frames, alphabet, num_inputs, (u32)hold);
+		tas_branch_select(&g.t, pos.branch);
+		for(u32 f = 0; f < cut; ++f)
+		{
+			tas_branch_set(&g.t, scratch, (u32)frame + f, 0, path[f]);
+		}
+		tas_branch_select(&g.t, scratch);
 		tas_seek(&g.t, (u32)frame, tas_engine_emu);
 
 		memset(cov, 0, sizeof(cov));
-		memset(seen, 0, sizeof(seen));
 		pnes_debug_set_coverage(cov);
-		while(g.t.frame < ((u32)frame + (u32)frames))
+		while(g.t.frame < ((u32)frame + cut))
 		{
+			const u32 was = g.t.frame;
 			tas_step(&g.t, ~(u64)0, true, &r);
-			if(!r.frame_ended)
+			if(pnes->jammed && (g.t.frame == was))
 			{
-				continue;
-			}
-			for(u32 a = 0; a < 0x800; ++a)
-			{
-				const u8 v = pnes->ram[a];
-				if(((v < g_base.lo[a]) || (v > g_base.hi[a])) && !seen[a] && ((a < 0x100) || (a >= 0x200)))
-				{
-					seen[a] = 1;
-					if(c->novel < 8)
-					{
-						c->novel_addr[c->novel] = (u16)a;
-						c->novel_val[c->novel] = v;
-					}
-					++c->novel;
-				}
+				break;
 			}
 		}
 		pnes_debug_set_coverage(NULL);
+
+		if('k' == c->what)
+		{
+			expr_ctx_t ctx;
+			tas_expr_ctx(&g.t, &ctx, g.start);
+			c->confirmed = (0 != expr_eval(&keep, &ctx));
+		}
+		else if('a' == c->what)	c->confirmed = (pnes->ram[c->at] == c->value);
+		else if('p' == c->what)	c->confirmed = (pnes->pc == c->at);
+		else if('j' == c->what)	c->confirmed = (0 != pnes->jammed);
+		else if('d' == c->what)	c->confirmed = (pnes->sp < g_base.min_sp);
+		else					c->confirmed = (pnes->sp > g_base.max_sp);
 
 		for(u32 a = 0; a < PNES_DEBUG_COVERAGE_SIZE; ++a)
 		{
@@ -3505,55 +4162,110 @@ static bool cmd_glitch(void)
 				c->ram_exec += (a < ROM_BASE);
 			}
 		}
-
+		++replayed;
+	}
+	if(scratch >= 0)
+	{
 		tas_branch_select(&g.t, pos.branch);
-		tas_branch_delete(&g.t, b);
+		tas_branch_delete(&g.t, scratch);
 	}
+	g_glitch.have = true;
 
-	for(u32 i = 1; i < num_keep; ++i)
+	jb("{\"ok\":true,\"start_frame\":%lld,\"trial_frames\":%lld,\"trials\":%lld,\"ran\":%llu,\"odd_trials\":%llu,\"emulated\":%llu,\"base_from\":%lld,\"base_to\":%lld,"
+		"\"seconds\":%.3f,\"threads\":%u,\"out_of_time\":%s,\"base_cached\":%s,\"last_new\":%lld,\"skipped\":%llu,\"exhausted\":%s,\"results\":%u,",
+		(long long)frame, (long long)frames, (long long)done, (unsigned long long)ran, (unsigned long long)odd, (unsigned long long)emulated, (long long)base_from, (long long)base_to,
+		took, used_threads, out_of_time ? "true" : "false", base_cached ? "true" : "false", (long long)last_new,
+		(unsigned long long)skipped, atomic_load(&job.exhausted) ? "true" : "false", g_glitch.num);
+
+	// The trials that were kept for the condition: all of them can be put in a branch, the best are listed.
+	jb("\"kept\":%u,\"kept_of\":%llu,\"hits\":[", all->num_hits, (unsigned long long)all->all_hits);
+	for(u32 k = 0; (k < all->num_hits) && (k < 40); ++k)
 	{
-		const confirmed_t c = conf[i];
-		u32 j = i;
-		#define RANK(x) (((u64)((x).ram_exec ? 1 : 0) << 60) | ((u64)(x).new_code << 24) | (x).novel)
-		for(; (j > 0) && ((RANK(c) > RANK(conf[j - 1])) || ((RANK(c) == RANK(conf[j - 1])) && (c.t.seed < conf[j - 1].t.seed))); --j)
-		{
-			conf[j] = conf[j - 1];
-		}
-		#undef RANK
-		conf[j] = c;
+		jb("%s{\"index\":%u,\"frame\":%lld,\"objective\":%lld,\"odd\":%u}", k ? "," : "", hit_first + k,
+			(long long)(frame + all->hits[k].frame), (long long)all->hits[k].objective, all->hits[k].odd);
 	}
-
-	g_beam.have = true;
-	g_beam.num_hits = num_keep;
-	g_beam.branch = pos.branch;
-	g_beam.start_frame = (u32)frame;
-
-	jb("{\"ok\":true,\"start_frame\":%lld,\"trial_frames\":%lld,\"trials\":%lld,\"odd_trials\":%llu,\"emulated\":%llu,\"base_from\":%lld,\"base_to\":%lld,\"results\":[",
-		(long long)frame, (long long)frames, (long long)done, (unsigned long long)odd, (unsigned long long)emulated, (long long)base_from, (long long)base_to);
-	for(u32 i = 0; i < num_keep; ++i)
+	jb("],\"flags\":[");
+	for(u32 k = 0, n = 0; k < 3; ++k)
 	{
-		const confirmed_t *c = conf + i;
-		g_beam.path[i] = realloc(g_beam.path[i], (size_t)frames);
-		g_beam.len[i] = (u32)frames;
-		g_beam.objective[i] = 0;
-		glitch_inputs(c->t.seed, g_beam.path[i], (u32)frames, alphabet, num_inputs, (u32)hold);
-
-		jb("%s{\"index\":%u,\"seed\":%llu,\"first_frame\":%lld,\"jit_novel\":%u,\"odd_pc\":%s,\"deep_stack\":%s,\"jammed\":%s,\"novel\":%u,\"new_code\":%u,\"first_new\":%u,\"first_new_bank\":%d,\"ram_exec\":%u,\"confirmed\":%s,\"addrs\":[",
-			i ? "," : "", i, (unsigned long long)c->t.seed, (long long)(frame + c->t.first_frame), c->t.novel,
-			c->t.odd_pc ? "true" : "false", c->t.deep_stack ? "true" : "false", c->t.jammed ? "true" : "false", c->novel, c->new_code, c->first_new, c->first_new_bank, c->ram_exec,
-			(c->novel || c->new_code) ? "true" : "false");
-		for(u32 k = 0; (k < c->novel) && (k < 8); ++k)
+		if(all->flag[k].trials)
 		{
-			jb("%s[%u,%u,%u,%u]", k ? "," : "", c->novel_addr[k], c->novel_val[k], g_base.lo[c->novel_addr[k]], g_base.hi[c->novel_addr[k]]);
+			jb("%s{\"what\":\"%c\",\"index\":%d,\"trials\":%u,\"frame\":%lld}", n++ ? "," : "", flag_what[k], flag_index[k], all->flag[k].trials,
+				(long long)(frame + all->flag[k].best_frame));
 		}
-		jb("],\"inputs\":");
-		jb_hex(g_beam.path[i], (size_t)frames);
+	}
+	jb("],\"num_pcs\":%u,\"pcs\":[", num_pc);
+	for(u32 k = 0; (k < num_pc) && (k < 24); ++k)
+	{
+		jb("%s{\"pc\":%u,\"index\":%d,\"trials\":%u,\"frame\":%lld}", k ? "," : "", pc_by[k]->pc_plus - 1,
+			((pc_first + k) < g_glitch.num) ? (int)(pc_first + k) : -1, pc_by[k]->seen.trials, (long long)(frame + pc_by[k]->seen.best_frame));
+	}
+	jb("],\"num_addrs\":%u,\"addrs\":[", num_addr);
+	for(u32 k = 0; k < num_addr; ++k)
+	{
+		const u32 a = (u32)(addr_by[k] - all->addr);
+		const bool states = base_is_enum(a);
+		jb("%s{\"addr\":%u,\"index\":%d,\"trials\":%u,\"frame\":%lld,\"value\":%u,\"num_values\":%u,\"values\":", k ? "," : "", a,
+			((addr_first + k) < g_glitch.num) ? (int)(addr_first + k) : -1, addr_by[k]->seen.trials, (long long)(frame + addr_by[k]->seen.best_frame),
+			addr_by[k]->best_value, bits_set(addr_by[k]->values, 32));
+		jb_values(addr_by[k]->values);
+		jb(",\"states\":%s,\"lo\":%u,\"hi\":%u,\"num_normal\":%u,\"normal\":", states ? "true" : "false", g_base.lo[a], g_base.hi[a], bits_set(g_base.seen[a], 32));
+		jb_values(g_base.seen[a]);
 		jb("}");
+	}
+	jb("],\"replayed\":%u,\"replays\":[", replayed);
+	for(u32 k = 0; k < replayed; ++k)
+	{
+		const glitch_replay_t *c = replay + k;
+		jb("%s{\"index\":%u,\"what\":\"%c\",\"at\":%u,\"value\":%u,\"confirmed\":%s,\"new_code\":%u,\"first_new\":%u,\"first_new_bank\":%d,\"ram_exec\":%u}", k ? "," : "",
+			c->index, c->what, c->at, c->value, c->confirmed ? "true" : "false", c->new_code, c->first_new, c->first_new_bank, c->ram_exec);
 	}
 	jb("]");
 
+	free(job.agg);
 	free(path);
 	pos_restore(pos);
+	jb_where();
+	return true;
+}
+
+static void glitch_forget(int branch)
+{
+	if((branch < 0) || (branch == g_glitch.branch))
+	{
+		g_glitch.have = false;
+	}
+}
+
+static bool cmd_glitch_apply(void)
+{
+	s64 index;
+	if(!num("index", 0, 0, GLITCH_RESULTS - 1, &index))
+	{
+		return false;
+	}
+	if(!g_glitch.have || ((u32)index >= g_glitch.num))
+	{
+		return fail("no such glitch hunt result (there are %u)", g_glitch.have ? g_glitch.num : 0);
+	}
+	if(!g.t.br[g_glitch.branch].used)
+	{
+		return fail("the branch the glitch hunt started from is gone");
+	}
+	const int b = tas_branch_new(&g.t, g_glitch.branch);
+	if(b < 0)
+	{
+		return fail("no free branch");
+	}
+	u8 *path = malloc(g_glitch.frames);
+	const u32 cut = g_glitch.cut[index];
+	glitch_inputs(g_glitch.seed + (u64)g_glitch.trial[index], path, g_glitch.frames, g_glitch.alphabet, g_glitch.num_inputs, g_glitch.hold);
+	for(u32 f = 0; f < cut; ++f)
+	{
+		tas_branch_set(&g.t, b, g_glitch.start_frame + f, 0, path[f]);
+	}
+	jb("{\"ok\":true,\"new_branch\":%d,\"start_frame\":%u,\"hit_frame\":%u,\"inputs\":", b, g_glitch.start_frame, g_glitch.start_frame + cut);
+	jb_hex(path, cut);
+	free(path);
 	jb_where();
 	return true;
 }
@@ -3576,7 +4288,7 @@ g_commands[] =
 	{ "state_save", cmd_state_save }, { "state_load", cmd_state_load }, { "state_list", cmd_state_list }, { "state_delete", cmd_state_delete },
 	{ "search_estimate", cmd_search_estimate }, { "search_start", cmd_search_start }, { "search_status", cmd_search_status },
 	{ "search_cancel", cmd_search_cancel }, { "search_results", cmd_search_results }, { "search_apply", cmd_search_apply },
-	{ "poke", cmd_poke }, { "coverage", cmd_coverage }, { "beam", cmd_beam }, { "beam_apply", cmd_beam_apply }, { "glitch", cmd_glitch },
+	{ "poke", cmd_poke }, { "coverage", cmd_coverage }, { "beam", cmd_beam }, { "beam_apply", cmd_beam_apply }, { "glitch", cmd_glitch }, { "glitch_apply", cmd_glitch_apply },
 };
 
 int main(void)

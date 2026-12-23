@@ -373,16 +373,41 @@ static void test_bookmarks_and_agent(void)
 
 	// Prompt builder sanity check (search with goal + bookmark note, and improve)
 	char prompt[1024];
-	agent_build_prompt(WORKFLOW_SEARCH, "smb.nes", NULL, "Find a wall clip", &bms, prompt, sizeof(prompt));
+	agent_build_prompt(WORKFLOW_SEARCH, "smb.nes", NULL, "Find a wall clip", NULL, &bms, prompt, sizeof(prompt));
 	check((NULL != strstr(prompt, "pnes-search")) && (NULL != strstr(prompt, "Find a wall clip")) && (NULL != strstr(prompt, "zip right through block")),
 		"search prompt includes goal and bookmark AI message");
 
-	agent_build_prompt(WORKFLOW_IMPROVE, "smb.nes", "smbwarp.fm2", "warpless", NULL, prompt, sizeof(prompt));
+	agent_build_prompt(WORKFLOW_IMPROVE, "smb.nes", "smbwarp.fm2", "warpless", NULL, NULL, prompt, sizeof(prompt));
 	check((NULL != strstr(prompt, "pnes-improve-tas")) && (NULL != strstr(prompt, "smb.nes")) && (NULL != strstr(prompt, "smbwarp.fm2")) && (NULL != strstr(prompt, "warpless")),
 		"improve prompt built");
 
-	agent_build_prompt(WORKFLOW_PLAYGROUND, "smb.nes", NULL, "left over from another session", &bms, prompt, sizeof(prompt));
+	agent_build_prompt(WORKFLOW_PLAYGROUND, "smb.nes", NULL, "left over from another session", NULL, &bms, prompt, sizeof(prompt));
 	check(0 == prompt[0], "nothing is asked of the agent of a playground");
+
+	// A goal of some pages: shown whole, and handed to the agent in a file, since a command line has its limits.
+	{
+		static char long_goal[SESSION_GOAL_MAX], shown[4096 + SESSION_GOAL_MAX], sent[4096];
+		char goal_path[1400];
+		char *back = NULL;
+		size_t back_len = 0;
+		memset(long_goal, 'g', sizeof(long_goal) - 1);
+		memcpy(long_goal + sizeof(long_goal) - 9, "the end.", 8);
+		snprintf(goal_path, sizeof(goal_path), "%s/goal.md", save_dir);
+		check(!agent_goal_file("Find a wall clip", goal_path) && !plat_file_exists(goal_path), "a short goal needs no file");
+		check(agent_goal_file(long_goal, goal_path) && plat_read_file(goal_path, &back, &back_len) && (back_len == strlen(long_goal))
+			&& (0 == memcmp(back, long_goal, back_len)), "a long goal is written to its file, all of it");
+		free(back);
+		agent_build_prompt(WORKFLOW_SEARCH, "smb.nes", NULL, long_goal, NULL, &bms, shown, sizeof(shown));
+		check((NULL != strstr(shown, "the end.")) && (NULL != strstr(shown, "zip right through block")), "the user is shown a long goal whole, with what comes after it");
+		agent_build_prompt(WORKFLOW_SEARCH, "smb.nes", NULL, long_goal, goal_path, &bms, sent, sizeof(sent));
+		check((NULL != strstr(sent, goal_path)) && (NULL == strstr(sent, "gggg")) && (NULL != strstr(sent, "zip right through block")) && (strlen(sent) < 2000),
+			"the agent is told where to read it");
+		agent_build_prompt(WORKFLOW_IMPROVE, "smb.nes", "smbwarp.fm2", long_goal, goal_path, NULL, sent, sizeof(sent));
+		check((NULL != strstr(sent, goal_path)) && (NULL == strstr(sent, "gggg")) && (NULL != strstr(sent, "start looking for improvements")), "of an improvement too");
+		agent_build_prompt(WORKFLOW_SEARCH, "smb.nes", NULL, "Find a wall clip", goal_path, &bms, sent, sizeof(sent));
+		check((NULL != strstr(sent, "Find a wall clip")) && (NULL == strstr(sent, goal_path)), "and a short goal is in the prompt as it was");
+		plat_remove_file(goal_path);
+	}
 
 	check(bookmarks_delete_all(save_dir, rom_id), "bookmarks_delete_all");
 	snprintf(p, sizeof(p), "%s/%s-3.pnessave", save_dir, rom_id);
@@ -721,38 +746,64 @@ static void test_bookmarks_and_agent(void)
 		activity_data_badge(&ad, badge, sizeof(badge), &good);
 		check(0 == badge[0], "and is seen as well");
 
-		// More than there is room for: the oldest passes are the ones left out.
-		static char many[64 * 1024];
+		// There is no most of them: every pass and every finding is kept, and every text whole.
+		enum { MANY_PASSES = 40, MANY_FINDINGS = 300, LONG_TEXT = 5000 };
+		static char many[128 * 1024];
 		size_t at = (size_t)snprintf(many, sizeof(many), "{\"passes\":[");
-		for(int i = 1; i <= (ACTIVITY_MAX_PASSES + 2); ++i)
+		for(int i = 1; i <= MANY_PASSES; ++i)
 		{
 			at += (size_t)snprintf(many + at, sizeof(many) - at, "%s{\"pass\":%d,\"ended\":\"e\",\"findings\":[{\"id\":1,\"title\":\"p%d\"}]}", (1 == i) ? "" : ",", i, i);
 		}
 		at += (size_t)snprintf(many + at, sizeof(many) - at, "]}");
 		ad.last_poll_ms = 0;
 		ad.findings_mtime = 0;
-		check(plat_write_file_atomic(ad.findings_path, many, at) && activity_data_poll(&ad) && (ACTIVITY_MAX_PASSES == ad.num_passes)
-			&& (ACTIVITY_MAX_PASSES == ad.num_findings), "more passes than there is room for");
-		check((3 == ad.passes[0].id) && (0 == ad.passes[0].first) && (0 == strcmp(ad.findings[0].title, "p3"))
-			&& ((ACTIVITY_MAX_PASSES + 2) == ad.passes[ACTIVITY_MAX_PASSES - 1].id) && ((ACTIVITY_MAX_PASSES - 1) == ad.passes[ACTIVITY_MAX_PASSES - 1].first),
-			"the newest are kept");
+		check(plat_write_file_atomic(ad.findings_path, many, at) && activity_data_poll(&ad) && (MANY_PASSES == ad.num_passes)
+			&& (MANY_PASSES == ad.num_findings), "many passes");
+		check((1 == ad.passes[0].id) && (0 == ad.passes[0].first) && (0 == strcmp(ad.findings[0].title, "p1"))
+			&& (MANY_PASSES == ad.passes[MANY_PASSES - 1].id) && ((MANY_PASSES - 1) == ad.passes[MANY_PASSES - 1].first)
+			&& (0 == ad.passes[0].summary[0]) && (0 == ad.findings[0].description[0]), "all of them are kept, and a text that is not there is empty");
 		at = (size_t)snprintf(many, sizeof(many), "{\"passes\":[");
 		for(int i = 1; i <= 3; ++i)
 		{
-			at += (size_t)snprintf(many + at, sizeof(many) - at, "%s{\"pass\":%d,\"findings\":[", (1 == i) ? "" : ",", i);
-			for(int k = 1; k <= 60; ++k)
+			at += (size_t)snprintf(many + at, sizeof(many) - at, "%s{\"pass\":%d,\"summary\":\"", (1 == i) ? "" : ",", i);
+			memset(many + at, 's', LONG_TEXT);
+			at += LONG_TEXT;
+			at += (size_t)snprintf(many + at, sizeof(many) - at, "\",\"findings\":[{\"id\":0,\"title\":\"long\",\"description\":\"a\\nb ");
+			memset(many + at, 'd', LONG_TEXT);
+			at += LONG_TEXT;
+			at += (size_t)snprintf(many + at, sizeof(many) - at, "\"}");
+			for(int k = 1; k <= MANY_FINDINGS; ++k)
 			{
-				at += (size_t)snprintf(many + at, sizeof(many) - at, "%s{\"id\":%d,\"title\":\"p%d f%d\"}", (1 == k) ? "" : ",", k, i, k);
+				at += (size_t)snprintf(many + at, sizeof(many) - at, ",{\"id\":%d,\"title\":\"p%d f%d\"}", k, i, k);
 			}
 			at += (size_t)snprintf(many + at, sizeof(many) - at, "]}");
 		}
 		at += (size_t)snprintf(many + at, sizeof(many) - at, "]}");
 		ad.last_poll_ms = 0;
 		ad.findings_mtime = 0;
-		check(plat_write_file_atomic(ad.findings_path, many, at) && activity_data_poll(&ad) && (2 == ad.num_passes) && (120 == ad.num_findings),
-			"more findings than there is room for");
-		check((2 == ad.passes[0].id) && (0 == ad.passes[0].first) && (60 == ad.passes[0].count) && (3 == ad.passes[1].id) && (60 == ad.passes[1].first)
-			&& (0 == strcmp(ad.findings[0].title, "p2 f1")) && (0 == strcmp(ad.findings[119].title, "p3 f60")), "the oldest pass went for them");
+		check(plat_write_file_atomic(ad.findings_path, many, at) && activity_data_poll(&ad) && (3 == ad.num_passes) && ((3 * (MANY_FINDINGS + 1)) == ad.num_findings),
+			"many findings");
+		check((1 == ad.passes[0].id) && (0 == ad.passes[0].first) && ((MANY_FINDINGS + 1) == ad.passes[0].count) && (3 == ad.passes[2].id)
+			&& ((2 * (MANY_FINDINGS + 1)) == ad.passes[2].first) && (0 == strcmp(ad.findings[1].title, "p1 f1"))
+			&& (0 == strcmp(ad.findings[ad.num_findings - 1].title, "p3 f300")), "each in its pass");
+		check((LONG_TEXT == strlen(ad.passes[2].summary)) && ((LONG_TEXT + 4) == strlen(ad.findings[0].description))
+			&& (0 == strncmp(ad.findings[0].description, "a\nb d", 5)), "a long summary and a long description are whole");
+
+		at = (size_t)snprintf(many, sizeof(many), "{\"items\":[");
+		for(int i = 1; i <= 1000; ++i)
+		{
+			at += (size_t)snprintf(many + at, sizeof(many) - at, "%s{\"id\":%d,\"kind\":\"progress\",\"message\":\"m%d\"}", (1 == i) ? "" : ",", i, i);
+		}
+		at += (size_t)snprintf(many + at, sizeof(many) - at, ",{\"id\":1001,\"message\":\"");
+		memset(many + at, 'm', LONG_TEXT);
+		at += LONG_TEXT;
+		at += (size_t)snprintf(many + at, sizeof(many) - at, "\"}]}");
+		ad.last_poll_ms = 0;
+		ad.activity_mtime = 0;
+		check(plat_write_file_atomic(ad.activity_path, many, at) && activity_data_poll(&ad) && (1001 == ad.num_items) && (0 == strcmp(ad.items[0].message, "m1"))
+			&& (0 == strcmp(ad.items[999].message, "m1000")) && (LONG_TEXT == strlen(ad.items[1000].message)), "many updates, and a long one whole");
+		activity_data_free(&ad);
+		check((0 == ad.num_items) && (0 == ad.num_passes) && (0 == ad.num_findings) && !ad.has_findings, "and all of it is let go of");
 	}
 
 	plat_rmdir_rf(root);

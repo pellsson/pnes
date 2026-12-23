@@ -738,7 +738,7 @@ static void run_bench(const char *rom)
 
 static int run_gui(const char *rom)
 {
-	emu_view_t view;
+	static emu_view_t view;	// too big for the stack, with the texts it has
 	char err[256] = { 0 };
 	bool same_movies = false;
 

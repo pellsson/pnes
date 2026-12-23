@@ -21,6 +21,11 @@ typedef struct term_renderer
 
 	bool dragging;
 	bool sb_dragging;
+	// The mouse as it was told to a program that asked for it: whether its button is down there, and the cell it
+	// was last said to be in.
+	bool fwd_down;
+	int fwd_col;
+	int fwd_row;
 	u64 drag_scroll_next;
 	u64 copied_until;
 	int repeat_key;
@@ -38,6 +43,9 @@ void term_renderer_free(term_renderer_t *tr);
 void term_renderer_grid_size(const term_renderer_t *tr, Rectangle rect, int *out_cols, int *out_rows);
 
 // Handle keyboard, paste, mouse selection (auto-copy on release) and scroll events, forwarding input via `write_fn`.
+// A program that asked for the mouse (?1000 with ?1006) gets its clicks and drags, and selects by itself: held past
+// the top or the bottom of it, a drag scrolls it. With Shift the selection is the terminal's own, as it is for a
+// program that did not ask.
 void term_renderer_input(term_renderer_t *tr, term_state_t *t, term_write_fn write_fn, void *write_ctx, Rectangle rect, bool focused);
 
 // Draw the terminal inside `rect`.

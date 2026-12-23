@@ -80,6 +80,7 @@ typedef struct term_state
 	bool app_cursor_keys;	// DECCKM (?1)
 	bool bracketed_paste;	// ?2004
 	bool mouse_tracking;	// ?1000 / ?1002 / ?1003
+	bool mouse_motion;		// ?1003: where the mouse is, without a button too
 	bool mouse_sgr;			// ?1006
 
 	char title[256];

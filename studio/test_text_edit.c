@@ -266,7 +266,7 @@ static void test_utf8(void)
 
 static void test_limits(void)
 {
-	static char big[3001];
+	static char big[TEXT_EDIT_CAP + 2001];
 	text_edit_t te;
 	fresh(&te, 5, 0);
 	type(&te, "abcdefg");
@@ -281,7 +281,7 @@ static void test_limits(void)
 	is(&te, "12345|", "a paste over everything");
 
 	memset(big, 'x', sizeof(big) - 1);
-	fresh(&te, 5000, 0);
+	fresh(&te, TEXT_EDIT_CAP + 1000, 0);
 	text_edit_insert(&te, big);
 	ok(((TEXT_EDIT_CAP - 1) == te.max_len) && ((TEXT_EDIT_CAP - 1) == te.len) && (strlen(te.text) == te.len), "a field is never larger than its buffer");
 
@@ -478,7 +478,8 @@ static void test_undo(void)
 		key(&te, K(BACKSPACE), 0);
 	}
 	const int steps = undo_all(&te);
-	ok(62 == steps, "as many changes are kept as there is room for");
+	// A change is its record (seven numbers), the text it took out or put in, and its size once more.
+	ok((int)(TEXT_EDIT_UNDO_SIZE / ((7 * sizeof(u32)) + (sizeof(block) - 1) + sizeof(u32))) == steps, "as many changes are kept as there is room for");
 	ok((0 == te.len) && (0 == te.undo_at), "and they are undone to the last");
 	keys(&te, K(Y), CTRL, steps);
 	ok((0 == te.len) && (te.undo_at == te.undo_end), "and done again");

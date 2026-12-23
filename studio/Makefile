@@ -16,7 +16,8 @@ ifeq ($(platform),windows)
 	PLAT_SRC=plat_win.c
 	INCLUDES+=../thirdparty/raylib/include
 	LIBDIRS=../thirdparty/raylib/lib
-	LIBS=gdi32.lib msvcrt.lib winmm.lib shell32.lib user32.lib kernel32.lib raylib.lib
+	# raylib first: it has a CloseWindow and a ShowCursor of its own, and user32 must not be asked before it.
+	LIBS=$(RAYLIB_LIB) gdi32.lib winmm.lib shell32.lib user32.lib kernel32.lib
 	TEST_LIBS=kernel32.lib shell32.lib
 	EXE=.exe
 else
@@ -52,7 +53,7 @@ $(ALL_OBJ): $(wildcard *.h) $(wildcard ../pnesemu/*.h) $(wildcard ../libpnes/*.h
 
 $(STUDIO_BIN): $(OBJDIR) $(CORE_OBJ) $(UI_OBJ) $(EMU_OBJ) $(ICON_RES) $(OUTDIR)/$(LIBPNES)
 	@echo Linking pnes-studio binary...
-	$(V)$(LD) $(CORE_OBJ) $(UI_OBJ) $(EMU_OBJ) $(ICON_RES) $(LDFLAGS) $(LDDIRS) $(LIBS) $(OUTDIR)/$(LIBPNES) $(LDOUT)$@
+	$(V)$(LD) $(CORE_OBJ) $(UI_OBJ) $(EMU_OBJ) $(ICON_RES) $(LDDIRS) $(LIBS) $(LDFLAGS) $(OUTDIR)/$(LIBPNES) $(LDOUT)$@
 
 $(STUDIO_TEST): $(OBJDIR) $(CORE_OBJ) $(TEST_OBJ) $(OBJDIR)/session$(OBJEXT) $(OBJDIR)/emu_input$(OBJEXT) $(OBJDIR)/text_edit$(OBJEXT) $(OBJDIR)/text_field$(OBJEXT) $(OUTDIR)/$(LIBPNES)
 	@echo Linking studio-test binary...

@@ -93,7 +93,7 @@ static bool write_session(const studio_session_t *s)
 {
 	// Every string could be all escapes, so twice its size, and the name and the goal are last: text someone
 	// typed is what could hold what looks like a key.
-	static char buf[16384];
+	static char buf[16384 + (2 * SESSION_GOAL_MAX)];
 	size_t len = (size_t)snprintf(buf, sizeof(buf), "{\n\t\"version\": %d,\n", SESSION_VERSION);
 	put_str(buf, sizeof(buf), &len, "id", s->id, false);
 	put_str(buf, sizeof(buf), &len, "created", s->created, false);

@@ -6,16 +6,49 @@
 #include <stdlib.h>
 #include <string.h>
 
+// How many pictures are held as textures when not all of them are in sight.
+#define THUMBS_LOADED_MAX	64
+
+// What a text in a box is scrolled by: which kind of box it is.
+#define BOX_SUMMARY	1
+#define BOX_FINDING	2
+#define BOX_UPDATE	3
+#define BOX_POPUP	4
+#define BOX_REPLAY	5
+// How high a text is shown in a card before it is scrolled inside it, and the room its bar takes beside it.
+#define BOX_TEXT_MAX_H	230.0f
+#define BOX_BAR_W		10.0f
+
 static void unload_thumbs(activity_view_t *av)
 {
 	for(int i = 0; i < av->num_thumbs; ++i)
 	{
-		if(av->thumbs[i].valid && av->thumbs[i].tex.id)
+		if(av->thumbs[i].loaded)
 		{
 			UnloadTexture(av->thumbs[i].tex);
 		}
 	}
 	av->num_thumbs = 0;
+	av->loaded_thumbs = 0;
+}
+
+static const char *text_of(const char *text)
+{
+	return text ? text : "";
+}
+
+// A text of its own, in place of the one that was there.
+static void set_text(char **to, const char *text)
+{
+	const size_t size = strlen(text_of(text)) + 1;
+	char *copy = (char *)malloc(size);
+	if(!copy)
+	{
+		abort();
+	}
+	memcpy(copy, text_of(text), size);
+	free(*to);
+	*to = copy;
 }
 
 // How long before and after a difference the two movies are played.
@@ -141,12 +174,33 @@ void activity_view_reset(activity_view_t *av)
 	av->dir_shown = false;
 	av->replay_err[0] = 0;
 	av->num_folds = 0;
+	av->box_kind = 0;
+	av->hov_kind = 0;
 }
 
 void activity_view_shutdown(activity_view_t *av)
 {
 	stop_all(av);
 	unload_thumbs(av);
+	activity_data_free(&av->data);
+	free(av->thumbs);
+	free(av->fold_ids);
+	free(av->fold_shut);
+	free(av->img_popup_title);
+	free(av->img_popup_text);
+	free(av->replay_title);
+	free(av->replay_desc);
+	av->thumbs = NULL;
+	av->cap_thumbs = 0;
+	av->fold_ids = NULL;
+	av->fold_shut = NULL;
+	av->num_folds = 0;
+	av->cap_folds = 0;
+	av->img_popup_title = NULL;
+	av->img_popup_text = NULL;
+	av->replay_title = NULL;
+	av->replay_desc = NULL;
+	av->img_popup_open = false;
 }
 
 void activity_view_poll(activity_view_t *av)
@@ -155,34 +209,105 @@ void activity_view_poll(activity_view_t *av)
 	settle_diff(av);
 }
 
-static Texture2D *get_thumb(activity_view_t *av, const char *path)
+// The picture at a path: which of the pictures it is, from 1, and -1 when there is no such file.
+static int find_thumb(activity_view_t *av, const char *path)
 {
+	u32 hash = 2166136261u;
 	if(!path || !*path)
 	{
-		return NULL;
+		return -1;
+	}
+	for(const char *p = path; *p; ++p)
+	{
+		hash = (hash ^ (unsigned char)*p) * 16777619u;
 	}
 	for(int i = 0; i < av->num_thumbs; ++i)
 	{
-		if(0 == strcmp(av->thumbs[i].path, path))
+		if((av->thumbs[i].hash == hash) && (0 == strcmp(av->thumbs[i].path, path)))
 		{
-			return av->thumbs[i].valid ? &av->thumbs[i].tex : NULL;
+			return i + 1;
 		}
 	}
-	if((av->num_thumbs >= ACTIVITY_MAX_THUMBS) || !plat_file_exists(path))
+	if(!plat_file_exists(path))
 	{
-		return NULL;
+		return -1;
+	}
+	if(av->num_thumbs == av->cap_thumbs)
+	{
+		av->cap_thumbs = av->cap_thumbs ? (av->cap_thumbs * 2) : 64;
+		av->thumbs = (activity_thumb_t *)realloc(av->thumbs, (size_t)av->cap_thumbs * sizeof(*av->thumbs));
+		if(!av->thumbs)
+		{
+			abort();
+		}
 	}
 	activity_thumb_t *th = av->thumbs + av->num_thumbs++;
 	memset(th, 0, sizeof(*th));
 	snprintf(th->path, sizeof(th->path), "%s", path);
-	Image img = LoadImage(path);
+	th->hash = hash;
+	return av->num_thumbs;
+}
+
+// The same, looked for once: *thumb is 0 until it was.
+static int item_thumb(activity_view_t *av, const char *path, int *thumb)
+{
+	if(0 == *thumb)
+	{
+		*thumb = find_thumb(av, path);
+	}
+	return *thumb;
+}
+
+// Whether there is a picture to leave room for: one that could not be loaded is none.
+static bool thumb_there(const activity_view_t *av, int thumb)
+{
+	return (thumb > 0) && !av->thumbs[thumb - 1].bad;
+}
+
+// Its texture, to draw it now: loaded if it is not, and NULL if it cannot be. Where many are loaded, the one
+// that was not drawn for longest is let go of for it, unless that one is in sight as well.
+static Texture2D *thumb_tex(activity_view_t *av, int thumb)
+{
+	if(thumb <= 0)
+	{
+		return NULL;
+	}
+	activity_thumb_t *th = av->thumbs + thumb - 1;
+	th->used = av->frame_no;
+	if(th->bad || th->loaded)
+	{
+		return th->bad ? NULL : &th->tex;
+	}
+	if(av->loaded_thumbs >= THUMBS_LOADED_MAX)
+	{
+		activity_thumb_t *old = NULL;
+		for(int i = 0; i < av->num_thumbs; ++i)
+		{
+			if(av->thumbs[i].loaded && (!old || (av->thumbs[i].used < old->used)))
+			{
+				old = av->thumbs + i;
+			}
+		}
+		if(old && ((old->used + 1) < av->frame_no))
+		{
+			UnloadTexture(old->tex);
+			old->loaded = false;
+			--av->loaded_thumbs;
+		}
+	}
+	Image img = LoadImage(th->path);
 	if(img.data)
 	{
 		th->tex = LoadTextureFromImage(img);
 		UnloadImage(img);
-		th->valid = (0 != th->tex.id);
+		th->loaded = (0 != th->tex.id);
 	}
-	return th->valid ? &th->tex : NULL;
+	th->bad = !th->loaded;
+	if(th->loaded)
+	{
+		++av->loaded_thumbs;
+	}
+	return th->loaded ? &th->tex : NULL;
 }
 
 static Color kind_color(const char *kind)
@@ -316,7 +441,18 @@ static float layout_wrapped_text(Font font, const char *text, float max_w, float
 
 		const size_t raw_len = (size_t)(wend - wstart);
 		char tok[384];
-		const size_t copy_len = (raw_len < (sizeof(tok) - 2)) ? raw_len : (sizeof(tok) - 2);
+		size_t copy_len = raw_len;
+		if(copy_len > (sizeof(tok) - 2))
+		{
+			// More than there is room for at once: the rest of it is the next word, from a whole character.
+			copy_len = sizeof(tok) - 2;
+			while((copy_len > 1) && (0x80 == ((unsigned char)wstart[copy_len] & 0xC0)))
+			{
+				--copy_len;
+			}
+			p = wstart + copy_len;
+			had_space = false;
+		}
 		memcpy(tok, wstart, copy_len);
 		tok[copy_len] = 0;
 
@@ -408,12 +544,99 @@ static float layout_wrapped_text(Font font, const char *text, float max_w, float
 	return (cy - y) + line_h;
 }
 
+// How high a text is, at the width it is laid out to in a box that shows at most max_h of it: all of w, or with
+// room for a bar beside it when it is higher than that.
+static float box_text_full_h(Font font, const char *text, float w, float size, float max_h)
+{
+	const float full_h = layout_wrapped_text(font, text, w, size, false, 0.0f, 0.0f, 0.0f, WHITE);
+	return (full_h > max_h) ? layout_wrapped_text(font, text, w - BOX_BAR_W, size, false, 0.0f, 0.0f, 0.0f, WHITE) : full_h;
+}
+
+// The wheel of this frame: for the text the mouse is over when that is scrolled inside its box and has further
+// to go that way, and for the panes otherwise.
+static void take_wheel(activity_view_t *av, bool allow_input)
+{
+	av->wheel = allow_input ? GetMouseWheelMove() : 0.0f;
+	if((0.0f != av->wheel) && av->hov_kind)
+	{
+		if((av->box_kind != av->hov_kind) || (av->box_a != av->hov_a) || (av->box_b != av->hov_b))
+		{
+			av->box_kind = av->hov_kind;
+			av->box_a = av->hov_a;
+			av->box_b = av->hov_b;
+			av->box_scroll = 0.0f;
+		}
+		float to = av->box_scroll - (av->wheel * 40.0f);
+		if(to < 0.0f) to = 0.0f;
+		if(to > av->hov_max) to = av->hov_max;
+		if(to != av->box_scroll)
+		{
+			av->box_scroll = to;
+			av->wheel = 0.0f;
+		}
+	}
+	av->hov_kind = 0;
+}
+
+// A text of full_h (see box_text_full_h) at (x, y), in a box that shows at most max_h of it: one higher than that
+// is scrolled inside it with the wheel, and has a bar beside it. What is drawn around it is drawn in clip, if
+// it is in any, and so is what comes after.
+static void draw_box_text(activity_view_t *av, int kind, int a, int b, Font font, const char *text, float full_h, float x, float y, float w,
+	float size, float max_h, Color col, const Rectangle *clip, bool hover_ok)
+{
+	if(full_h <= max_h)
+	{
+		layout_wrapped_text(font, text, w, size, true, x, y, y + full_h + 2.0f, col);
+		return;
+	}
+	const bool mine = (av->box_kind == kind) && (av->box_a == a) && (av->box_b == b);
+	const float max_scroll = full_h - max_h;
+	float scroll = mine ? av->box_scroll : 0.0f;
+	if(scroll > max_scroll)
+	{
+		scroll = max_scroll;
+		av->box_scroll = scroll;
+	}
+	Rectangle view = { x, y, w, max_h };
+	if(clip)
+	{
+		const float top = (view.y > clip->y) ? view.y : clip->y;
+		const float bottom = ((view.y + view.height) < (clip->y + clip->height)) ? (view.y + view.height) : (clip->y + clip->height);
+		view.y = top;
+		view.height = bottom - top;
+	}
+	if(view.height > 0.0f)
+	{
+		BeginScissorMode((int)view.x, (int)view.y, (int)view.width, (int)view.height);
+		layout_wrapped_text(font, text, w - BOX_BAR_W, size, true, x, y - scroll, y + max_h + size, col);
+		float thumb_h = max_h * (max_h / full_h);
+		if(thumb_h < 18.0f) thumb_h = 18.0f;
+		DrawRectangle((int)(x + w - 4.0f), (int)y, 4, (int)max_h, (Color){ 16, 20, 30, 255 });
+		DrawRectangle((int)(x + w - 4.0f), (int)(y + ((max_h - thumb_h) * (scroll / max_scroll))), 4, (int)thumb_h, mine ? TUI_CYAN : (Color){ 100, 116, 139, 200 });
+		if(clip)
+		{
+			BeginScissorMode((int)clip->x, (int)clip->y, (int)clip->width, (int)clip->height);
+		}
+		else
+		{
+			EndScissorMode();
+		}
+		if(hover_ok && CheckCollisionPointRec(GetMousePosition(), view))
+		{
+			av->hov_kind = kind;
+			av->hov_a = a;
+			av->hov_b = b;
+			av->hov_max = max_scroll;
+		}
+	}
+}
+
 static void open_image_popup(activity_view_t *av, const char *path, const char *type, const char *title, const char *text, const char *meta, Color accent)
 {
 	snprintf(av->img_popup_path, sizeof(av->img_popup_path), "%s", path ? path : "");
 	snprintf(av->img_popup_type, sizeof(av->img_popup_type), "%s", type ? type : "");
-	snprintf(av->img_popup_title, sizeof(av->img_popup_title), "%s", title ? title : "");
-	snprintf(av->img_popup_text, sizeof(av->img_popup_text), "%s", text ? text : "");
+	set_text(&av->img_popup_title, title);
+	set_text(&av->img_popup_text, text);
 	snprintf(av->img_popup_meta, sizeof(av->img_popup_meta), "%s", meta ? meta : "");
 	av->img_popup_accent = accent;
 	av->img_popup_open = true;
@@ -552,11 +775,13 @@ static void draw_image_popup(activity_view_t *av, Rectangle rect, Font font_reg,
 		mh
 	};
 
+	const char *pop_title = text_of(av->img_popup_title);
+	const char *pop_text = text_of(av->img_popup_text);
 	char dialog_title[128];
-	if(av->img_popup_type[0] && av->img_popup_title[0])
+	if(av->img_popup_type[0] && pop_title[0])
 	{
 		snprintf(dialog_title, sizeof(dialog_title), "%s: %.56s%s",
-			av->img_popup_type, av->img_popup_title, (strlen(av->img_popup_title) > 56) ? "..." : "");
+			av->img_popup_type, pop_title, (strlen(pop_title) > 56) ? "..." : "");
 	}
 	else if(av->img_popup_type[0])
 	{
@@ -573,12 +798,12 @@ static void draw_image_popup(activity_view_t *av, Rectangle rect, Font font_reg,
 	const float inner_w = mr.width - (pad * 2.0f);
 
 	// Header strip: type badge + title/description text (wrapped safely, capped so image stays large)
-	const bool title_same_as_text = (0 == strcmp(av->img_popup_title, av->img_popup_text));
-	if(av->img_popup_type[0] && av->img_popup_title[0] && !title_same_as_text)
+	const bool title_same_as_text = (0 == strcmp(pop_title, pop_text));
+	if(av->img_popup_type[0] && pop_title[0] && !title_same_as_text)
 	{
 		tui_badge(mr.x + pad, cur_y, av->img_popup_type, TUI_SEL_BG, av->img_popup_accent, font_bold);
 		const float bw = badge_width(font_bold, av->img_popup_type) + 8.0f;
-		draw_text_ellipsized(font_bold, av->img_popup_title, mr.x + pad + bw, cur_y + 2.0f, inner_w - bw, 15.0f, TUI_BRIGHT);
+		draw_text_ellipsized(font_bold, pop_title, mr.x + pad + bw, cur_y + 2.0f, inner_w - bw, 15.0f, TUI_BRIGHT);
 		cur_y += 28.0f;
 	}
 	else if(av->img_popup_type[0])
@@ -592,13 +817,13 @@ static void draw_image_popup(activity_view_t *av, Rectangle rect, Font font_reg,
 		cur_y += 26.0f;
 	}
 
-	if(av->img_popup_text[0])
+	if(pop_text[0])
 	{
-		const float text_h = layout_wrapped_text(font_reg, av->img_popup_text, inner_w, 13.5f, false, 0.0f, 0.0f, 0.0f, TUI_TEXT);
-		const float cap_h = (text_h > 72.0f) ? 72.0f : text_h;
-		BeginScissorMode((int)(mr.x + pad), (int)cur_y, (int)inner_w, (int)(cap_h + 2.0f));
-		layout_wrapped_text(font_reg, av->img_popup_text, inner_w, 13.5f, true, mr.x + pad, cur_y, cur_y + cap_h + 2.0f, TUI_TEXT);
-		EndScissorMode();
+		// No higher than leaves the picture large: the rest of it is scrolled to.
+		const float cap_max = 92.0f;
+		const float text_h = box_text_full_h(font_reg, pop_text, inner_w, 13.5f, cap_max);
+		const float cap_h = (text_h > cap_max) ? cap_max : text_h;
+		draw_box_text(av, BOX_POPUP, 0, 0, font_reg, pop_text, text_h, mr.x + pad, cur_y, inner_w, 13.5f, cap_max, TUI_TEXT, NULL, allow_input);
 		cur_y += cap_h + 12.0f;
 	}
 
@@ -613,7 +838,7 @@ static void draw_image_popup(activity_view_t *av, Rectangle rect, Font font_reg,
 	{
 		DrawRectangleRec(img_frame, TUI_BG);
 		DrawRectangleLines((int)img_frame.x, (int)img_frame.y, (int)img_frame.width, (int)img_frame.height, TUI_BORDER);
-		Texture2D *tex = get_thumb(av, av->img_popup_path);
+		Texture2D *tex = thumb_tex(av, find_thumb(av, av->img_popup_path));
 		if(tex)
 		{
 			const Rectangle pad_frame = { img_frame.x + 8.0f, img_frame.y + 8.0f, img_frame.width - 16.0f, img_frame.height - 16.0f };
@@ -658,8 +883,12 @@ static bool open_finding_replay(activity_view_t *av, const finding_item_t *f, co
 	emu_view_seek_replay(&av->replay_emu, sf);
 	av->replay_start_frame = sf;
 	av->replay_hit_frame = f->hit_frame;
-	snprintf(av->replay_title, sizeof(av->replay_title), "%s", f->title);
-	snprintf(av->replay_desc, sizeof(av->replay_desc), "%.511s", f->description);
+	set_text(&av->replay_title, f->title);
+	set_text(&av->replay_desc, f->description);
+	if(BOX_REPLAY == av->box_kind)
+	{
+		av->box_kind = 0;
+	}
 	av->replay_open = true;
 	return true;
 }
@@ -681,10 +910,13 @@ static const char *file_name(const char *path)
 static void open_movie_replay(activity_view_t *av, const finding_pass_t *ps, const char *rom_path, Font font_reg, Font font_bold)
 {
 	finding_item_t whole;
+	char title[160], description[128];
 	memset(&whole, 0, sizeof(whole));
 	snprintf(whole.fm2, sizeof(whole.fm2), "%s", ps->movie);
-	snprintf(whole.title, sizeof(whole.title), "%.150s", file_name(ps->movie));
-	snprintf(whole.description, sizeof(whole.description), "The whole movie as pass %d left it: %d frames.", ps->id, ps->movie_frames);
+	snprintf(title, sizeof(title), "%.150s", file_name(ps->movie));
+	snprintf(description, sizeof(description), "The whole movie as pass %d left it: %d frames.", ps->id, ps->movie_frames);
+	whole.title = title;
+	whole.description = description;
 	whole.start_frame = 0;
 	whole.hit_frame = -1;
 	open_finding_replay(av, &whole, rom_path, font_reg, font_bold);
@@ -799,7 +1031,7 @@ static void draw_inline_replay(activity_view_t *av, Rectangle rect, Font font_re
 
 	tui_badge(px, y, "FINDING REPLAY", TUI_GREEN, TUI_BAR_BG, font_bold);
 	y += 30.0f;
-	const float title_h = layout_wrapped_text(font_bold, av->replay_title, pw, 15.0f, true, px, y, y + 48.0f, TUI_BRIGHT);
+	const float title_h = layout_wrapped_text(font_bold, text_of(av->replay_title), pw, 15.0f, true, px, y, y + 48.0f, TUI_BRIGHT);
 	y += ((title_h > 48.0f) ? 48.0f : title_h) + 6.0f;
 
 	char fmeta[128];
@@ -814,11 +1046,14 @@ static void draw_inline_replay(activity_view_t *av, Rectangle rect, Font font_re
 	draw_text_ellipsized(font_reg, fmeta, px, y, pw, 13.0f, TUI_CYAN);
 	y += 24.0f;
 
-	const Rectangle dbox = { px, y, pw, 160.0f };
+	// As high as there is room for above the keys and the buttons: what is over that is scrolled to.
+	float desc_max = (side_r.y + side_r.height - 94.0f - 16.0f - 150.0f - 16.0f - 28.0f) - y;
+	if(desc_max < 132.0f) desc_max = 132.0f;
+	const float desc_full = box_text_full_h(font_reg, text_of(av->replay_desc), pw - 20.0f, 13.0f, desc_max);
+	const float desc_h = (desc_full > desc_max) ? desc_max : ((desc_full < 132.0f) ? 132.0f : desc_full);
+	const Rectangle dbox = { px, y, pw, desc_h + 28.0f };
 	tui_box(dbox, "DESCRIPTION", NULL, TUI_BORDER, TUI_TEAL, TUI_PANEL, font_bold);
-	BeginScissorMode((int)(dbox.x + 4.0f), (int)(dbox.y + 14.0f), (int)(dbox.width - 8.0f), (int)(dbox.height - 20.0f));
-	layout_wrapped_text(font_reg, av->replay_desc, dbox.width - 20.0f, 13.0f, true, dbox.x + 10.0f, dbox.y + 18.0f, dbox.y + dbox.height - 8.0f, TUI_TEXT);
-	EndScissorMode();
+	draw_box_text(av, BOX_REPLAY, 0, 0, font_reg, text_of(av->replay_desc), desc_full, dbox.x + 10.0f, dbox.y + 18.0f, dbox.width - 20.0f, 13.0f, desc_max, TUI_TEXT, NULL, allow_input);
 	y += dbox.height + 16.0f;
 
 	const Rectangle cbox = { px, y, pw, 150.0f };
@@ -873,12 +1108,15 @@ static void set_pass_shut(activity_view_t *av, int id, bool shut)
 	{
 		++i;
 	}
-	if((i == av->num_folds) && (ACTIVITY_MAX_PASSES == i))
+	if((i == av->num_folds) && (i == av->cap_folds))
 	{
-		// No room: the one that was folded longest ago is forgotten.
-		memmove(av->fold_ids, av->fold_ids + 1, sizeof(av->fold_ids) - sizeof(av->fold_ids[0]));
-		memmove(av->fold_shut, av->fold_shut + 1, sizeof(av->fold_shut) - sizeof(av->fold_shut[0]));
-		i = --av->num_folds;
+		av->cap_folds = av->cap_folds ? (av->cap_folds * 2) : 16;
+		av->fold_ids = (int *)realloc(av->fold_ids, (size_t)av->cap_folds * sizeof(*av->fold_ids));
+		av->fold_shut = (bool *)realloc(av->fold_shut, (size_t)av->cap_folds * sizeof(*av->fold_shut));
+		if(!av->fold_ids || !av->fold_shut)
+		{
+			abort();
+		}
 	}
 	if(i == av->num_folds)
 	{
@@ -972,18 +1210,19 @@ static int draw_movie_card(const finding_pass_t *ps, Rectangle mr, Rectangle inn
 	return how;
 }
 
-// A finding at `fy`: what it is, with its picture and its movie when it has them, as high as its text needs.
-// Returns the height of it.
-static float draw_finding_card(activity_view_t *av, const finding_item_t *f, Rectangle inner, float fy, Font font_reg, Font font_bold, bool bg_input, bool *play, bool *popup)
+// A finding at `fy`: what it is, with its picture and its movie when it has them, as high as its text needs. A
+// description that is higher than BOX_TEXT_MAX_H is scrolled inside the card. Returns the height of it.
+static float draw_finding_card(activity_view_t *av, int pass_id, finding_item_t *f, Rectangle inner, float fy, Font font_reg, Font font_bold, bool bg_input, bool *play, bool *popup)
 {
-	Texture2D *thumb = get_thumb(av, f->screenshot);
+	const int thumb = item_thumb(av, f->screenshot, &f->thumb);
+	const bool has_thumb = thumb_there(av, thumb);
 	const bool playable = (0 != f->fm2[0]) && plat_file_exists(f->fm2);
 	const char *flabel = finding_label(f->type);
 	const float badge_w = badge_width(font_bold, flabel);
 
-	const float thumb_w = thumb ? 128.0f : 0.0f;
-	const float thumb_h = thumb ? 120.0f : 0.0f;
-	const float text_w = inner.width - 24.0f - (thumb ? (thumb_w + 14.0f) : 0.0f);
+	const float thumb_w = has_thumb ? 128.0f : 0.0f;
+	const float thumb_h = has_thumb ? 120.0f : 0.0f;
+	const float text_w = inner.width - 24.0f - (has_thumb ? (thumb_w + 14.0f) : 0.0f);
 
 	const bool title_inline = (text_w - badge_w - 8.0f) >= 140.0f;
 	const float title_w = title_inline ? (text_w - badge_w - 8.0f) : text_w;
@@ -998,10 +1237,11 @@ static float draw_finding_card(activity_view_t *av, const finding_item_t *f, Rec
 	if(playable) snprintf(meta + mp_len, sizeof(meta) - mp_len, "%s", f->verified ? "[verified]" : "[unverified]");
 
 	const float meta_h = meta[0] ? (layout_wrapped_text(font_reg, meta, text_w, 12.5f, false, 0.0f, 0.0f, 0.0f, TUI_TEAL) + 4.0f) : 0.0f;
-	const float desc_h = layout_wrapped_text(font_reg, f->description, text_w, 13.0f, false, 0.0f, 0.0f, 0.0f, TUI_TEXT);
+	const float desc_full = box_text_full_h(font_reg, f->description, text_w, 13.0f, BOX_TEXT_MAX_H);
+	const float desc_h = (desc_full > BOX_TEXT_MAX_H) ? BOX_TEXT_MAX_H : desc_full;
 
 	float card_h = 12.0f + hdr_h + 6.0f + meta_h + desc_h + (playable ? 44.0f : 12.0f);
-	const float min_h = thumb ? (thumb_h + 24.0f) : 92.0f;
+	const float min_h = has_thumb ? (thumb_h + 24.0f) : 92.0f;
 	if(card_h < min_h) card_h = min_h;
 
 	const Rectangle cr = { inner.x, fy, inner.width, card_h };
@@ -1031,12 +1271,14 @@ static float draw_finding_card(activity_view_t *av, const finding_item_t *f, Rec
 			ty += meta_h;
 		}
 
-		layout_wrapped_text(font_reg, f->description, text_w, 13.0f, true, cr.x + 12.0f, ty, cr.y + card_h - (playable ? 40.0f : 8.0f), TUI_TEXT);
+		draw_box_text(av, BOX_FINDING, pass_id, (int)(f - av->data.findings), font_reg, f->description, desc_full, cr.x + 12.0f, ty, text_w, 13.0f, BOX_TEXT_MAX_H, TUI_TEXT,
+			&inner, bg_input && (0 == av->sb_drag_pane));
 
-		if(thumb)
+		Texture2D *tex = has_thumb ? thumb_tex(av, thumb) : NULL;
+		if(tex)
 		{
 			const Rectangle tbox = { cr.x + cr.width - thumb_w - 10.0f, cr.y + 12.0f, thumb_w, thumb_h };
-			if(draw_clickable_thumb(thumb, tbox, inner, bg_input && (0 == av->sb_drag_pane), fc, font_bold))
+			if(draw_clickable_thumb(tex, tbox, inner, bg_input && (0 == av->sb_drag_pane), fc, font_bold))
 			{
 				open_image_popup(av, f->screenshot, flabel, f->title, f->description, meta, fc);
 				*popup = true;
@@ -1076,6 +1318,8 @@ static void draw_path_tail(Font font, const char *path, float x, float y, float 
 
 void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_path, Font font_reg, Font font_bold, bool allow_input)
 {
+	++av->frame_no;
+	take_wheel(av, allow_input);
 	if(av->replay_open)
 	{
 		draw_inline_replay(av, rect, font_reg, font_bold, allow_input);
@@ -1192,7 +1436,7 @@ void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_pat
 
 			if(bg_input && CheckCollisionPointRec(GetMousePosition(), left_r))
 			{
-				const float wh = GetMouseWheelMove();
+				const float wh = av->wheel;
 				if(0.0f != wh) av->findings_scroll -= wh * 48.0f;
 			}
 			if(av->findings_scroll < 0.0f) av->findings_scroll = 0.0f;
@@ -1208,7 +1452,7 @@ void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_pat
 			// The passes, the newest first: each under its header, with its summary, its movie and its findings.
 			for(int pi = av->data.num_passes - 1; pi >= 0; --pi)
 			{
-				const finding_pass_t *ps = av->data.passes + pi;
+				finding_pass_t *ps = av->data.passes + pi;
 				const bool shut = pass_shut(av, ps, pi == (av->data.num_passes - 1));
 				fy += draw_pass_header(av, ps, shut, inner, fy, font_reg, font_bold, can_click) + 8.0f;
 				if(shut)
@@ -1218,7 +1462,8 @@ void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_pat
 
 				if(ps->summary[0])
 				{
-					const float sum_text_h = layout_wrapped_text(font_reg, ps->summary, inner.width - 20.0f, 13.0f, false, 0.0f, 0.0f, 0.0f, TUI_BRIGHT);
+					const float sum_full_h = box_text_full_h(font_reg, ps->summary, inner.width - 20.0f, 13.0f, BOX_TEXT_MAX_H);
+					const float sum_text_h = (sum_full_h > BOX_TEXT_MAX_H) ? BOX_TEXT_MAX_H : sum_full_h;
 					const float sbox_h = ((28.0f + sum_text_h + 10.0f) > 64.0f) ? (28.0f + sum_text_h + 10.0f) : 64.0f;
 					const Rectangle sbox = { inner.x, fy, inner.width, sbox_h };
 					if(((sbox.y + sbox.height) >= inner.y) && (sbox.y <= (inner.y + inner.height)))
@@ -1226,7 +1471,8 @@ void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_pat
 						DrawRectangleRec(sbox, TUI_BG);
 						DrawRectangleLines((int)sbox.x, (int)sbox.y, (int)sbox.width, (int)sbox.height, TUI_BORDER);
 						DrawTextEx(font_bold, "SUMMARY", (Vector2){ sbox.x + 10.0f, sbox.y + 6.0f }, 12.0f, 0.0f, TUI_CYAN);
-						layout_wrapped_text(font_reg, ps->summary, sbox.width - 20.0f, 13.0f, true, sbox.x + 10.0f, sbox.y + 24.0f, sbox.y + sbox.height - 6.0f, TUI_BRIGHT);
+						draw_box_text(av, BOX_SUMMARY, ps->id, 0, font_reg, ps->summary, sum_full_h, sbox.x + 10.0f, sbox.y + 24.0f, sbox.width - 20.0f, 13.0f,
+							BOX_TEXT_MAX_H, TUI_BRIGHT, &inner, can_click);
 					}
 					fy += sbox_h + 10.0f;
 				}
@@ -1245,9 +1491,9 @@ void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_pat
 
 				for(int i = 0; i < ps->count; ++i)
 				{
-					const finding_item_t *f = av->data.findings + ps->first + i;
+					finding_item_t *f = av->data.findings + ps->first + i;
 					bool asked = false;
-					fy += draw_finding_card(av, f, inner, fy, font_reg, font_bold, bg_input, &asked, &opened_popup_this_frame) + 10.0f;
+					fy += draw_finding_card(av, ps->id, f, inner, fy, font_reg, font_bold, bg_input, &asked, &opened_popup_this_frame) + 10.0f;
 					if(asked)
 					{
 						play = f;
@@ -1291,7 +1537,7 @@ void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_pat
 
 		if(bg_input && CheckCollisionPointRec(GetMousePosition(), right_r))
 		{
-			const float wh = GetMouseWheelMove();
+			const float wh = av->wheel;
 			if(0.0f != wh) av->progress_scroll -= wh * 48.0f;
 		}
 		if(av->progress_scroll < 0.0f) av->progress_scroll = 0.0f;
@@ -1310,14 +1556,21 @@ void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_pat
 			float py = inner.y - av->progress_scroll;
 			for(int i = av->data.num_items - 1; i >= 0; --i)
 			{
-				const activity_item_t *it = av->data.items + i;
-				Texture2D *thumb = get_thumb(av, it->screenshot);
-				const float tw = thumb ? 96.0f : 0.0f;
-				const float th = thumb ? 84.0f : 0.0f;
-				const float max_tw = inner.width - 20.0f - (thumb ? (tw + 12.0f) : 0.0f);
-				const float msg_h = layout_wrapped_text(font_reg, it->message, max_tw, 13.0f, false, 0.0f, 0.0f, 0.0f, TUI_TEXT);
+				activity_item_t *it = av->data.items + i;
+				const int thumb = item_thumb(av, it->screenshot, &it->thumb);
+				const bool has_thumb = thumb_there(av, thumb);
+				const float tw = has_thumb ? 96.0f : 0.0f;
+				const float th = has_thumb ? 84.0f : 0.0f;
+				const float max_tw = inner.width - 20.0f - (has_thumb ? (tw + 12.0f) : 0.0f);
+				// Every update is laid out for its height, in sight or not: once for a width.
+				if((it->text_w != max_tw) || (it->text_h <= 0.0f))
+				{
+					it->text_w = max_tw;
+					it->text_h = box_text_full_h(font_reg, it->message, max_tw, 13.0f, BOX_TEXT_MAX_H);
+				}
+				const float msg_h = (it->text_h > BOX_TEXT_MAX_H) ? BOX_TEXT_MAX_H : it->text_h;
 				float card_h = 34.0f + msg_h + 10.0f;
-				const float min_h = thumb ? (th + 14.0f) : 58.0f;
+				const float min_h = has_thumb ? (th + 14.0f) : 58.0f;
 				if(card_h < min_h) card_h = min_h;
 
 				const Rectangle cr = { inner.x, py, inner.width, card_h };
@@ -1335,12 +1588,14 @@ void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_pat
 					const float bw = badge_width(font_bold, it->kind);
 					draw_text_ellipsized(font_reg, hdr, cr.x + 10.0f + bw + 6.0f, cr.y + 11.0f, max_tw - bw - 6.0f, 12.0f, TUI_MUTED);
 
-					layout_wrapped_text(font_reg, it->message, max_tw, 13.0f, true, cr.x + 10.0f, cr.y + 34.0f, cr.y + card_h - 6.0f, TUI_TEXT);
+					draw_box_text(av, BOX_UPDATE, it->id, 0, font_reg, it->message, it->text_h, cr.x + 10.0f, cr.y + 34.0f, max_tw, 13.0f, BOX_TEXT_MAX_H, TUI_TEXT,
+						&inner, bg_input && (0 == av->sb_drag_pane));
 
-					if(thumb)
+					Texture2D *tex = has_thumb ? thumb_tex(av, thumb) : NULL;
+					if(tex)
 					{
 						const Rectangle tbox = { cr.x + cr.width - tw - 8.0f, cr.y + 7.0f, tw, th };
-						if(draw_clickable_thumb(thumb, tbox, inner, bg_input && (0 == av->sb_drag_pane), kc, font_bold))
+						if(draw_clickable_thumb(tex, tbox, inner, bg_input && (0 == av->sb_drag_pane), kc, font_bold))
 						{
 							open_image_popup(av, it->screenshot, kind_label(it->kind), it->message, it->message, hdr, kc);
 							opened_popup_this_frame = true;

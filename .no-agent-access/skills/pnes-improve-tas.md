@@ -60,8 +60,9 @@ Cheapest first; stop at the first that finds something and move on to carrying i
 3. `beam_search` from the segment's start with `cond` = the segment's end: the earliest frame
    it can hold. Give it a `key` or `ignore` from the map, and `bucket` when the way there
    first looks worse.
-4. `glitch_hunt` and `coverage` where a skip is plausible, with a condition from the known
-   glitches of the game.
+4. `glitch_hunt` and `coverage` where a skip is plausible: blind first, then with `ignore`
+   for the addresses the first run shows to be noise, and with `keep` set to a condition from
+   the known glitches of the game.
 
 A segment the searches cannot beat is noted as such, with its bound and what was tried.
 
@@ -108,12 +109,19 @@ Everything found on the JIT is confirmed on the interpreter before it is believe
   (`shared-instruction.md`, section 7): a save that holds to the end of the movie as an
   `"improvement"` (with its `branch`, `start_frame`, `hit_frame`, and `frames_saved`), a
   notable segment save as an `"input_sequence"`, and any `"mechanic"` or `"dead_end"`. Post
-  what is still missing, then call `end_pass(summary, movie_branch)` with the branch that
-  has the whole improved movie.
-- Write a clear plain-English summary in chat:
-  - The split table (old vs new, lower bound, slack left, total frames saved).
-  - Per save: where it happens, how many frames it saves, and how it works.
-  - What experiments were tried without a gain.
-- Never mention internal branch numbers or raw MCP tool names to the user, and do not print
-  a closing stats table — the user can replay finds from the Activity tab, and everything
-  is kept in the session's directory.
+  what is still missing, then call `end_pass(summary, report, movie_branch)` with the
+  branch that has the whole improved movie.
+- `report` is the write-up of the whole pass, in full (`shared-instruction.md`, section 7):
+  it becomes the session's `report.md` as you wrote it. For an improved movie it has at
+  least:
+  - The split table: every gate, old against new, the lower bound, the slack left, and the
+    total of frames saved.
+  - Per save: where it happens, how many frames it saves, how it works, and whether it holds
+    to the end of the movie or is lost at a later gate (and at which).
+  - The saves that were found and dropped, the near-misses, and what would make them count.
+  - Every experiment that gave nothing, with how much was searched and why it fails.
+  - What was learned of the game on the way, and what is left to try.
+- Then a short plain-English reply in chat: the frames saved, the saves in a line each, and
+  that the details are in `report.md`.
+- Never mention internal branch numbers or raw MCP tool names to the user — the user can
+  replay finds from the Activity tab, and everything is kept in the session's directory.

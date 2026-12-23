@@ -78,7 +78,7 @@ $(OBJDIR)/%$(OBJEXT): %.c
 
 $(OBJDIR)/%$(OBJEXT): asm/%.asm asm/types.inc asm/hybrid.inc pnes.hybrid
 	@echo Assembling $<
-	$(V)$(AS) -I$(call make_path,asm/) $(ADEFS) $(AFLAGS) $< -o $@
+	$(V)$(AS) -Iasm/ $(ADEFS) $(AFLAGS) $< -o $@
 
 -include $(OBJDIR)/*.d
 

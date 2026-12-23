@@ -155,15 +155,39 @@ its Stats tab — do **not** print a closing `stats` table in your reply).
   - `mechanic`: an important game mechanic, frame rule, or RAM discovery worth keeping
   - `dead_end`: an idea thoroughly tested and ruled out
 - **The end of a pass (`end_pass`) — VERY IMPORTANT.** When what the user asked for is done
-  and its last finding is posted, you MUST call `end_pass(summary, movie_branch)`. It gives
-  the pass its summary and, when the movie that was loaded was improved, the whole improved
-  movie: `movie_branch` is the branch that has all of it, first frame to last. If the user
-  then asks for more, that is a new pass: post its findings as they are proven, and end it
-  the same way.
+  and its last finding is posted, you MUST call `end_pass(summary, report, movie_branch)`.
+  It gives the pass its summary, its report and, when the movie that was loaded was
+  improved, the whole improved movie: `movie_branch` is the branch that has all of it,
+  first frame to last. If the user then asks for more, that is a new pass: post its
+  findings as they are proven, and end it the same way.
+- **The report (`report` of `end_pass`) — VERY IMPORTANT.** The session's `report.md` is
+  what you write here, word for word: nothing is generated in its place, and only a table of
+  the files is added. It is what the user reads afterwards and what they keep, so it is the
+  whole of the pass in free text, as long and as detailed as the work was. Write it as the
+  best closing message you could give in the chat, and then more, because the chat is gone
+  when the session is closed and the report is not. In Markdown, headings from `###` down:
+  - **What was asked**, and how you went about it: the plan, and where it changed.
+  - **Every finding**, each with where it is (the bookmark by its title, the frames), how it
+    works, the inputs, the numbers, and how it was confirmed.
+  - **Half-findings**: what looked promising and was not proven, what came close and by how
+    much, what works only under a condition you could not set up, and what would settle it.
+  - **Every dead end**: what was tried, how thoroughly (the size of the search, the range of
+    frames or positions), and why it fails, so that nobody tries it again.
+  - **What was learned of the game**: RAM addresses and what they mean, rules, timings, the
+    routines that decide things.
+  - **What is left to try**, most promising first.
+  Use tables wherever there are rows to compare: old against new splits, the frames each
+  save gives, addresses and their meaning, the searches run with their size and outcome, the
+  variants of a setup and what each did. End it with the table `stats` gives. Frames,
+  addresses and inputs are welcome in it; internal branch numbers and tool names are not.
+  Write it from what you did, not from the list of findings: a finding's description posted
+  earlier is short, and the report is where the rest is told.
 
-After `end_pass` succeeds, give the user a short, clear plain-English closing reply
-pointing them to the Activity tab, where they can replay the finds. Everything is kept with
-the session: its directory has the findings, a report, the movies and the pictures.
+After `end_pass` succeeds, give the user a short, clear plain-English closing reply: the
+result in a few sentences, and that the full write-up is the session's `report.md` and the
+finds can be replayed in the Activity tab. Do not write the report out again in the chat.
+Everything is kept with the session: its directory has the findings, the report, the movies
+and the pictures.
 
 In `pnes-studio` a session writes in its own directory and nowhere else. A path given to a
 tool that writes a file is relative to it, and a file you write yourself goes there too.

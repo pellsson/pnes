@@ -7,11 +7,10 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-#define STATS_MAX_HISTORY 64
-
 typedef struct stats_hist_item
 {
 	char tool[48];
+	double ts;	// when it ended
 	u64 delta_frames;
 	double delta_seconds;
 	u64 total_frames;
@@ -60,15 +59,25 @@ typedef struct stats_view
 	double live_extra_thread_seconds;
 	u32 live_threads;
 
-	stats_hist_item_t history[STATS_MAX_HISTORY];
+	// Every call of a tool there was, oldest first.
+	stats_hist_item_t *history;
 	int num_history;
+	int cap_history;
+
+	// The list of them, newest first: how many rows it is scrolled down by, and its bar while that is dragged.
+	int log_scroll;
+	bool log_drag;
+	float log_drag_offset;
+	u64 key_repeat_ms;
 }
 stats_view_t;
 
+// Of one that was not initialized before, or was freed since.
 void stats_view_init(stats_view_t *sv, const char *save_dir);
+void stats_view_free(stats_view_t *sv);
 void stats_view_reset_files(stats_view_t *sv);
 void stats_view_poll(stats_view_t *sv);
-void stats_view_draw(const stats_view_t *sv, Rectangle rect, Font font_reg, Font font_bold);
+void stats_view_draw(stats_view_t *sv, Rectangle rect, Font font_reg, Font font_bold, bool allow_input);
 
 // Short badge text for top tab bar (e.g. "1.2M f" or "RUN")
 // What is there now has been seen.

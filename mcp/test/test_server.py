@@ -21,6 +21,29 @@ import server  # noqa: E402
 
 ROM = "smb.nes"
 MOVIE = "test/happylee-smbwarpless.fm2"
+# What an agent writes of a pass when it ends it: Markdown of its own, with headings, a table and a code block.
+REPORT = """# What was asked
+
+To clear the first obstacle of 1-1 earlier, and to see whether the wall at the end can be gone through.
+
+## What was found
+
+| Level | Frames saved | How |
+|---|---|---|
+| 1-1 | 2 | The jump two frames earlier |
+
+## Dead ends
+
+The wall at the end of 1-1 is solid from both sides: every way in at every sub-pixel was tried, and the collision check
+runs before the position is changed.
+
+```
+# heading in a code block
+```
+
+## Left to try
+
+The same jump in 1-2, where the frame rule is another."""
 EXE = ".exe" if os.name == "nt" else ""
 checks = 0
 failed = 0
@@ -244,7 +267,7 @@ def test_session(c, data, tmp):
     check("unchanged rows left out" in folded and len(folded.split("\n")) < 20, "changes_only")
     check("player_x=$" in c.call("read_ram", addr="player_x", n=1), "labels as addresses")
     check("; player_x" in c.call("disasm", addr="$" + m.group(2), n=1) if m else True, "disasm shows labels")
-    check("more than 20000" in c.err("series", exprs=["a"], **{"from": 0, "to": 60000}), "series size limit")
+    check("more than 500000" in c.err("series", exprs=["a"], **{"from": 0, "to": 600000}), "series size limit")
     c.call("note_add", text="frame rule checks at 1-1 end", frame=330)
     c.call("note_add", text="tried wall clip, dead end")
     notes = c.call("note_list")
@@ -572,7 +595,7 @@ def test_features(data, tmp):
     strip = lambda t: re.sub(r" on \d+ threads", "", t)
     check(strip(c.call("beam_search", maximize=metric, also=[{"minimize": metric}], threads=1, **wide)) == strip(two), "two objectives: the same on one thread")
     check("give maximize or minimize too" in c.err("beam_search", frame=330, buttons="R", cond="1", also=[{"maximize": "1"}]), "also without a first objective")
-    check("up to 3 more" in c.err("beam_search", frame=330, buttons="R", maximize="1", also=[{"maximize": "1"}] * 4), "too many objectives")
+    check("up to 8 more" in c.err("beam_search", frame=330, buttons="R", maximize="1", also=[{"maximize": "1"}] * 9), "too many objectives")
     check(hash_of(c.call("status")) == h330, "beam leaves the session where it was")
 
     # Variants of a branch.
@@ -717,7 +740,7 @@ def test_stats(data):
     c.call("beam_search", frame=330, max_frames=5, buttons="RLA", width=64, maximize="ram[$86]")
     beam = stat_rows(c.call("stats"))
     check(beam["search"] > emulated and beam["Searches"].startswith("2,"), "a beam search counts: %s" % beam)
-    c.call("glitch_hunt", frame=330, trial_frames=20, trials=10, buttons="RLAB", base_from=300, base_to=400)
+    c.call("glitch_hunt", frame=330, trial_frames=20, trials=10, seed=1, buttons="RLAB", base_from=300, base_to=400)
     glitch = stat_rows(c.call("stats"))
     check(glitch["search"] == beam["search"] + 200 and glitch["Searches"].startswith("3,"), "a glitch hunt counts: %s" % glitch)
     with open(os.path.join(data, "studio-stats.json")) as f:
@@ -735,7 +758,7 @@ def test_stats(data):
     check("requires branch" in c.err("report_finding", type="improvement", title="x", description="y", start_frame=300), "and wants its branch")
     check("must be one of" in c.err("report_finding", type="rumour", title="x", description="y")
           and "no argument 'verified'" in c.err("report_finding", type="glitch", title="x", description="y", verified=False), "a finding is of a type, and proven")
-    check("no pass to end" in c.err("end_pass", summary="Nothing."), "there is no pass before there is a finding")
+    check("no pass to end" in c.err("end_pass", summary="Nothing.", report=REPORT), "there is no pass before there is a finding")
     f_reply = c.call("report_finding", type="input_sequence", title="Test jump", description="Clears obstacle early", branch=0, start_frame=300, hit_frame=330)
     check("Finding 1 of pass 1" in f_reply and "first of a new pass" in f_reply, "the first finding begins a pass: %s" % f_reply)
     with open(os.path.join(data, "studio-findings.json")) as f:
@@ -749,10 +772,12 @@ def test_stats(data):
           and "Finding 3 of pass 1" in c.call("report_finding", type="improvement", title="Earlier jump", description="Two frames", branch=0, start_frame=300, frames_saved=2),
           "the ones after it are of the same pass")
     # A movie that was improved is reported whole.
-    check("movie_branch" in c.err("end_pass", summary="Faster."), "an improved movie has to come with the end of its pass")
-    check("movie_branch must be integer" in c.err("end_pass", summary="Faster.", movie_branch="0")
-          and "number of a branch" in c.err("end_pass", summary="Faster.", movie_branch=-1), "as the number of a branch")
-    e_reply = c.call("end_pass", summary="Found a clip and ruled out a skip.", movie_branch=0)
+    check("movie_branch" in c.err("end_pass", summary="Faster.", report=REPORT), "an improved movie has to come with the end of its pass")
+    check("report" in c.err("end_pass", summary="Faster.", movie_branch=0) and "too short" in c.err("end_pass", summary="Faster.", movie_branch=0, report="Faster."),
+          "and the pass with what was written of it, which is more than a line")
+    check("movie_branch must be integer" in c.err("end_pass", summary="Faster.", movie_branch="0", report=REPORT)
+          and "number of a branch" in c.err("end_pass", summary="Faster.", movie_branch=-1, report=REPORT), "as the number of a branch")
+    e_reply = c.call("end_pass", summary="Found a clip and ruled out a skip.", movie_branch=0, report=REPORT)
     check("Pass 1 ended with 3 findings" in e_reply and "happylee-smbwarpless-improved.fm2" in e_reply, "the pass is ended: %s" % e_reply)
     with open(os.path.join(data, "studio-findings.json")) as f:
         one = json.load(f)["passes"][0]
@@ -760,12 +785,14 @@ def test_stats(data):
           "with its summary and its findings")
     check(os.path.basename(one["movie"]) == "happylee-smbwarpless-improved.fm2" and os.path.exists(one["movie"]) and os.path.samefile(one["original"], os.path.join(ROOT, MOVIE))
           and one["movie_frames"] == one["original_frames"] > 60000, "the whole movie is with the pass, with what it was made from: %s" % {k: one[k] for k in one if k != "findings"})
-    check("no pass to end" in c.err("end_pass", summary="again"), "a pass is ended once")
+    check("no pass to end" in c.err("end_pass", summary="again", report=REPORT), "a pass is ended once")
+    with open(os.path.join(data, "studio-report-pass-1.md"), encoding="utf-8") as f:
+        check(f.read() == REPORT + "\n", "what was written of the pass is kept as it was written")
 
     # What is found after that is another pass: the first one stays as it is, with its movie.
     check("Finding 1 of pass 2" in c.call("report_finding", type="improvement", title="Later jump", description="One frame", branch=0, start_frame=310, frames_saved=1),
           "a finding after the end begins the next pass")
-    check("Pass 2 ended with 1 finding," in c.call("end_pass", summary="One more frame.", movie_branch=0), "which is ended as the first was")
+    check("Pass 2 ended with 1 finding," in c.call("end_pass", summary="One more frame.", movie_branch=0, report=REPORT), "which is ended as the first was")
     with open(os.path.join(data, "studio-findings.json")) as f:
         both = json.load(f)["passes"]
     check(len(both) == 2 and both[0] == one and both[1]["pass"] == 2 and both[1]["summary"] == "One more frame."
@@ -899,13 +926,20 @@ def test_studio_session(tmp):
     c = Client(data, env)
     text = c.call("report_finding", type="mechanic", title="Frame rule", description="Every 21 frames.")
     check(text.startswith("Note:") and "Finding 2 of pass 1" in text, "the pass of the server before goes on: %s" % text[:200])
-    check("Pass 1 ended with 2 findings" in c.call("end_pass", summary="Nothing there.", movie_branch=0), "and is ended by this one")
+    check("Pass 1 ended with 2 findings" in c.call("end_pass", summary="Nothing there.", movie_branch=0, report=REPORT), "and is ended by this one")
     with open(os.path.join(sd, "findings", "report.md")) as f:
         report = f.read()
     check(os.path.exists(os.path.join(sd, "findings", "happylee-smbwarpless-improved.fm2")) and "### The movie" in report
           and "`happylee-smbwarpless-improved.fm2`" in report and "--replay" in report and "--diff" in report, "the whole movie is with it, and the report says how to play it: %s" % report)
-    check("### Summary" in report and "Nothing there." in report and "#### 2. [mechanic] Frame rule" in report and "**progress** (f" in report and "second" in report,
-          "the report has the findings, and the activity of both servers: %s" % report)
+    check("> Nothing there." in report and "### Summary" not in report and "**progress** (f" in report and "second" in report and "## Activity log (2)" in report,
+          "the report has the summary, and the activity of both servers: %s" % report)
+    check("### What was asked" in report and "#### Dead ends" in report and "\n# heading in a code block\n" in report and "| 1-1 | 2 |" in report
+          and "The wall at the end of 1-1 is solid from both sides" in report and report.index("## Pass 1") < report.index("### What was asked") < report.index("## Activity log"),
+          "what was written of the pass is the report, whole, under the heading of its pass: %s" % report)
+    check("### Findings posted (2)" in report and "| 2 | mechanic | Frame rule |" in report and "#### 2. [mechanic]" not in report,
+          "with a table of the findings that were posted, in place of their texts: %s" % report)
+    check(os.path.exists(os.path.join(sd, "logs", "report-pass-1.md")) and set(os.listdir(sd)) <= {"findings", "logs", "temp", "studio-agent.json", "studio-mcp-state.json"},
+          "what was written is with the logs")
 
     # Findings of before there were passes are the first pass, ended: what comes after is the second.
     old = {"time": "2026-12-17 19:05:00", "rom": ROM, "rom_path": os.path.join(ROOT, ROM), "movie": "", "movie_frames": 0, "original": "", "original_frames": 0,
@@ -983,28 +1017,61 @@ def test_studio_session(tmp):
 def test_glitch(c, h330):
     print("=== Glitch hunting ===")
     c.call("branch_select", branch=0, frame=330)
-    args = dict(frame=330, trial_frames=60, trials=300, buttons="RLAB", base_from=300, base_to=400)
+    args = dict(frame=330, trial_frames=60, trials=300, seed=1, buttons="RLAB", base_from=300, base_to=400)
+    timeless = lambda text: "\n".join(l for i, l in enumerate(text.split("\n")) if i != 1)  # the second line is how long it took
     a = c.call("glitch_hunt", **args)
     check(a.startswith("300 random trials of 60 frames from frame 330 (12 inputs, 18000 frames emulated). Normal = frames 300-399 of branch 0."), "glitch_hunt: %s" % a[:200])
-    m = re.search(r"#0 \(seed (\d+)\): first odd at frame (\d+): (\d+) instructions of new code \(first at \$([0-9A-F]{4})\).*\[confirmed on the interpreter\]", a)
-    check(m is not None and "NOT confirmed" not in a.split("\n")[2], "random input runs code that running right never does: %s" % a[:400])
+    check(re.search(r"^[\d.]+ s on \d+ threads, [\d,]+ frames/s\. Seed 1\.$", a.split("\n")[1]) is not None, "glitch_hunt says how fast it was: %s" % a.split("\n")[1])
+    rows = re.findall(r"^  (\$[0-9A-F]{4})(?: \([^)]*\))?  took (\S+)(?: \.\.\.)?  (?:normally|\(normal) .*  in (\d+) trials  #(\d+) =\$([0-9A-F]{2}) at frame (\d+) \((\d+) in\)$", a, re.M)
+    check(len(rows) > 0 and "RAM addresses with values never seen there" in a, "the odd addresses are listed, each with its trial: %s" % a[:600])
+    counts = [int(row[2]) for row in rows]
+    check(counts == sorted(counts), "the rarest first: %s" % counts)
+    new = re.search(r"^  #(\d+) \(([^)]*)\): .*?(\d+) instructions of new code \(first at \$([0-9A-F]{4})\)", a, re.M)
+    check(new is not None and "NOT confirmed" not in a, "random input runs code that running right never does, and the interpreter agrees: %s" % a[-600:])
     check(hash_of(c.call("status")) == h330, "glitch_hunt leaves the session where it was")
-    check(c.call("glitch_hunt", **args) == a, "the same seed gives the same result")
-    check(c.call("glitch_hunt", seed=77, **args) != a, "another seed gives other trials")
-    if m:
-        text = c.call("glitch_apply", index=0)
+    check(timeless(c.call("glitch_hunt", **args)) == timeless(a), "the same seed gives the same result, whoever ran which trial")
+    check(timeless(c.call("glitch_hunt", **dict(args, threads=1))) == timeless(a), "and on one thread")
+    check(timeless(c.call("glitch_hunt", **dict(args, seed=77))) != timeless(a), "another seed gives other trials")
+    seeds = [re.search(r"Seed (\d+)\.", c.call("glitch_hunt", frame=330, trial_frames=20, trials=8, buttons="RLAB", base_from=300, base_to=400)).group(1) for _ in range(2)]
+    check(seeds[0] != seeds[1], "without one, every run has a seed of its own: %s" % seeds)
+    if rows:
+        # A result is the trial as far as the frame it is for: there the address has the value it was listed with.
+        addr, _, _, index, value, frame, _ = rows[0]
+        c.call("glitch_hunt", **args)
+        text = c.call("glitch_apply", index=int(index))
         b = int(re.search(r"Branch (\d+)", text).group(1))
-        cov = c.call("coverage", **{"from": 330, "to": 390, "base_from": 300, "base_to": 400, "base_branch": 0})
-        check("; %s of them never executed" % m.group(3) in cov and ("$%s-" % m.group(4)) in cov, "coverage agrees with glitch_hunt (%s new at $%s): %s" % (m.group(3), m.group(4), cov[:300]))
+        check("to %d," % (int(frame) - 1) in text and ("frame %s" % frame) in text, "a result is cut at its frame: %s" % text[:300])
+        got = c.call("series", exprs=["ram[%s]" % addr], **{"from": int(frame), "to": int(frame)})
+        check(got.split("\n")[1].split("\t")[1] == str(int(value, 16)), "and on the interpreter the address has its value there: %s" % got)
         c.call("branch_select", branch=0, frame=330)
         c.call("branch_delete", branch=b)
+        # Left out, an address is never odd; watched, it is the only one that can be.
+        less = c.call("glitch_hunt", **dict(args, ignore=[addr]))
+        check(("\n  %s " % addr) not in less, "an ignored address is not odd: %s" % less[:400])
+        only = c.call("glitch_hunt", **dict(args, watch=[addr]))
+        check("RAM addresses with values never seen there: 1," in only and ("\n  %s " % addr) in only, "a watched address is the only one that is: %s" % only[:400])
+        # Kept for a condition: every trial it holds in, cut where it first did.
+        kept = c.call("glitch_hunt", **dict(args, keep="ram[%s] == %d" % (addr, int(value, 16))))
+        m = re.search(r"keep held in (\d+) trials: results #0-#(\d+), the earliest first", kept)
+        check(m is not None and int(m.group(1)) == int(rows[0][2]) == int(m.group(2)) + 1 and ("\n  #0  frame %s " % frame) in kept,
+              "the trials a condition holds in are all kept, the earliest first: %s" % kept[:500])
+        ordered = c.call("glitch_hunt", **dict(args, keep="ram[%s] == %d" % (addr, int(value, 16)), minimize="ram[$86]"))
+        firsts = [int(v) for v in re.findall(r"^  #\d+  frame \d+ \(\d+ in\)  ram\[\$86\] = (-?\d+)", ordered, re.M)]
+        check(len(firsts) > 0 and firsts == sorted(firsts) and "the smallest ram[$86] first" in ordered, "or in the order asked for: %s" % ordered[:500])
+        check("keep never held" in c.call("glitch_hunt", **dict(args, keep="ram[$86] == 999")), "a condition that never holds keeps nothing")
+    check("give keep" in c.err("glitch_hunt", **dict(args, maximize="ram[$86]")), "an order is of the kept")
+    check("not RAM" in c.err("glitch_hunt", **dict(args, ignore=["$8000"])) and "list of RAM" in c.err("glitch_hunt", **dict(args, watch="$10")), "ignore and watch are of RAM")
+    check("no such glitch hunt result" in c.err("glitch_apply", index=4000), "glitch_apply out of range")
     movie = c.call("inputs", **{"from": 330, "n": 1}).split("\n")[1].split(": ")[1][:8]
-    quiet = c.call("glitch_hunt", frame=330, trial_frames=1, trials=5, inputs=[movie], base_from=300, base_to=400)
+    quiet = c.call("glitch_hunt", frame=330, trial_frames=1, trials=5, seed=1, inputs=[movie], base_from=300, base_to=400)
     check("Nothing unusual." in quiet and "0 trials did something" in quiet, "the movie's own input is normal: %s" % quiet)
-    odd = c.call("glitch_hunt", frame=330, trial_frames=30, trials=20, buttons="RLAB", base_from=0, base_to=30)
-    check("RAM addresses with values never seen there" in odd and "(normal $" in odd, "odd RAM values are listed: %s" % odd[:500])
-    check("out of" not in c.call("glitch_hunt", frame=330, trial_frames=60, trials=1000, buttons="A", max_emulated_frames=1200, base_from=300, base_to=400)
-          and "20 random trials" in c.call("glitch_hunt", frame=330, trial_frames=60, trials=1000, buttons="A", max_emulated_frames=1200, base_from=300, base_to=400), "the frame budget cuts the trials")
+    timed = c.call("glitch_hunt", frame=330, trial_frames=60, buttons="A", max_seconds=1, base_from=300, base_to=400)
+    took = re.search(r"^(\d+) random trials.*\n([\d.]+) s on", timed)
+    check(took is not None and int(took.group(1)) > 0 and float(took.group(2)) < 12, "without a number of trials it runs for its time: %s" % timed[:200])
+    few = c.call("glitch_hunt", frame=330, trial_frames=2, max_hold=1, inputs=["", "A"], max_seconds=30, base_from=300, base_to=400)
+    check("every input sequence" in few and "were not run again" in few and re.search(r"\(2 inputs, ([2-8]) frames emulated\)", few) is not None,
+          "trials with the same inputs are run once, and it stops when there are no others: %s" % few[:300])
+    check("no argument 'max_emulated_frames'" in c.err("glitch_hunt", frame=330, buttons="A", max_emulated_frames=1200), "there is no frame budget")
     check("give buttons or inputs" in c.err("glitch_hunt", frame=330), "glitch_hunt without inputs")
     check("baseline" in c.err("glitch_hunt", buttons="A", base_from=10, base_to=10), "empty baseline")
     check(hash_of(c.call("status")) == h330, "still at frame 330")

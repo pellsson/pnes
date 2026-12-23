@@ -101,7 +101,7 @@ typedef struct app_state
 
 	text_edit_t goal;
 
-	char pending_prompt[4096];
+	char pending_prompt[4096 + SESSION_GOAL_MAX];	// as the user is shown it: with the goal in it, whatever its length
 	float prompt_scroll;
 	u64 prompt_key_ms;
 
@@ -601,7 +601,9 @@ static bool start_workspace(app_state_t *app, bool resume)
 	// What a session shows is what is in its directory, where the MCP server writes it: looking there is all
 	// that opening one again takes.
 	studio_session_make_dirs(app->sess.dir);
+	stats_view_free(&app->stats);
 	stats_view_init(&app->stats, app->sess.dir);
+	activity_view_shutdown(&app->activity);
 	activity_view_init(&app->activity, app->sess.dir);
 	if(plat_file_exists(app->stats.live_path))
 	{
@@ -635,10 +637,18 @@ static bool start_workspace(app_state_t *app, bool resume)
 		return false;
 	}
 
+	// The command line the prompt goes on has its limits: a long goal is put in a file of the session, and named.
 	char prompt[4096] = { 0 };
 	if(!app->resumed)
 	{
-		agent_build_prompt(app->workflow, app->rom_rel, app->replay_rel, app->goal.text, &app->bookmarks, prompt, sizeof(prompt));
+		char goal_file[1400];
+		studio_session_path(app->sess.dir, SESSION_LOGS, "goal.md", goal_file, sizeof(goal_file));
+		for(char *c = goal_file; *c; ++c)
+		{
+			*c = ('\\' == *c) ? '/' : *c;
+		}
+		agent_build_prompt(app->workflow, app->rom_rel, app->replay_rel, app->goal.text, agent_goal_file(app->goal.text, goal_file) ? goal_file : NULL,
+			&app->bookmarks, prompt, sizeof(prompt));
 	}
 
 	const char *argv[32];
@@ -2777,7 +2787,7 @@ static void screen_goal(app_state_t *app)
 	}
 	if(!shift && (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER)))
 	{
-		agent_build_prompt(app->workflow, app->rom_rel, app->replay_rel, app->goal.text, &app->bookmarks, app->pending_prompt, sizeof(app->pending_prompt));
+		agent_build_prompt(app->workflow, app->rom_rel, app->replay_rel, app->goal.text, NULL, &app->bookmarks, app->pending_prompt, sizeof(app->pending_prompt));
 		app->prompt_scroll = 0.0f;
 		app->banner_err[0] = 0;
 		app->screen = SCREEN_CONFIRM_LAUNCH;
@@ -2830,7 +2840,7 @@ static void screen_goal(app_state_t *app)
 	}
 	if(tui_action((Rectangle){ w - 260.0f, by, 240.0f, 36.0f }, "Enter", improve ? "Launch AI Improve ->" : "Launch AI Search ->", app->tr.font_reg, app->tr.font_bold, TUI_GREEN, true, true))
 	{
-		agent_build_prompt(app->workflow, app->rom_rel, app->replay_rel, app->goal.text, &app->bookmarks, app->pending_prompt, sizeof(app->pending_prompt));
+		agent_build_prompt(app->workflow, app->rom_rel, app->replay_rel, app->goal.text, NULL, &app->bookmarks, app->pending_prompt, sizeof(app->pending_prompt));
 		app->prompt_scroll = 0.0f;
 		app->banner_err[0] = 0;
 		app->screen = SCREEN_CONFIRM_LAUNCH;
@@ -3341,7 +3351,7 @@ static void screen_workspace(app_state_t *app)
 		while(GetCharPressed())
 		{
 		}
-		stats_view_draw(&app->stats, body_r, app->tr.font_reg, app->tr.font_bold);
+		stats_view_draw(&app->stats, body_r, app->tr.font_reg, app->tr.font_bold, !app->confirm_close);
 	}
 	else if(app->emu_active)
 	{

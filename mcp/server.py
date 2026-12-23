@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import os
+import random
 import re
 import select
 import shutil
@@ -43,12 +44,16 @@ FINDINGS_FILE = os.environ.get("PNES_TAS_FINDINGS_FILE", session_file("findings"
 MEDIA_DIR = os.environ.get("PNES_TAS_MEDIA_DIR", session_file("logs", "activity", "studio-media"))  # the pictures of the activity
 # What the user comes for: the findings with their movies and pictures, the report, and what the agent exports.
 FINDINGS_DIR = os.path.join(SESSION_DIR, "findings") if SESSION_DIR else MEDIA_DIR
+# What the agent wrote of a pass when it ended it, as it wrote it: report.md is put together from these.
+PASS_REPORT_FILE = (os.path.join(SESSION_DIR, "logs", "report-pass-%d.md") if SESSION_DIR
+                    else os.path.join(os.path.dirname(FINDINGS_FILE), "studio-report-pass-%d.md"))
 AGENT_FILE = os.path.join(SESSION_DIR, "studio-agent.json") if SESSION_DIR else ""
 STATE_FILE = os.path.join(SESSION_DIR, "studio-mcp-state.json") if SESSION_DIR else ""
 STUDIO_PLAYGROUND = bool(os.environ.get("PNES_STUDIO_PLAYGROUND"))  # pnes-studio has the game in a tab of its own
 
 PROGRESS_KINDS = ("research", "searching", "progress", "dead_end", "verifying")
 FINDING_TYPES = ("input_sequence", "improvement", "glitch", "mechanic", "dead_end")
+REPORT_MIN = 400  # characters: what is shorter is a summary, not the write-up of a pass
 
 MASTER_HZ = 236250000 / 11  # the NTSC master clock: what a real NES gets through in a second
 STAT_KEYS = ("search_frames", "session_frames", "searches", "sequences", "search_seconds", "thread_seconds")
@@ -311,7 +316,7 @@ class Session:
         self.tool_seconds = 0.0
         self.history = []
 
-    def write_stats(self, active_tool=None, active_since=None, last_tool=None, delta_frames=0, delta_seconds=0.0):
+    def write_stats(self, active_tool=None, active_since=None, last_tool=None, delta_frames=0, delta_seconds=0.0, record=False):
         if not STATS_FILE:
             return
         if last_tool:
@@ -319,7 +324,7 @@ class Session:
         now = self.stats_now()
         t = {k: now[k] - self.stats_mark[k] for k in STAT_KEYS}
         total_frames = int(t["search_frames"] + t["session_frames"])
-        if last_tool and (delta_frames > 0 or last_tool in ("search_start", "search_results", "beam_search", "glitch_hunt", "scan", "search_estimate")):
+        if last_tool and record:  # every call of a tool, for as long as the session is
             fps = (delta_frames / delta_seconds) if delta_seconds > 0 else 0.0
             self.history.append({
                 "ts": time.time(),
@@ -329,8 +334,6 @@ class Session:
                 "total_frames": total_frames,
                 "fps": round(fps, 1),
             })
-            if len(self.history) > 64:
-                self.history = self.history[-64:]
         payload = {
             "rom": os.path.basename(self.rom) if self.rom else "",
             "rom_path": self.rom or "",
@@ -740,10 +743,13 @@ def t_export_fm2(a):
     return "Wrote %d frames to %s." % (r["length"], path)
 
 
+SERIES_ROWS = 1000  # rows of a series that are printed: more is more than is read
+
+
 def t_series(a):
     exprs = a["exprs"]
-    if not isinstance(exprs, list) or not 1 <= len(exprs) <= 8:
-        raise ToolError("exprs is a list of 1 to 8 expressions")
+    if not isinstance(exprs, list) or not 1 <= len(exprs) <= 16:
+        raise ToolError("exprs is a list of 1 to 16 expressions")
     args = {"from": a.get("from"), "to": a["to"], "step": a.get("step", 1), "fast": a.get("fast", False), "live": a.get("live", False)}
     if "from" not in a and not a.get("live"):
         raise ToolError("series needs from")
@@ -754,14 +760,20 @@ def t_series(a):
     rows = list(zip(*r["values"]))
     last = None
     folded = 0
+    cut = 0
     for i, row in enumerate(rows):
         if a.get("changes_only", False) and row == last:
             folded += 1
             continue
         last = row
+        if len(lines) > SERIES_ROWS:  # all of it was gone through: what is not shown is said, not cut in silence
+            cut += 1
+            continue
         lines.append("%d\t%s" % (r["from"] + i * r["step"], "\t".join(str(v) for v in row)))
     if folded:
         lines.append("(%d unchanged rows left out)" % folded)
+    if cut:
+        lines.append("(%d more rows not shown, the last at frame %d: ask for them with from, or for fewer with step or changes_only)" % (cut, r["from"] + (len(rows) - 1) * r["step"]))
     return "\n".join(lines)
 
 
@@ -862,7 +874,7 @@ def t_search_results(a):
     r = S.engine.call("search_results", n=a.get("n", 20), verify=a.get("verify", True))
     info = S.search or {"values": [], "objective": None}
     lines = [fmt_search_status(r),
-             "%d distinct outcomes kept (at most 128), showing %d. Start frame %d on branch %d." % (r["distinct"], len(r["results"]), r["start_frame"], r["of_branch"])]
+             "%d distinct outcomes kept (at most 1024), showing %d. Start frame %d on branch %d." % (r["distinct"], len(r["results"]), r["start_frame"], r["of_branch"])]
     for h in r["results"]:
         inputs = [show_input(b) for b in bytes.fromhex(h["inputs"])]
         line = "#%d: hit at frame %d, %d presses" % (h["index"], h["hit_frame"], h["presses"])
@@ -1018,8 +1030,8 @@ def t_beam_search(a):
     objective = a.get("maximize") or a.get("minimize")
     inputs = beam_inputs(a)
     also = a.get("also", [])
-    if len(also) > 3 or not all(isinstance(o, dict) and len(o) == 1 and next(iter(o)) in ("maximize", "minimize") for o in also):
-        raise ToolError("also is up to 3 more objectives, each {maximize: expression} or {minimize: expression}")
+    if len(also) > 8 or not all(isinstance(o, dict) and len(o) == 1 and next(iter(o)) in ("maximize", "minimize") for o in also):
+        raise ToolError("also is up to 8 more objectives, each {maximize: expression} or {minimize: expression}")
     if also and not objective:
         raise ToolError("also adds objectives to the first: give maximize or minimize too")
     more = {}
@@ -1088,40 +1100,163 @@ def fold_inputs(data):
     return ", ".join(runs)
 
 
+def ram_ranges(items, name):
+    """Addresses and ranges of RAM ("$0747", a label, "$07F8-$07FA") as the engine takes them: hex first-last, comma separated."""
+    if items is None:
+        return None
+    if not isinstance(items, list):
+        raise ToolError("%s is a list of RAM addresses and ranges, such as [\"$0747\", \"$07F8-$07FA\"]" % name)
+    out = []
+    for item in items:
+        try:
+            lo = hi = S.addr(item)
+        except ToolError:
+            parts = str(item).split("-")
+            if len(parts) != 2:
+                raise
+            lo, hi = S.addr(parts[0]), S.addr(parts[1])
+        if not 0 <= lo <= hi < 0x800:
+            raise ToolError("%s: %s is not RAM ($0000-$07FF), or its end is before its start" % (name, item))
+        out.append("%x-%x" % (lo, hi))
+    return ",".join(out) if out else None
+
+
+def fmt_ranges(addrs):
+    """Sorted addresses as a list ready to be given back: ["$0747", "$07F8-$07FA"]."""
+    out = []
+    addrs = sorted(addrs)
+    i = 0
+    while i < len(addrs):
+        j = i
+        while j + 1 < len(addrs) and addrs[j + 1] == addrs[j] + 1:
+            j += 1
+        out.append('"$%04X"' % addrs[i] if j == i else '"$%04X-$%04X"' % (addrs[i], addrs[j]))
+        i = j + 1
+    return "[" + ", ".join(out) + "]"
+
+
+GLITCH_ROWS = 40     # addresses listed with all that is known of them
+GLITCH_COMMON = 0.25  # an address that is odd in more of the trials than this says little
+GLITCH_REPLAY_ROWS = 20  # results of the interpreter that are listed: those that run the most new code
+
+
 def t_glitch_hunt(a):
     inputs = beam_inputs(a)
-    r = S.engine.call("glitch", frame=a.get("frame"), frames=a.get("trial_frames", 120), trials=a.get("trials", 2000), hold=a.get("max_hold", 8),
-                      seed=a.get("seed", 1), inputs=",".join("%02x" % v for v in inputs), base_from=a.get("base_from"), base_to=a.get("base_to"),
-                      prune=S.expr(a["prune"]) if a.get("prune") else None, budget=a.get("max_emulated_frames"))
+    if a.get("maximize") and a.get("minimize"):
+        raise ToolError("maximize or minimize, not both")
+    if (a.get("maximize") or a.get("minimize")) and not a.get("keep"):
+        raise ToolError("maximize and minimize order the trials that keep holds in: give keep")
+    # Every run has trials of its own: a seed no other run is likely to have had, unless one is asked for again.
+    seed = a["seed"] if a.get("seed") is not None else random.getrandbits(61)
+    objective = a.get("maximize") or a.get("minimize")
+    r = S.engine.call("glitch", frame=a.get("frame"), frames=a.get("trial_frames", 120), trials=a.get("trials"), hold=a.get("max_hold", 8),
+                      seed=seed, inputs=",".join("%02x" % v for v in inputs), base_from=a.get("base_from"), base_to=a.get("base_to"),
+                      prune=S.expr(a["prune"]) if a.get("prune") else None, keep=S.expr(a["keep"]) if a.get("keep") else None,
+                      objective=S.expr(objective) if objective else None, minimize=1 if a.get("minimize") else None,
+                      ignore=ram_ranges(a.get("ignore"), "ignore"), watch=ram_ranges(a.get("watch"), "watch"),
+                      seconds=a.get("max_seconds"), threads=a.get("threads"))
+    start = r["start_frame"]
+    at = lambda frame: "frame %d (%d in)" % (frame, frame - start)
+    vals = lambda x, n: ",".join("$%02X" % v for v in x) + (" ..." if n > len(x) else "")
     lines = ["%d random trials of %d frames from frame %d (%d inputs, %d frames emulated). Normal = frames %d-%d of branch %d." % (
-        r["trials"], r["trial_frames"], r["start_frame"], len(inputs), r["emulated"], r["base_from"], r["base_to"] - 1, r["branch"]),
-        "%d trials did something the baseline never does; %d different kinds kept." % (r["odd_trials"], len(r["results"]))]
+        r["trials"], r["trial_frames"], start, len(inputs), r["emulated"], r["base_from"], r["base_to"] - 1, r["branch"]),
+        "%.1f s on %d threads, %s frames/s. Seed %d.%s%s" % (r["seconds"], r["threads"], "{:,.0f}".format(r["emulated"] / r["seconds"]) if r["seconds"] > 0 else "?", seed,
+            " %d trials had the inputs of an earlier one and were not run again." % r["skipped"] if r["skipped"] else "",
+            " It stopped early: every input sequence these inputs, max_hold and trial_frames can make has been tried, so more time finds nothing more." if r["exhausted"] else ""),
+        "%d trials did something the baseline never does." % r["odd_trials"]]
+
+    if a.get("keep"):
+        if not r["kept_of"]:
+            lines.append("keep never held, in any trial.")
+        else:
+            lines.append("keep held in %d trials%s: results #%d-#%d, %s. Each is cut at the frame keep first held." % (
+                r["kept_of"], "" if r["kept"] == r["kept_of"] else ", of which the best %d are kept" % r["kept"], r["hits"][0]["index"], r["hits"][0]["index"] + r["kept"] - 1,
+                ("the %s %s first" % ("smallest" if a.get("minimize") else "largest", objective)) if objective else "the earliest first"))
+            for h in r["hits"][:12]:
+                lines.append("  #%d  %s%s%s" % (h["index"], at(h["frame"]), "  %s = %d" % (objective, h["objective"]) if objective else "",
+                                             "  (%d odd RAM addresses on the way)" % h["odd"] if h["odd"] else ""))
+            if r["kept"] > 12:
+                lines.append("  ... and %d more, in that order." % (r["kept"] - 12))
+
+    names = {"j": "THE CPU JAMS (it runs into a byte that is no instruction)", "d": "the stack goes deeper than ever", "h": "the stack is emptier than ever (more was pulled than pushed)"}
+    for f in r["flags"]:
+        lines.append("%s: in %d trials, first reached by #%d at %s." % (names[f["what"]], f["trials"], f["index"], at(f["frame"])))
+    if r["pcs"]:
+        lines.append("A frame ends at a place none does in the baseline: %d places, the rarest first:" % r["num_pcs"])
+        for p in r["pcs"][:12]:
+            lines.append("  $%04X  in %d trials  #%d at %s" % (p["pc"], p["trials"], p["index"], at(p["frame"])))
+        if r["num_pcs"] > 12:
+            lines.append("  ... and %d more." % (r["num_pcs"] - 12))
+
+    ran = max(1, r["ran"])
+    rare = [x for x in r["addrs"] if x["trials"] <= ran * GLITCH_COMMON]
+    common = [x for x in r["addrs"] if x["trials"] > ran * GLITCH_COMMON]
+    if r["addrs"]:
+        lines.append("RAM addresses with values never seen there: %d, the rarest first. Each with the trial that got there in the fewest frames:" % r["num_addrs"])
+    for x in rare[:GLITCH_ROWS]:
+        normal = ("normally %s" % vals(x["normal"], x["num_normal"])) if x["states"] else "(normal $%02X-$%02X)" % (x["lo"], x["hi"])
+        lines.append("  %s  took %s  %s  in %d trials  #%d =$%02X at %s" % (
+            fmt_addr(x["addr"]), vals(x["values"], x["num_values"]), normal, x["trials"], x["index"], x["value"], at(x["frame"])))
+    if len(rare) > GLITCH_ROWS:
+        lines.append("  ... and %d more that are as rare or less: %s" % (len(rare) - GLITCH_ROWS, fmt_ranges(x["addr"] for x in rare[GLITCH_ROWS:])))
+    if common:
+        lines.append("In more than a quarter of the trials, so they say little (timers, counters, what any other input changes):")
+        for x in common[:12]:
+            normal = ("normally %s" % vals(x["normal"], x["num_normal"])) if x["states"] else "(normal $%02X-$%02X)" % (x["lo"], x["hi"])
+            lines.append("  %s  took %s  %s  in %d trials" % (fmt_addr(x["addr"]), vals(x["values"], x["num_values"]), normal, x["trials"]))
+        lines.append("  Look at what they are (ram, label_set), and leave out the ones that are noise: ignore=%s" % fmt_ranges(x["addr"] for x in common))
+
+    told = {"k": "kept", "j": "jam", "d": "deep stack", "h": "empty stack", "p": "frame ends at $%04X", "a": "%s=$%02X"}
+    shown = 0
+    for c in sorted(r["replays"], key=lambda c: (-c["ram_exec"], -c["new_code"], c["index"])):
+        if not c["new_code"] and c["confirmed"]:
+            continue
+        what = told[c["what"]] % ((c["at"],) if c["what"] == "p" else (fmt_addr(c["at"]), c["value"]) if c["what"] == "a" else ())
+        if not shown:
+            lines.append("Of the %d results gone through on the interpreter:" % r["replayed"])
+        shown += 1
+        found = []
+        if c["ram_exec"]:
+            found.append("EXECUTES %d INSTRUCTIONS OUTSIDE ROM" % c["ram_exec"])
+        if c["new_code"]:
+            found.append("%d instructions of new code (first at $%04X%s)" % (c["new_code"], c["first_new"], fmt_bank(c.get("first_new_bank"))))
+        if not c["confirmed"]:
+            found.append("JIT only: NOT confirmed by the interpreter")
+        if shown <= GLITCH_REPLAY_ROWS:
+            lines.append("  #%d (%s): %s" % (c["index"], what, "; ".join(found)))
+    if shown > GLITCH_REPLAY_ROWS:
+        lines.append("  ... and %d more that run less new code." % (shown - GLITCH_REPLAY_ROWS))
+    if r["replayed"] and not shown:
+        lines.append("The %d results gone through on the interpreter are all confirmed there, and none runs code the baseline never runs." % r["replayed"])
+
+    # Whether more of the same is worth its time: by when the last new thing first showed.
     if not r["results"]:
         lines.append("Nothing unusual.")
-    for h in r["results"]:
-        what = []
-        if h["ram_exec"]:
-            what.append("EXECUTES %d INSTRUCTIONS OUTSIDE ROM" % h["ram_exec"])
-        if h["new_code"]:
-            what.append("%d instructions of new code (first at $%04X%s)" % (h["new_code"], h["first_new"], fmt_bank(h.get("first_new_bank"))))
-        if h["novel"]:
-            what.append("%d RAM addresses with values never seen there" % h["novel"])
-        if h.get("jammed"):
-            what.append("THE CPU JAMS (it runs into a byte that is no instruction)")
-        if h["odd_pc"]:
-            what.append("a frame ends at a new place")
-        if h["deep_stack"]:
-            what.append("the stack goes deeper than ever")
-        lines.append("#%d (seed %d): first odd at frame %d: %s%s" % (
-            h["index"], h["seed"], h["first_frame"], "; ".join(what) or "nothing",
-            "  [confirmed on the interpreter]" if h["confirmed"] else "  [JIT only: NOT confirmed by the interpreter]"))
-        if h["addrs"]:
-            lines.append("     " + ", ".join("%s=$%02X (normal $%02X-$%02X)" % (fmt_addr(x[0]), x[1], x[2], x[3]) if x[2] <= x[3] else
-                                             "%s=$%02X" % (fmt_addr(x[0]), x[1]) for x in h["addrs"]) + (" ..." if h["novel"] > len(h["addrs"]) else ""))
-        lines.append("     " + fold_inputs(bytes.fromhex(h["inputs"])))
+    if r["exhausted"]:
+        pass
+    elif a.get("keep") and not r["kept_of"]:
+        lines.append("With no trial that keep held in, random input from here may not get there at all: check the condition against a state where it holds, or start closer to it.")
+    elif r["trials"] >= 200 and r["last_new"] >= 0:
+        part = (r["last_new"] + 1) / r["trials"]
+        if part > 0.8:
+            lines.append("New things were still turning up at the end (the last at trial %d of %d): a longer max_seconds is likely to find more." % (r["last_new"] + 1, r["trials"]))
+        elif part < 0.35:
+            lines.append("Nothing new after trial %d of %d: more time on the same trials is unlikely to find more. Another frame, other inputs, max_hold or trial_frames will." % (r["last_new"] + 1, r["trials"]))
+    elif r["trials"] >= 200:
+        lines.append("Nothing odd in any of them: more time on the same trials is unlikely to change that. Another frame, other inputs, max_hold or trial_frames may.")
     if r["results"]:
-        lines.append("glitch_apply(index) puts a trial in a new branch; then coverage / run_until / watch_add to see what it does.")
+        lines.append("glitch_apply(index) puts a result (#) in a new branch, its inputs only as far as the frame given; then coverage / series / watch_add to see what it does. "
+                     "To go after one of these: keep=\"ram[$addr] == value\", or watch=[the addresses that matter].")
     return "\n".join(lines)
+
+
+def t_glitch_apply(a):
+    r = S.engine.call("glitch_apply", index=a.get("index", 0))
+    out = "Branch %d holds result #%d: the trial's inputs from frame %d to %d, then what the branch had.\n%s" % (
+        r["new_branch"], a.get("index", 0), r["start_frame"], r["hit_frame"] - 1, fold_inputs(bytes.fromhex(r["inputs"])))
+    if a.get("select", True):
+        out += "\nSelected.\n" + S.where(S.engine.call("branch_select", b=r["new_branch"], frame=r["hit_frame"]))
+    return out
 
 
 def t_beam_apply(a):
@@ -1138,15 +1273,15 @@ def t_scan(a):
     metric = a.get("maximize") or a.get("minimize")
     sign = 1 if a.get("maximize") else -1
     first, last, step = a["from"], a["to"], a.get("step", 1)
-    if step < 1 or last < first or (last - first) // step >= 5000:
-        raise ToolError("from <= to, step >= 1, at most 5000 start frames")
+    if step < 1 or last < first or (last - first) // step >= 200000:
+        raise ToolError("from <= to, step >= 1, at most 200000 start frames")
     args, _, described = search_args({"segments": a["segments"], "cond": "1", "tail_frames": a.get("tail_frames", 0),
                                       "max_presses": a.get("max_presses"), "press_frames": a.get("press_frames"),
                                       ("maximize" if sign > 0 else "minimize"): metric})
     depth = sum(expand_segment(s)[0] for s in a["segments"]) + a.get("tail_frames", 0)
     status = S.engine.call("status")
     base = S.engine.call("series", **{"from": first + depth, "to": last + depth, "step": step, "expr0": S.expr(metric)})["values"][0]
-    deadline = time.time() + a.get("time_limit", 45)
+    deadline = time.time() + a.get("time_limit", 120)
     found = []
     unconfirmed = 0
     frame = first
@@ -1164,7 +1299,7 @@ def t_scan(a):
         now_t = time.time()
         if now_t - last_flush >= 0.5:
             S.read_stats()
-            S.write_stats(active_tool="scan", active_since=deadline - a.get("time_limit", 45))
+            S.write_stats(active_tool="scan", active_since=deadline - a.get("time_limit", 120))
             last_flush = now_t
         if not res or (res[0]["objective"] - base[i]) * sign <= 0:
             continue
@@ -1406,8 +1541,8 @@ def t_variants(a):
                 parts = (["wait %d" % d] if d else []) + (["inputs " + " ".join(show_input(i) for i in alt)] if alt else []) + (
                     ["poke " + " ".join("$%04X=$%02X" % p for p in poke)] if poke else [])
                 variants.append((", ".join(parts), d, delay_input, alt, poke))
-    if len(variants) > 5000:
-        raise ToolError("%d variants: at most 5000" % len(variants))
+    if len(variants) > 100000:
+        raise ToolError("%d variants: at most 100000" % len(variants))
     report = a.get("report", [])
     rows, kept = run_variants(base, frame, variants, marks, a.get("limit", 3600), S.expr(a["fail"]) if a.get("fail") else None,
                               report, a.get("fast", False), a.get("max_seconds", 120), a.get("keep_best", False))
@@ -2121,9 +2256,51 @@ def write_passes(passes):
     write_report()
 
 
+def read_pass_report(n):
+    try:
+        with open(PASS_REPORT_FILE % n, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def write_pass_report(n, text):
+    path = PASS_REPORT_FILE % n
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path + ".tmp", "w", encoding="utf-8", newline="\n") as f:
+        f.write(text.strip() + "\n")
+    os.replace(path + ".tmp", path)
+
+
+def under_heading(text, level):
+    """Markdown with its headings moved down so that the biggest of them is of `level`: a text of its own that goes
+    under a heading of another. What is in a code block is left as it is."""
+    lines = text.replace("\r\n", "\n").split("\n")
+    heads = []
+    fenced = False
+    for i, line in enumerate(lines):
+        if line.lstrip().startswith(("```", "~~~")):
+            fenced = not fenced
+        elif not fenced:
+            m = re.match(r"(#{1,6})\s", line)
+            if m:
+                heads.append((i, len(m.group(1))))
+    shift = level - min(n for _, n in heads) if heads else 0
+    if shift > 0:
+        for i, n in heads:
+            lines[i] = "#" * min(6, n + shift) + lines[i][n:]
+    return "\n".join(lines)
+
+
+def md_cell(value):
+    return " ".join(str(value).split()).replace("|", "\\|")
+
+
 def write_report():
-    """The session as a text to read, with its findings: the passes once there are any, and what was posted to the
-    Activity tab. Written again whenever either changes, so that it is there however the session ends."""
+    """The session as a text to read. Of a pass that was ended it is what the agent wrote of it (end_pass), all of it
+    and as it was written, with a table of the files that go with it. A pass that still goes on, or one of before
+    there was such a text, is its findings one after the other. The activity is at the end. Written again whenever
+    any of it changes, so that it is there however the session ends."""
     if not SESSION_DIR:
         return
 
@@ -2135,9 +2312,12 @@ def write_report():
     lines = ["# %s: %s" % (os.path.basename(os.path.abspath(SESSION_DIR)), rom or "NES ROM"), ""]
     for ps in passes:
         items = [f for f in ps["findings"] if isinstance(f, dict)]
+        text = read_pass_report(ps["pass"]) if ps["ended"] else ""
         lines += ["## Pass %s" % ps["pass"], "", "Ended %s." % ps["ended"] if ps["ended"] else "Still going on: begun %s." % ps["started"], ""]
         if ps["summary"]:
-            lines += ["### Summary", "", str(ps["summary"]), ""]
+            lines += ["> %s" % " ".join(str(ps["summary"]).split()), ""] if text else ["### Summary", "", str(ps["summary"]), ""]
+        if text:
+            lines += [under_heading(text, 3), ""]
         if rel(ps["movie"]):
             # The whole movie: what to play, and against what.
             lines += ["### The movie", "", "- **Movie:** `%s` (%s frames)" % (rel(ps["movie"]), ps["movie_frames"])]
@@ -2147,23 +2327,33 @@ def write_report():
                               read_json(FINDINGS_FILE).get("rom_path") or rom, ps["original"], ps["movie"]),
                           "- **Where they differ:** the same with `--diff`"]
             lines.append("")
-        if items:
+        if items and text:
+            # What the text is about is in it. This is where the movie and the picture of each finding are.
+            lines += ["### Findings posted (%d)" % len(items), "",
+                      "| # | Type | Finding | Start frame | Hit frame | Frames saved | Movie | Screenshot |",
+                      "|---|---|---|---|---|---|---|---|"]
+            for i, f in enumerate(items):
+                frames = [f[key] if isinstance(f.get(key), int) and f[key] >= 0 else "" for key in ("start_frame", "hit_frame")]
+                files = ["`%s`" % rel(f.get(key)) if rel(f.get(key)) else "" for key in ("fm2", "screenshot")]
+                lines.append("| %s |" % " | ".join(md_cell(v) for v in [i + 1, f.get("type", ""), f.get("title", "")] + frames + [f.get("frames_saved") or ""] + files))
+            lines.append("")
+        elif items:
             lines += ["### Findings (%d)" % len(items), ""]
-        for i, f in enumerate(items):
-            lines += ["#### %d. [%s] %s" % (i + 1, f.get("type", ""), f.get("title", "")), ""]
-            for label, key in (("Start frame", "start_frame"), ("Hit frame", "hit_frame")):
-                if isinstance(f.get(key), int) and f[key] >= 0:
-                    lines.append("- **%s:** %d" % (label, f[key]))
-            if f.get("frames_saved"):
-                lines.append("- **Frames saved:** %s" % f["frames_saved"])
-            for label, key in (("Movie", "fm2"), ("Screenshot", "screenshot")):
-                if rel(f.get(key)):
-                    lines.append("- **%s:** `%s`" % (label, rel(f[key])))
-            lines += ["", str(f.get("description", "")), ""]
+            for i, f in enumerate(items):
+                lines += ["#### %d. [%s] %s" % (i + 1, f.get("type", ""), f.get("title", "")), ""]
+                for label, key in (("Start frame", "start_frame"), ("Hit frame", "hit_frame")):
+                    if isinstance(f.get(key), int) and f[key] >= 0:
+                        lines.append("- **%s:** %d" % (label, f[key]))
+                if f.get("frames_saved"):
+                    lines.append("- **Frames saved:** %s" % f["frames_saved"])
+                for label, key in (("Movie", "fm2"), ("Screenshot", "screenshot")):
+                    if rel(f.get(key)):
+                        lines.append("- **%s:** `%s`" % (label, rel(f[key])))
+                lines += ["", str(f.get("description", "")), ""]
     if not passes:
         lines += ["No findings reported yet: this is the activity so far.", ""]
     if S.activity:
-        lines += ["## Activity (%d)" % len(S.activity), ""]
+        lines += ["## Activity log (%d)" % len(S.activity), "", "What was posted to the Activity tab as the session went, oldest first.", ""]
         for e in S.activity:
             shot = rel(e.get("screenshot"))
             lines.append("- `[%s]` **%s** (f%s): %s%s" % (e.get("time", ""), e.get("kind", ""), e.get("frame", 0), e.get("message", ""), " (`%s`)" % shot if shot else ""))
@@ -2201,8 +2391,6 @@ def t_report_progress(a):
         "screenshot": shot_path,
     }
     S.activity.append(entry)
-    if len(S.activity) > 200:
-        S.activity = S.activity[-200:]
     atomic_write_json(ACTIVITY_FILE, {
         "rom": os.path.basename(S.rom) if S.rom else "",
         "updated_at": time.time(),
@@ -2292,6 +2480,13 @@ def t_end_pass(a):
         raise ToolError("the movie that was loaded was improved, so the whole improved movie belongs with the pass: give movie_branch, "
                         "the branch that has all of it, from its first frame to its last, with every improvement in it")
 
+    report = (a.get("report") or "").strip()
+    if len(report) < REPORT_MIN:
+        raise ToolError("report is the write-up of the whole pass, and %s: it is what the user reads afterwards and keeps (report.md), so it is everything "
+                        "you would tell them in the chat, in full. In Markdown: what was asked and how you went about it, every finding with how it works "
+                        "and its numbers, what looked promising and was not proven, every dead end with why it fails, what is left to try. Tables where "
+                        "there are rows to compare" % ("this one is too short for that" if report else "there is none"))
+
     if movie_branch is not None and S.rom:
         os.makedirs(FINDINGS_DIR, exist_ok=True)
         # The movie of every pass is kept: the first has the name alone, the ones after it their number as well.
@@ -2300,11 +2495,12 @@ def t_end_pass(a):
         cur["movie_frames"] = S.engine.call("export", b=movie_branch, path=cur["movie"])["length"]
         cur["original"] = S.movie or ""
         cur["original_frames"] = S.movie_frames if S.movie else 0
+    write_pass_report(cur["pass"], report)
     cur["summary"] = summary
     cur["ended"] = time.strftime("%Y-%m-%d %H:%M:%S")
     write_passes(passes)
     count = len(cur["findings"])
-    return "Pass %d ended with %d finding%s%s. They are kept with the session. If the user asks for more, the next finding begins pass %d." % (
+    return "Pass %d ended with %d finding%s%s. They are kept with the session, and what you wrote of the pass is its report.md. If the user asks for more, the next finding begins pass %d." % (
         cur["pass"], count, "" if 1 == count else "s", ", and the whole movie as %s" % os.path.basename(cur["movie"]) if cur["movie"] else "", cur["pass"] + 1)
 
 
@@ -2395,18 +2591,18 @@ TOOLS = [
     ("branch_delete", "Delete a branch.", {"branch": INT("Branch")}, ["branch"], t_branch_delete),
     ("export_fm2", "Write a branch as an FM2 movie.", {"path": STR("Output path"), "branch": INT("Branch (default: selected)")}, ["path"], t_export_fm2),
     ("series", "Evaluate expressions at every frame boundary over a range of the selected branch. prev() is the frame before. " + EXPR_HELP,
-     {"exprs": {"type": "array", "items": {"type": "string"}, "description": "1 to 8 expressions"}, "from": INT("First frame"), "to": INT("Last frame"),
+     {"exprs": {"type": "array", "items": {"type": "string"}, "description": "1 to 16 expressions"}, "from": INT("First frame"), "to": INT("Last frame"),
       "step": INT("Sample every this many frames (default 1)"), "changes_only": BOOL("Leave out rows equal to the one before"),
       "fast": BOOL("Run on the JIT: much faster over long ranges, same results"),
       "live": BOOL("Start from the state the session is in, as it is (poked, or a state_load), instead of going to `from` on the branch: what a poke leads to. The session is left in that state")},
      ["exprs", "to"], t_series),
-    ("search_estimate", "Size and duration of a search, measured: the search is run for a quarter of a second and the rest extrapolated from how far it got. Same arguments as search_start. Drops the results of an earlier search.", SEARCH_PROPS, ["segments", "cond"], t_search_estimate),
+    ("search_estimate", "Size and duration of a search, measured: the search is run for 2 seconds and the rest extrapolated from how far it got. Same arguments as search_start. Drops the results of an earlier search.", SEARCH_PROPS, ["segments", "cond"], t_search_estimate),
     ("search_start", "Brute force inputs on the JIT, in the background, on all threads: every input sequence of the window is tried from the start frame. "
                      "Controller 2 and everything after the window follow the selected branch. Then search_status / search_results.", SEARCH_PROPS, ["segments", "cond"], t_search_start),
     ("search_status", "Progress of the search.", {"wait_seconds": P("number", "Wait up to this long for it to finish (max 60)")}, [], t_search_status),
     ("search_cancel", "Stop the search. What it found so far is kept.", {}, [], t_search_cancel),
     ("search_results", "Best hits of the finished (or cancelled) search: by objective, then earliest hit, then fewest presses. Each is replayed on the interpreter to confirm it.",
-     {"n": INT("How many (default 20, max 128)"), "verify": BOOL("Replay on the interpreter (default true)")}, [], t_search_results),
+     {"n": INT("How many (default 20, max 1024: the search keeps that many distinct outcomes)"), "verify": BOOL("Replay on the interpreter (default true)")}, [], t_search_results),
     ("search_apply", "Put a search result in a new branch (copied from the branch the search started on).",
      {"index": INT("Result index (default 0)"), "select": BOOL("Select it and go to the hit frame (default true)")}, [], t_search_apply),
     ("screenshot", "The screen at the start of a frame, as an image.",
@@ -2425,35 +2621,54 @@ TOOLS = [
       "always": STR("Buttons held in every input"), "exclude": {"type": "array", "items": {"type": "string"}, "description": "Combinations never pressed together"},
       "inputs": {"type": "array", "items": {"type": ["string", "integer"]}, "description": "Explicit inputs instead of buttons (at most 64)"},
       "cond": STR("Goal"), "maximize": STR("Objective, larger is better"), "minimize": STR("Objective, smaller is better"),
-      "also": {"type": "array", "items": {"type": "object"}, "description": "Up to 3 more objectives, each {maximize: expression} or {minimize: expression}. The width is then shared: "
+      "also": {"type": "array", "items": {"type": "object"}, "description": "Up to 8 more objectives, each {maximize: expression} or {minimize: expression}. The width is then shared: "
                "the best states by each objective are kept before any objective's second best, so a state that is good in one way is not pushed out by those that are good in "
                "another (near the enemy / room behind him / near the middle). Results are ranked the same way"},
-      "results": INT("Results to return (default 16, max 64)"),
+      "results": INT("Results to return (default 16, max 1024)"),
       "live": BOOL("Start from the state the session is in, as it is (poked, or a state_load), not from a frame of the branch"),
       "prune": STR("Drop states where this holds"), "key": STR("States with the same key are the same state (default: all of RAM)"), "ignore": {"type": "array", "items": {"type": ["string", "integer"]}, "description": "RAM addresses or ranges left out of the default key, e.g. [\"$0A-$0C\", \"$200-$3FF\"]: bytes the game rewrites every frame without reading back (controller latches, sprite and name table buffers, sound) only make copies of the same state that use up the width"}, "bucket": STR("Share the width between groups of states: states with the same value form a bucket, and the best of every bucket is kept before any bucket's second best. Use it when the way to the goal first looks worse than the obvious states, e.g. s8(ram[$57])/4*64+ram[$CE]/4 for speed and height"),
-      "width": INT("States kept per frame (default 512, max 262144; max_frames * width at most 64M)"), "max_emulated_frames": INT("Frame budget (default 3000000)"),
+      "width": INT("States kept per frame (default 512, max 262144; max_frames * width at most 64M)"), "max_emulated_frames": INT("Stop after this many frames (default: none, max_seconds is what ends it)"),
       "keep_movie_path": BOOL("Keep the branch's own path alive when the width would drop it (default true); the result says how it ranked either way"),
       "max_seconds": INT("Give up after this long and return the best so far (default 120, max 3600)"), "threads": INT("Threads (default: all)")}, [], t_beam_search),
     ("beam_apply", "Put a beam_search result in a new branch.", {"index": INT("Result index (default 0)"), "select": BOOL("Select it (default true)")}, [], t_beam_apply),
-    ("glitch_hunt", "Glitch hunting: throw random input (each held for a random few frames) at the game from a frame, on the JIT, and report trials that do something a baseline "
-                    "stretch of the selected branch never does: RAM values outside the range each address ever had, a frame ending at a new place, a deeper stack. The oddest trials "
-                    "are replayed on the interpreter with coverage, which adds: code the baseline never ran, and execution outside ROM. A wide baseline (the whole level, deaths "
-                    "included if you want those ignored) gives fewer, better findings. Same seed, same result.",
-     {"frame": INT("Start frame (default: current)"), "trial_frames": INT("Frames per trial (default 120, max 3600)"), "trials": INT("Number of trials (default 2000)"),
+    ("glitch_hunt", "Glitch hunting: throw random input (each held for a random few frames) at the game from a frame, on the JIT, on all threads, for max_seconds. "
+                    "It reports what the trials did that a baseline stretch of the selected branch never does, by what it is and the rarest first: every RAM address that took "
+                    "a value it never has there (for an address of few values, a state: any other value; for one of many, an amount: outside what it spans), every place a frame "
+                    "ended at that none does, a jam, a stack deeper or emptier than ever. For each: in how many trials, and the trial that got there in the fewest frames, "
+                    "which glitch_apply puts in a branch cut at that frame. The most telling are replayed on the interpreter, which adds: code the baseline never ran, and "
+                    "execution outside ROM. "
+                    "It works blind, and better with a lead: keep is a condition (a state value, a position past a wall, a level number) and every trial it holds in is kept, "
+                    "up to 1024, whatever else it did; watch limits what can be odd to the addresses that matter; ignore leaves out the ones that are noise. A first blind run "
+                    "says which addresses are odd in most trials: look at what they are and pass the timers and counters as ignore in the next, which is what makes the rare "
+                    "ones stand out. A wide baseline (the whole level, deaths included if you want those ignored) gives fewer, better findings, and is only gone through once: "
+                    "later hunts with the same base_from and base_to start at once. There is nothing to size: it runs as many trials as fit in the time, every run with other "
+                    "trials, and says whether a longer run is likely to find more.",
+     {"frame": INT("Start frame (default: current)"), "trial_frames": INT("Frames per trial (default 120, max 3600)"),
+      "max_seconds": INT("How long to run (default 120, max 3600). Start with the default: the result says whether more is worth it"),
       "buttons": STR("Every combination of these buttons (left+right, up+down excluded unless exclude says otherwise)"), "always": STR("Buttons held in every input"),
       "exclude": {"type": "array", "items": {"type": "string"}, "description": "Combinations never pressed together"},
       "inputs": {"type": "array", "items": {"type": ["string", "integer"]}, "description": "Explicit inputs instead of buttons (at most 64)"},
-      "max_hold": INT("An input is held 1 to this many frames (default 8)"), "seed": INT("Random seed (default 1)"),
+      "max_hold": INT("An input is held 1 to this many frames (default 8)"),
+      "keep": STR("Keep every trial this holds in (up to 1024, the best by maximize/minimize, else the earliest), each cut at the first frame it held; the trial ends there. " + EXPR_HELP),
+      "maximize": STR("With keep: order the kept trials by this expression at the frame keep held, largest first"),
+      "minimize": STR("With keep: the same, smallest first"),
+      "ignore": {"type": "array", "items": {"type": ["string", "integer"]},
+                 "description": "RAM addresses and ranges that are never odd, e.g. [\"$0747\", \"$07F8-$07FA\"]: timers, counters, RNG, sound. Use it: what most trials do hides what few do"},
+      "watch": {"type": "array", "items": {"type": ["string", "integer"]},
+                "description": "The opposite: only these RAM addresses and ranges can be odd. For when it is known which ones matter (the player's state, position, the level)"},
       "base_from": INT("Baseline start (default: 3000 frames before the start)"), "base_to": INT("Baseline end, not included (default: 3000 frames after the trial)"),
-      "prune": STR("End a trial when this holds (e.g. the player died)"), "max_emulated_frames": INT("Frame budget (default 3000000)")}, [], t_glitch_hunt),
-    ("glitch_apply", "Put a glitch_hunt trial in a new branch.", {"index": INT("Result index (default 0)"), "select": BOOL("Select it (default true)")}, [], t_beam_apply),
+      "prune": STR("End a trial when this holds (e.g. the player died): what it did before still counts"),
+      "seed": INT("Only to run the trials of an earlier run again: the seed it reported (default: random)"), "trials": INT("Only with seed: stop after this many trials"),
+      "threads": INT("Threads (default: all)")}, [], t_glitch_hunt),
+    ("glitch_apply", "Put a glitch_hunt result (#index) in a new branch: the inputs of its trial from the start frame as far as the frame it is for, then what the branch had.",
+     {"index": INT("Result index (default 0)"), "select": BOOL("Select it (default true)")}, [], t_glitch_apply),
     ("scan", "Local optimality scan: run the same small brute force search from every start frame in a range and report where some input beats what the selected branch does, "
              "measured by an expression a fixed number of frames later (window + tail; the tail follows the branch). One frame of all buttons = a sensitivity sweep. Confirmed on the interpreter.",
      {"from": INT("First start frame"), "to": INT("Last start frame"), "step": INT("Start frame step (default 1)"), "segments": SEGMENTS,
       "tail_frames": INT("Frames after the window before measuring"), "maximize": STR("Metric, larger is better"), "minimize": STR("Metric, smaller is better"),
       "max_presses": INT("As in search_start: at most this many presses, the other frames idle"),
       "press_frames": INT("As in search_start: frames each press is held (default 1)"),
-      "time_limit": P("number", "Seconds before returning what it has (default 45)")}, ["from", "to", "segments"], t_scan),
+      "time_limit": P("number", "Seconds before returning what it has (default 120)")}, ["from", "to", "segments"], t_scan),
     ("milestones", "Split table: the frame at which each expression first holds (looked for in order), per branch, with the difference to the first branch.",
      {"marks": {"type": "array", "items": {"type": "object"}, "description": "[{name, expr}, ...] in the order they happen"},
       "branches": {"type": "array", "items": {"type": "integer"}, "description": "Branches to compare (default: 0 and the selected one)"},
@@ -2555,13 +2770,22 @@ TOOLS = [
       "start_frame": INT("The frame to play it back from. Required for input_sequence and improvement"),
       "hit_frame": INT("The frame it happens at"),
       "frames_saved": INT("For an improvement: the frames it saves")}, ["type", "title", "description"], t_report_finding),
-    ("end_pass", "End the pass: call it when what the user asked for is done, after its last finding was reported. It gives the pass its summary "
-                 "and, when the movie that was loaded was improved, the whole improved movie. What the user asks for after that is a new pass, "
-                 "which begins by itself with its first finding and is ended the same way.",
+    ("end_pass", "End the pass: call it when what the user asked for is done, after its last finding was reported. It gives the pass its summary, "
+                 "its report and, when the movie that was loaded was improved, the whole improved movie. The report is written by you and kept as it "
+                 "is: it is the session's report.md. What the user asks for after that is a new pass, which begins by itself with its first finding "
+                 "and is ended the same way.",
      {"summary": STR("Concise plain-English summary of what the pass accomplished and found (no internal branch IDs or tool names)"),
+      "report": STR("The write-up of the whole pass, in Markdown, as long and as detailed as the work was: free text that you write, not a list made from "
+                    "the findings. It is what the user reads afterwards and keeps, and nothing is added to it but a table of the files. Everything you "
+                    "would say in the closing chat message belongs here, in full, and more: what was asked and how you went about it; every finding "
+                    "with where it is, how it works, the inputs and the numbers; the half-findings, what looked promising and was not proven, and what "
+                    "would settle it; every dead end with what was tried and why it fails; what you learned of the game (addresses, rules, timings); "
+                    "what is left to try. Use tables wherever there are rows to compare: old against new splits, the frames each save gives, the "
+                    "addresses and what they mean, the searches run with their size and outcome. Frames, addresses and inputs are welcome; internal "
+                    "branch numbers and tool names are not. Headings from ### down"),
       "movie_branch": INT("The branch that has the whole movie as it now is, first frame to last, with every improvement in it. Required when the movie that was "
                           "loaded was improved in this pass: it is kept as a movie of its own, which the user plays against the original")},
-     ["summary"], t_end_pass),
+     ["summary", "report"], t_end_pass),
 ]
 HANDLERS = {name: fn for name, _, _, _, fn in TOOLS}
 # Tools that leave everything as it was: the session where it is, nothing written. A client can run these unasked.
@@ -2625,7 +2849,7 @@ def restore_session():
         return
     items = read_json(ACTIVITY_FILE).get("items")
     if isinstance(items, list):
-        S.activity = [e for e in items if isinstance(e, dict) and isinstance(e.get("id"), int)][-200:]
+        S.activity = [e for e in items if isinstance(e, dict) and isinstance(e.get("id"), int)]
 
     old = read_json(STATS_FILE)
     if old:
@@ -2640,7 +2864,7 @@ def restore_session():
         S.tool_calls = num("tool_calls", int)
         S.tool_seconds = num("tool_seconds")
         S.last_tool = old.get("last_tool") if isinstance(old.get("last_tool"), str) else ""
-        S.history = [h for h in old.get("history") or [] if isinstance(h, dict)][-64:]
+        S.history = [h for h in old.get("history") or [] if isinstance(h, dict)]
         # The count runs for as long as the session was open: not for the time it was closed.
         S.stats_since = time.time() - max(0.0, num("updated_at") - num("stats_since"))
         # A server that was killed in the middle of a tool left it written down as still running.
@@ -2730,7 +2954,7 @@ def handle(msg):
                     pass
                 cur_now = S.stats_now()
                 cur_frames = cur_now["search_frames"] + cur_now["session_frames"]
-                S.write_stats(active_tool=None, last_tool=name, delta_frames=max(0, cur_frames - prev_frames), delta_seconds=elapsed)
+                S.write_stats(active_tool=None, last_tool=name, delta_frames=max(0, cur_frames - prev_frames), delta_seconds=elapsed, record=True)
         if isinstance(out, str):
             out = [{"type": "text", "text": out}]
         if note:

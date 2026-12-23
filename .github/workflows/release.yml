@@ -1,0 +1,76 @@
+# A release for Windows: pushing a tag pnes-v<version> builds it and attaches pnes-win64-v<version>.zip to a
+# GitHub release of that tag.
+#
+#     git tag pnes-v1.0 && git push origin pnes-v1.0
+#
+# The same zip is made locally with release-windows.bat <version>. Run by hand (Actions > release > Run
+# workflow) it builds the zip and keeps it as an artifact of the run, without a release.
+name: release
+
+on:
+  push:
+    tags:
+      - 'pnes-v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  # libpnes/pheap is not in this repository: it is a checkout of its own.
+  PHEAP_REPO: https://github.com/pellsson/pheap.git
+  PHEAP_REF: e418ab3f09a4a75a90abee62ba2f606b3b680af0
+
+jobs:
+  windows:
+    # VS2022: build/vsenv.bat looks for that one.
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch pheap
+        shell: pwsh
+        run: |
+          git clone $env:PHEAP_REPO libpnes/pheap
+          git -C libpnes/pheap checkout --detach $env:PHEAP_REF
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Install NASM
+        shell: pwsh
+        run: |
+          choco install nasm -y --no-progress
+          "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Version
+        id: version
+        shell: pwsh
+        run: |
+          $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME -replace '^pnes-v', '' } else { "dev-$($env:GITHUB_SHA.Substring(0, 7))" }
+          if (-not $version) { throw "The tag has no version: pnes-v<version>" }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "zip=pnes-win64-v$version.zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Build and package
+        shell: cmd
+        run: release-windows.bat ${{ steps.version.outputs.version }}
+
+      # Without a ROM: the tests that need none.
+      - name: Test
+        shell: cmd
+        run: make-windows.bat studio-test
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.version.outputs.zip }}
+          path: ${{ steps.version.outputs.zip }}
+          if-no-files-found: error
+
+      - name: Release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME "${{ steps.version.outputs.zip }}" --title "pnes v${{ steps.version.outputs.version }}" --generate-notes --verify-tag
