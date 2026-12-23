@@ -26,6 +26,11 @@
 // A resumed agent that ends with an error within this long, with nothing typed to it, had no conversation to
 // carry on: Claude Code says so within a second.
 #define RESUME_FAIL_MS	6000
+
+#define WARM_NONE	0
+#define WARM_WAIT	1	// for the agent's input line
+#define WARM_TYPED	2	// the command is on the input line
+#define WARM_OPEN	3	// its panel is open and the servers are on their way up
 #define SESSION_NAME_MAX	60
 #define WS_NOTICE_MS	12000
 
@@ -147,6 +152,9 @@ typedef struct app_state
 	text_edit_t new_name;
 	bool resumed; // the agent was started to carry on its conversation, not on the session's prompt
 	bool chat_kept; // the agent that ended has a conversation to carry on
+	int warm; // WARM_*: the agent's MCP servers are being started before anything is typed to it
+	bool warm_began; // its panel has shown a server on its way up
+	u64 warm_ms;
 	bool typed_to; // something was typed to the agent since it was started
 	u64 launch_ms;
 	char ws_notice[160];
@@ -342,6 +350,77 @@ static void on_term_reply(const u8 *data, int len, void *ctx)
 	if(app->pty)
 	{
 		plat_pty_write(app->pty, data, len);
+	}
+}
+
+static bool screen_has(const term_state_t *t, const char *text)
+{
+	char line[512];
+	for(int r = 0; r < t->rows; ++r)
+	{
+		int width = 0;
+		const term_cell_t *cells = term_get_visible_row(t, r, &width);
+		int n = 0;
+		for(int c = 0; cells && (c < width) && (n < ((int)sizeof(line) - 1)); ++c)
+		{
+			const u32 cp = cells[c].cp;
+			line[n++] = ((cp >= 32) && (cp < 127)) ? (char)cp : ' ';
+		}
+		line[n] = 0;
+		if(NULL != strstr(line, text))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+//
+// Antigravity starts the MCP servers of a plugin when the first message is sent to it, and by then the tools of
+// that turn are settled: call_mcp_tool is unknown to it, and an agent that is carrying on a conversation takes
+// the server for gone. Its /mcp panel starts them too, so that is opened once, before anything is typed.
+//
+static void warm_mcp(app_state_t *app)
+{
+	const u64 held = plat_get_ms() - app->warm_ms;
+	if(!app->pty_alive || app->typed_to)
+	{
+		app->warm = WARM_NONE;
+	}
+	else if(WARM_WAIT == app->warm)
+	{
+		if(screen_has(&app->term, "? for shortcuts"))
+		{
+			plat_pty_write(app->pty, (const u8 *)"/mcp", 4);
+			app->warm = WARM_TYPED;
+			app->warm_ms = plat_get_ms();
+		}
+		else if(held > 30000)
+		{
+			app->warm = WARM_NONE;
+		}
+	}
+	else if(WARM_TYPED == app->warm)
+	{
+		if(held > 300)
+		{
+			plat_pty_write(app->pty, (const u8 *)"\r", 1);
+			app->warm = WARM_OPEN;
+			app->warm_began = false;
+			app->warm_ms = plat_get_ms();
+		}
+	}
+	else
+	{
+		const bool open = screen_has(&app->term, "enter Actions");
+		const bool rising = open && screen_has(&app->term, "initializing...");
+		app->warm_began = app->warm_began || rising;
+		const bool up = open && !rising && (app->warm_began || screen_has(&app->term, "Tools:"));
+		if((up && (held > 600)) || (!open && (held > 3000)) || (held > 20000))
+		{
+			plat_pty_write(app->pty, (const u8 *)"\x1b", 1);
+			app->warm = WARM_NONE;
+		}
 	}
 }
 
@@ -601,6 +680,8 @@ static bool start_workspace(app_state_t *app, bool resume)
 	}
 	app->launch_ms = plat_get_ms();
 	app->typed_to = false;
+	app->warm = ((AGENT_AGY == agent->kind) && (0 == prompt[0])) ? WARM_WAIT : WARM_NONE;
+	app->warm_ms = app->launch_ms;
 	app->sess_open = true;
 	app->pty_alive = true;
 	app->pty_exit_code = 0;
@@ -3052,6 +3133,10 @@ static void screen_workspace(app_state_t *app)
 		}
 		const bool was_alive = app->pty_alive;
 		app->pty_alive = plat_pty_alive(app->pty, &app->pty_exit_code);
+		if(WARM_NONE != app->warm)
+		{
+			warm_mcp(app);
+		}
 		if(was_alive && !app->pty_alive)
 		{
 			// Asked once, when it ends: it is read from the session's directory.
@@ -3230,7 +3315,8 @@ static void screen_workspace(app_state_t *app)
 		const bool on_resume = ended && CheckCollisionPointRec(GetMousePosition(), resume_r);
 		if(!switched_tab && !app->confirm_close && !on_resume)
 		{
-			term_renderer_input(&app->tr, &app->term, app->pty_alive ? pty_write_logged : NULL, app, body_r, true);
+			const bool typing = app->pty_alive && (WARM_TYPED != app->warm) && (WARM_OPEN != app->warm);
+			term_renderer_input(&app->tr, &app->term, typing ? pty_write_logged : NULL, app, body_r, true);
 		}
 		else
 		{
