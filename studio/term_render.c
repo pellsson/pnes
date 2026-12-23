@@ -52,6 +52,8 @@ void term_renderer_init(term_renderer_t *tr, const char *assets_dir, float font_
 	{
 		tr->px_scale = 1.0f;
 	}
+	tr->last_cx = -1;
+	tr->last_cy = -1;
 	// The glyphs are baked at the size they have on the display, and drawn at the size of the layout.
 	const int bake_size = (int)((font_size * tr->px_scale) + 0.5f);
 
@@ -415,6 +417,7 @@ void term_renderer_input(term_renderer_t *tr, term_state_t *t, term_write_fn wri
 		if(clip && *clip && write_fn)
 		{
 			t->scroll_offset = 0;
+			tr->cursor_active_ms = now;
 			if(t->bracketed_paste) send_str(write_fn, write_ctx, "\x1b[200~");
 			send_str(write_fn, write_ctx, clip);
 			if(t->bracketed_paste) send_str(write_fn, write_ctx, "\x1b[201~");
@@ -460,6 +463,7 @@ void term_renderer_input(term_renderer_t *tr, term_state_t *t, term_write_fn wri
 			{
 				const u8 b = (u8)((k - KEY_A) + 1);
 				t->scroll_offset = 0;
+				tr->cursor_active_ms = now;
 				send_bytes(write_fn, write_ctx, &b, 1);
 				while(GetCharPressed())
 				{
@@ -493,6 +497,7 @@ void term_renderer_input(term_renderer_t *tr, term_state_t *t, term_write_fn wri
 		{
 			t->scroll_offset = 0;
 			t->sel_active = false;
+			tr->cursor_active_ms = now;
 			send_special_key(write_fn, write_ctx, t, specials[i], shift, ctrl, alt);
 		}
 	}
@@ -513,6 +518,7 @@ void term_renderer_input(term_renderer_t *tr, term_state_t *t, term_write_fn wri
 		n += encode_cp_utf8(ch, u8b + n);
 		t->scroll_offset = 0;
 		t->sel_active = false;
+		tr->cursor_active_ms = now;
 		send_bytes(write_fn, write_ctx, u8b, n);
 	}
 }
@@ -557,7 +563,7 @@ static void draw_braille(u32 cp, float x, float y, float cw, float ch, Color col
 	}
 }
 
-void term_renderer_draw(const term_renderer_t *tr, const term_state_t *t, Rectangle rect, bool focused, bool alive, int exit_code)
+void term_renderer_draw(term_renderer_t *tr, const term_state_t *t, Rectangle rect, bool focused, bool alive, int exit_code)
 {
 	const Color def_bg = rgba_to_color(TERM_DEFAULT_BG);
 	DrawRectangleRec(rect, def_bg);
@@ -640,14 +646,36 @@ void term_renderer_draw(const term_renderer_t *tr, const term_state_t *t, Rectan
 	}
 
 	// Cursor (only when live at bottom and visible)
-	if(alive && t->cursor_visible && (0 == t->scroll_offset) && (t->cx >= 0) && (t->cx < t->cols) && (t->cy >= 0) && (t->cy < t->rows))
+	int cur_cx = 0, cur_cy = 0;
+	bool cur_vis = false;
+	term_get_display_cursor(t, &cur_cx, &cur_cy, &cur_vis);
+	const u64 now = plat_get_ms();
+	if((cur_cx != tr->last_cx) || (cur_cy != tr->last_cy))
 	{
-		const float cx = ox + ((float)t->cx * tr->cell_w);
-		const float cy = oy + ((float)t->cy * tr->cell_h);
-		const bool blink = ((plat_get_ms() / 530) & 1) == 0;
-		if(focused && blink)
+		tr->last_cx = cur_cx;
+		tr->last_cy = cur_cy;
+		tr->cursor_active_ms = now;
+	}
+	if(alive && cur_vis && (0 == t->scroll_offset) && (cur_cx >= 0) && (cur_cx < t->cols) && (cur_cy >= 0) && (cur_cy < t->rows))
+	{
+		const float cx = ox + ((float)cur_cx * tr->cell_w);
+		const float cy = oy + ((float)cur_cy * tr->cell_h);
+		const u64 idle_ms = (now >= tr->cursor_active_ms) ? (now - tr->cursor_active_ms) : 0;
+		const bool blink_on = (!t->cursor_blink) || (idle_ms < 530) || (0 == (((idle_ms - 530) / 530) & 1));
+		if(focused && blink_on)
 		{
-			DrawRectangle((int)cx, (int)cy, 2, (int)tr->cell_h, (Color){ 137, 180, 250, 255 });
+			if((1 == t->cursor_shape) || (2 == t->cursor_shape))
+			{
+				DrawRectangle((int)cx, (int)cy, (int)(tr->cell_w + 0.5f), (int)(tr->cell_h + 0.5f), (Color){ 137, 180, 250, 140 });
+			}
+			else if((3 == t->cursor_shape) || (4 == t->cursor_shape))
+			{
+				DrawRectangle((int)cx, (int)(cy + tr->cell_h - 2.0f), (int)(tr->cell_w + 0.5f), 2, (Color){ 137, 180, 250, 255 });
+			}
+			else
+			{
+				DrawRectangle((int)cx, (int)cy, 2, (int)tr->cell_h, (Color){ 137, 180, 250, 255 });
+			}
 		}
 		else if(!focused)
 		{
@@ -693,7 +721,7 @@ void term_renderer_draw(const term_renderer_t *tr, const term_state_t *t, Rectan
 	if(!alive)
 	{
 		char msg[128];
-		snprintf(msg, sizeof(msg), "Agent process exited (code %d). Use 'Close Session' in the top bar: the session can be resumed from the list.", exit_code);
+		snprintf(msg, sizeof(msg), "Agent process exited (code %d). The session is kept.", exit_code);
 		const float bh = 34.0f;
 		DrawRectangle((int)rect.x, (int)(rect.y + rect.height - bh), (int)rect.width, (int)bh, (Color){ 30, 41, 59, 240 });
 		DrawTextEx(tr->font_bold, msg, (Vector2){ rect.x + 14.0f, rect.y + rect.height - bh + 8.0f }, 15.0f, 0.0f, (Color){ 249, 226, 175, 255 });

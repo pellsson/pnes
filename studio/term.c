@@ -131,7 +131,40 @@ static void sb_push(term_state_t *t, const term_cell_t *row, int width)
 	}
 }
 
-static void scroll_up(term_state_t *t, int top, int bot, int n)
+static void begin_sync(term_state_t *t)
+{
+	if(t->sync_active)
+	{
+		return;
+	}
+	const size_t n = (size_t)t->cols * (size_t)t->rows;
+	if((t->sync_cols != t->cols) || (t->sync_rows != t->rows) || !t->sync_cells)
+	{
+		term_cell_t *nb = realloc(t->sync_cells, sizeof(*nb) * n);
+		if(!nb)
+		{
+			return;
+		}
+		t->sync_cells = nb;
+		t->sync_cols = t->cols;
+		t->sync_rows = t->rows;
+	}
+	memcpy(t->sync_cells, t->cells, sizeof(term_cell_t) * n);
+	t->sync_cx = t->cx;
+	t->sync_cy = t->cy;
+	t->sync_cursor_visible = t->cursor_visible;
+	t->sync_active = true;
+}
+
+void term_end_sync(term_state_t *t)
+{
+	if(t)
+	{
+		t->sync_active = false;
+	}
+}
+
+static void scroll_up(term_state_t *t, int top, int bot, int n, bool push_sb)
 {
 	if((n <= 0) || (top < 0) || (bot >= t->rows) || (top > bot))
 	{
@@ -142,7 +175,7 @@ static void scroll_up(term_state_t *t, int top, int bot, int n)
 	{
 		n = h;
 	}
-	if((0 == top) && !t->alt_active)
+	if(push_sb && (0 == top) && !t->alt_active)
 	{
 		for(int i = 0; i < n; ++i)
 		{
@@ -189,7 +222,7 @@ static void linefeed(term_state_t *t)
 	t->wrap_pending = false;
 	if(t->cy == t->scroll_bot)
 	{
-		scroll_up(t, t->scroll_top, t->scroll_bot, 1);
+		scroll_up(t, t->scroll_top, t->scroll_bot, 1, true);
 	}
 	else if((t->cy + 1) < t->rows)
 	{
@@ -256,6 +289,7 @@ static void enter_alt_screen(term_state_t *t, bool save_cur)
 		return;
 	}
 	t->alt_active = true;
+	t->sync_active = false;
 	t->scroll_offset = 0;
 	t->sel_active = false;
 	t->scroll_top = 0;
@@ -276,6 +310,7 @@ static void leave_alt_screen(term_state_t *t, bool restore_cur)
 	t->cells = t->alt_cells;
 	t->alt_cells = NULL;
 	t->alt_active = false;
+	t->sync_active = false;
 	t->scroll_offset = 0;
 	t->sel_active = false;
 	if((t->alt_cols != t->cols) || (t->alt_rows != t->rows))
@@ -308,6 +343,21 @@ static void leave_alt_screen(term_state_t *t, bool restore_cur)
 	}
 }
 
+static bool is_zero_width_cp(u32 cp)
+{
+	return ((cp >= 0x0300) && (cp <= 0x036F))
+		|| ((cp >= 0x1AB0) && (cp <= 0x1AFF))
+		|| ((cp >= 0x1DC0) && (cp <= 0x1DFF))
+		|| ((cp >= 0x200B) && (cp <= 0x200F))
+		|| ((cp >= 0x202A) && (cp <= 0x202E))
+		|| (0x2060 == cp)
+		|| ((cp >= 0x20D0) && (cp <= 0x20FF))
+		|| ((cp >= 0xFE00) && (cp <= 0xFE0F))
+		|| ((cp >= 0xFE20) && (cp <= 0xFE2F))
+		|| (0xFEFF == cp)
+		|| ((cp >= 0xE0100) && (cp <= 0xE01EF));
+}
+
 static bool is_wide_cp(u32 cp)
 {
 	return ((cp >= 0x1100) && (cp <= 0x115F))
@@ -319,19 +369,45 @@ static bool is_wide_cp(u32 cp)
 		|| ((cp >= 0x1F300) && (cp <= 0x1FAFF));
 }
 
-static void put_codepoint(term_state_t *t, u32 cp)
+static void clear_wide_overlap(term_state_t *t, term_cell_t *row, int col)
 {
-	if(cp < 0x20)
+	if((col < 0) || (col >= t->cols))
 	{
 		return;
 	}
+	if((0 != (row[col].attr & TERM_ATTR_WIDE_CONT)) && (col > 0))
+	{
+		row[col - 1] = blank_cell(t);
+	}
+	if(((col + 1) < t->cols) && (0 != (row[col + 1].attr & TERM_ATTR_WIDE_CONT)))
+	{
+		row[col + 1] = blank_cell(t);
+	}
+}
+
+static void put_codepoint(term_state_t *t, u32 cp)
+{
+	if((cp < 0x20) || is_zero_width_cp(cp))
+	{
+		return;
+	}
+	t->last_cp = cp;
 	const bool wide = is_wide_cp(cp);
-	if(t->wrap_pending || (wide && (t->cx >= (t->cols - 1))))
+	if(t->wrap_pending)
 	{
 		t->cx = 0;
 		linefeed(t);
 	}
+	else if(wide && (t->cx >= (t->cols - 1)))
+	{
+		term_cell_t *prev_row = t->cells + ((size_t)t->cy * (size_t)t->cols);
+		clear_wide_overlap(t, prev_row, t->cx);
+		prev_row[t->cx] = blank_cell(t);
+		t->cx = 0;
+		linefeed(t);
+	}
 	term_cell_t *row = t->cells + ((size_t)t->cy * (size_t)t->cols);
+	clear_wide_overlap(t, row, t->cx);
 	row[t->cx].cp = cp;
 	row[t->cx].fg = t->fg;
 	row[t->cx].bg = t->bg;
@@ -339,6 +415,7 @@ static void put_codepoint(term_state_t *t, u32 cp)
 
 	if(wide && ((t->cx + 1) < t->cols))
 	{
+		clear_wide_overlap(t, row, t->cx + 1);
 		row[t->cx + 1].cp = ' ';
 		row[t->cx + 1].fg = t->fg;
 		row[t->cx + 1].bg = t->bg;
@@ -374,7 +451,18 @@ static void handle_sgr(term_state_t *t)
 	}
 	for(int i = 0; i < t->csi_nparams; ++i)
 	{
+		if(t->csi_sub[i])
+		{
+			continue;
+		}
 		const int p = t->csi_params[i];
+		int sub_end = i + 1;
+		while((sub_end < t->csi_nparams) && t->csi_sub[sub_end])
+		{
+			++sub_end;
+		}
+		const int nsub = sub_end - (i + 1);
+
 		if(0 == p)
 		{
 			t->fg = TERM_DEFAULT_FG;
@@ -384,7 +472,17 @@ static void handle_sgr(term_state_t *t)
 		else if(1 == p)  t->attr |= TERM_ATTR_BOLD;
 		else if(2 == p)  t->attr |= TERM_ATTR_DIM;
 		else if(3 == p)  t->attr |= TERM_ATTR_ITALIC;
-		else if(4 == p)  t->attr |= TERM_ATTR_UNDERLINE;
+		else if(4 == p)
+		{
+			if((nsub > 0) && (0 == t->csi_params[i + 1]))
+			{
+				t->attr &= (u16)(~TERM_ATTR_UNDERLINE & 0xFFFFu);
+			}
+			else
+			{
+				t->attr |= TERM_ATTR_UNDERLINE;
+			}
+		}
 		else if(7 == p)  t->attr |= TERM_ATTR_INVERSE;
 		else if(9 == p)  t->attr |= TERM_ATTR_STRIKE;
 		else if(22 == p) t->attr &= (u16)(~(TERM_ATTR_BOLD | TERM_ATTR_DIM) & 0xFFFFu);
@@ -401,12 +499,34 @@ static void handle_sgr(term_state_t *t)
 		else if((38 == p) || (48 == p))
 		{
 			const bool is_fg = (38 == p);
-			if(((i + 2) < t->csi_nparams) && (5 == t->csi_params[i + 1]))
+			if(nsub > 0)
+			{
+				// Colon subparameter form: 38:5:idx, 38:2:r:g:b, or ITU T.416 38:2:cs:r:g:b
+				const int mode = t->csi_params[i + 1];
+				if((5 == mode) && (nsub >= 2))
+				{
+					const u32 col = ansi256_color(t->csi_params[i + 2]);
+					if(is_fg) t->fg = col;
+					else t->bg = col;
+				}
+				else if((2 == mode) && (nsub >= 4))
+				{
+					const int off = (nsub >= 5) ? 3 : 2;
+					const u32 r = (u32)(t->csi_params[i + off] & 0xFF);
+					const u32 g = (u32)(t->csi_params[i + off + 1] & 0xFF);
+					const u32 b = (u32)(t->csi_params[i + off + 2] & 0xFF);
+					const u32 col = (r << 24) | (g << 16) | (b << 8) | 0xFFu;
+					if(is_fg) t->fg = col;
+					else t->bg = col;
+				}
+			}
+			else if(((i + 2) < t->csi_nparams) && (5 == t->csi_params[i + 1]))
 			{
 				const u32 col = ansi256_color(t->csi_params[i + 2]);
 				if(is_fg) t->fg = col;
 				else t->bg = col;
 				i += 2;
+				continue;
 			}
 			else if(((i + 4) < t->csi_nparams) && (2 == t->csi_params[i + 1]))
 			{
@@ -417,7 +537,13 @@ static void handle_sgr(term_state_t *t)
 				if(is_fg) t->fg = col;
 				else t->bg = col;
 				i += 4;
+				continue;
 			}
+		}
+
+		if(nsub > 0)
+		{
+			i = sub_end - 1;
 		}
 	}
 }
@@ -435,6 +561,25 @@ static void handle_csi(term_state_t *t, char cmd)
 {
 	if('?' == t->csi_priv)
 	{
+		if(('$' == t->csi_inter) && ('p' == cmd))
+		{
+			// DECRQM: report private mode status (1=set, 2=reset, 0=unrecognized)
+			const int m = (t->csi_nparams > 0) ? t->csi_params[0] : 0;
+			int status = 0;
+			if(1 == m) status = t->app_cursor_keys ? 1 : 2;
+			else if(25 == m) status = t->cursor_visible ? 1 : 2;
+			else if(1049 == m) status = t->alt_active ? 1 : 2;
+			else if(2004 == m) status = t->bracketed_paste ? 1 : 2;
+			else if(2026 == m) status = t->sync_active ? 1 : 2;
+			char rep[32];
+			snprintf(rep, sizeof(rep), "\x1b[?%d;%d$y", m, status);
+			emit_reply(t, rep);
+			return;
+		}
+		if(0 != t->csi_inter)
+		{
+			return;
+		}
 		const bool set = ('h' == cmd);
 		if(('h' != cmd) && ('l' != cmd))
 		{
@@ -446,6 +591,11 @@ static void handle_csi(term_state_t *t, char cmd)
 			if(1 == m) t->app_cursor_keys = set;
 			else if(25 == m) t->cursor_visible = set;
 			else if(2004 == m) t->bracketed_paste = set;
+			else if(2026 == m)
+			{
+				if(set) begin_sync(t);
+				else t->sync_active = false;
+			}
 			else if((1000 == m) || (1002 == m) || (1003 == m)) t->mouse_tracking = set;
 			else if(1006 == m) t->mouse_sgr = set;
 			else if(1049 == m)
@@ -464,10 +614,35 @@ static void handle_csi(term_state_t *t, char cmd)
 
 	if('>' == t->csi_priv)
 	{
-		if('c' == cmd)
+		if((0 == t->csi_inter) && ('c' == cmd))
 		{
 			emit_reply(t, "\x1b[>0;10;1c");
 		}
+		return;
+	}
+
+	if(0 != t->csi_priv)
+	{
+		return;
+	}
+
+	if(' ' == t->csi_inter)
+	{
+		if('q' == cmd)
+		{
+			// DECSCUSR: cursor style (0 default bar, 1/2 block, 3/4 underline, 5/6 bar; odd=blink, even=steady)
+			const int p = (t->csi_nparams > 0) ? t->csi_params[0] : 0;
+			if((p >= 0) && (p <= 6))
+			{
+				t->cursor_shape = p;
+				t->cursor_blink = (0 == p) || (1 == (p & 1));
+			}
+		}
+		return;
+	}
+
+	if(0 != t->csi_inter)
+	{
 		return;
 	}
 
@@ -476,8 +651,9 @@ static void handle_csi(term_state_t *t, char cmd)
 		case 'A': // CUU
 		{
 			const int n = csi_arg(t, 0, 1);
+			const int min_y = (t->cy >= t->scroll_top) ? t->scroll_top : 0;
 			t->cy -= n;
-			if(t->cy < t->scroll_top) t->cy = t->scroll_top;
+			if(t->cy < min_y) t->cy = min_y;
 			t->wrap_pending = false;
 			break;
 		}
@@ -485,8 +661,9 @@ static void handle_csi(term_state_t *t, char cmd)
 		case 'e':
 		{
 			const int n = csi_arg(t, 0, 1);
+			const int max_y = (t->cy <= t->scroll_bot) ? t->scroll_bot : (t->rows - 1);
 			t->cy += n;
-			if(t->cy > t->scroll_bot) t->cy = t->scroll_bot;
+			if(t->cy > max_y) t->cy = max_y;
 			t->wrap_pending = false;
 			break;
 		}
@@ -505,6 +682,40 @@ static void handle_csi(term_state_t *t, char cmd)
 			t->cx -= n;
 			if(t->cx < 0) t->cx = 0;
 			t->wrap_pending = false;
+			break;
+		}
+		case 'I': // CHT (Cursor Horizontal Forward Tabulation)
+		{
+			const int n = csi_arg(t, 0, 1);
+			for(int i = 0; i < n; ++i)
+			{
+				const int next = (t->cx + 8) & ~7;
+				t->cx = (next < t->cols) ? next : (t->cols - 1);
+			}
+			t->wrap_pending = false;
+			break;
+		}
+		case 'Z': // CBT (Cursor Backward Tabulation)
+		{
+			const int n = csi_arg(t, 0, 1);
+			for(int i = 0; (i < n) && (t->cx > 0); ++i)
+			{
+				t->cx = (t->cx - 1) & ~7;
+			}
+			t->wrap_pending = false;
+			break;
+		}
+		case 'b': // REP (Repeat preceding graphic character)
+		{
+			if(t->last_cp >= 0x20)
+			{
+				int n = csi_arg(t, 0, 1);
+				if(n > (t->cols * t->rows)) n = t->cols * t->rows;
+				for(int i = 0; i < n; ++i)
+				{
+					put_codepoint(t, t->last_cp);
+				}
+			}
 			break;
 		}
 		case 'E': // CNL
@@ -604,6 +815,8 @@ static void handle_csi(term_state_t *t, char cmd)
 			if((t->cy >= t->scroll_top) && (t->cy <= t->scroll_bot))
 			{
 				scroll_down(t, t->cy, t->scroll_bot, csi_arg(t, 0, 1));
+				t->cx = 0;
+				t->wrap_pending = false;
 			}
 			break;
 		}
@@ -611,7 +824,9 @@ static void handle_csi(term_state_t *t, char cmd)
 		{
 			if((t->cy >= t->scroll_top) && (t->cy <= t->scroll_bot))
 			{
-				scroll_up(t, t->cy, t->scroll_bot, csi_arg(t, 0, 1));
+				scroll_up(t, t->cy, t->scroll_bot, csi_arg(t, 0, 1), false);
+				t->cx = 0;
+				t->wrap_pending = false;
 			}
 			break;
 		}
@@ -643,7 +858,7 @@ static void handle_csi(term_state_t *t, char cmd)
 		}
 		case 'S': // SU
 		{
-			scroll_up(t, t->scroll_top, t->scroll_bot, csi_arg(t, 0, 1));
+			scroll_up(t, t->scroll_top, t->scroll_bot, csi_arg(t, 0, 1), true);
 			break;
 		}
 		case 'T': // SD
@@ -749,6 +964,8 @@ bool term_init(term_state_t *t, int cols, int rows, term_reply_fn reply_fn, void
 	t->fg = TERM_DEFAULT_FG;
 	t->bg = TERM_DEFAULT_BG;
 	t->cursor_visible = true;
+	t->cursor_blink = true;
+	t->cursor_shape = 0;
 	t->scroll_top = 0;
 	t->scroll_bot = rows - 1;
 	t->reply_fn = reply_fn;
@@ -774,6 +991,7 @@ void term_free(term_state_t *t)
 	}
 	free(t->cells);
 	free(t->alt_cells);
+	free(t->sync_cells);
 	if(t->sb_lines)
 	{
 		for(int i = 0; i < TERM_SCROLLBACK_MAX; ++i)
@@ -814,6 +1032,7 @@ void term_resize(term_state_t *t, int cols, int rows)
 	t->rows = rows;
 	t->scroll_top = 0;
 	t->scroll_bot = rows - 1;
+	t->sync_active = false;
 	if(t->cx >= cols) t->cx = cols - 1;
 	if(t->cy >= rows) t->cy = rows - 1;
 	t->wrap_pending = false;
@@ -834,21 +1053,25 @@ static void feed_byte(term_state_t *t, u8 ch)
 				t->pstate = PSTATE_GROUND;
 				return;
 			}
+			t->pstate = PSTATE_ESC;
 		}
-		if(0x07 == ch)
+		else
 		{
-			handle_osc(t);
-			t->pstate = PSTATE_GROUND;
+			if(0x07 == ch)
+			{
+				handle_osc(t);
+				t->pstate = PSTATE_GROUND;
+			}
+			else if(0x1B == ch)
+			{
+				t->osc_esc = true;
+			}
+			else if(t->osc_len < ((int)sizeof(t->osc_buf) - 1))
+			{
+				t->osc_buf[t->osc_len++] = (char)ch;
+			}
+			return;
 		}
-		else if(0x1B == ch)
-		{
-			t->osc_esc = true;
-		}
-		else if(t->osc_len < ((int)sizeof(t->osc_buf) - 1))
-		{
-			t->osc_buf[t->osc_len++] = (char)ch;
-		}
-		return;
 	}
 	if(PSTATE_DCS == t->pstate)
 	{
@@ -860,10 +1083,14 @@ static void feed_byte(term_state_t *t, u8 ch)
 				t->pstate = PSTATE_GROUND;
 				return;
 			}
+			t->pstate = PSTATE_ESC;
 		}
-		if(0x1B == ch) t->osc_esc = true;
-		else if(0x07 == ch) t->pstate = PSTATE_GROUND;
-		return;
+		else
+		{
+			if(0x1B == ch) t->osc_esc = true;
+			else if(0x07 == ch) t->pstate = PSTATE_GROUND;
+			return;
+		}
 	}
 
 	// C0 control characters execute in ground/ESC/CSI (except ESC/CAN/SUB)
@@ -888,6 +1115,7 @@ static void feed_byte(term_state_t *t, u8 ch)
 			t->csi_nparams = 0;
 			t->csi_cur = 0;
 			t->csi_has_cur = false;
+			t->csi_cur_sub = false;
 			t->csi_priv = 0;
 			t->csi_inter = 0;
 		}
@@ -920,6 +1148,11 @@ static void feed_byte(term_state_t *t, u8 ch)
 				t->attr = 0;
 				t->cx = 0;
 				t->cy = 0;
+				t->cursor_visible = true;
+				t->cursor_blink = true;
+				t->cursor_shape = 0;
+				t->sync_active = false;
+				t->wrap_pending = false;
 				t->scroll_top = 0;
 				t->scroll_bot = t->rows - 1;
 				clear_range(t, t->cells, t->cols * t->rows);
@@ -946,10 +1179,13 @@ static void feed_byte(term_state_t *t, u8 ch)
 		{
 			if(t->csi_nparams < 16)
 			{
-				t->csi_params[t->csi_nparams++] = t->csi_has_cur ? t->csi_cur : 0;
+				t->csi_params[t->csi_nparams] = t->csi_has_cur ? t->csi_cur : 0;
+				t->csi_sub[t->csi_nparams] = t->csi_cur_sub;
+				++t->csi_nparams;
 			}
 			t->csi_cur = 0;
 			t->csi_has_cur = false;
+			t->csi_cur_sub = (':' == ch);
 		}
 		else if(('?' == ch) || ('>' == ch) || ('<' == ch) || ('=' == ch))
 		{
@@ -965,7 +1201,9 @@ static void feed_byte(term_state_t *t, u8 ch)
 			{
 				if(t->csi_nparams < 16)
 				{
-					t->csi_params[t->csi_nparams++] = t->csi_has_cur ? t->csi_cur : 0;
+					t->csi_params[t->csi_nparams] = t->csi_has_cur ? t->csi_cur : 0;
+					t->csi_sub[t->csi_nparams] = t->csi_cur_sub;
+					++t->csi_nparams;
 				}
 			}
 			handle_csi(t, (char)ch);
@@ -1109,7 +1347,26 @@ const term_cell_t *term_get_visible_row(const term_state_t *t, int vis_row, int 
 		return NULL;
 	}
 	const int offset = t->alt_active ? 0 : t->scroll_offset;
+	if((0 == offset) && t->sync_active && t->sync_cells && (t->sync_cols == t->cols) && (t->sync_rows == t->rows))
+	{
+		*out_width = t->sync_cols;
+		return t->sync_cells + ((size_t)vis_row * (size_t)t->sync_cols);
+	}
 	return term_get_virt_row(t, vis_row - offset, out_width);
+}
+
+void term_get_display_cursor(const term_state_t *t, int *out_cx, int *out_cy, bool *out_visible)
+{
+	if(t->sync_active && t->sync_cells && (t->sync_cols == t->cols) && (t->sync_rows == t->rows))
+	{
+		*out_cx = t->sync_cx;
+		*out_cy = t->sync_cy;
+		*out_visible = t->sync_cursor_visible;
+		return;
+	}
+	*out_cx = t->cx;
+	*out_cy = t->cy;
+	*out_visible = t->cursor_visible;
 }
 
 static int encode_utf8(u32 cp, char out[4])

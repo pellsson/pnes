@@ -8,7 +8,6 @@ bin
 obj/
 .claude/
 .agents/
-.codex/
 .mcp.json
 CLAUDE.md
 AGENTS.md

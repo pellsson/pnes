@@ -21,13 +21,32 @@ static void unload_thumbs(activity_view_t *av)
 // How long before and after a difference the two movies are played.
 #define DIFF_SECONDS	2.0
 
-// On a thread: both movies are run to every place they differ at.
+// On a thread: both movies are loaded, and for their differences run to every place they differ at.
 static void prepare_diff(void *arg)
 {
 	activity_view_t *av = (activity_view_t *)arg;
-	const char *movies[2] = { av->diff_old, av->diff_new };
+	const char *movies[2] = { av->diff_made_old, av->diff_made_new };
 	av->diff_same = false;
-	av->diff_ok = emu_view_init_replays(&av->diff_emu, av->diff_rom, movies, 2, true, false, true, DIFF_SECONDS, &av->diff_same, av->diff_err, sizeof(av->diff_err));
+	av->diff_ok = emu_view_init_replays(&av->diff_emu, av->diff_rom, movies, 2, true, false, !av->diff_made_whole, DIFF_SECONDS, &av->diff_same, av->diff_err, sizeof(av->diff_err));
+}
+
+// Whether what the thread makes, or made, is what is asked for.
+static bool diff_is_asked(const activity_view_t *av)
+{
+	return (av->diff_made_whole == av->diff_whole) && (0 == strcmp(av->diff_made_old, av->diff_old)) && (0 == strcmp(av->diff_made_new, av->diff_new));
+}
+
+static void start_diff(activity_view_t *av)
+{
+	av->diff_made_whole = av->diff_whole;
+	snprintf(av->diff_made_old, sizeof(av->diff_made_old), "%s", av->diff_old);
+	snprintf(av->diff_made_new, sizeof(av->diff_made_new), "%s", av->diff_new);
+	av->diff_err[0] = 0;
+	if(NULL == (av->diff_task = plat_task_start(prepare_diff, av)))
+	{
+		snprintf(av->replay_err, sizeof(av->replay_err), "Unable to start going through the movies.");
+		av->diff_open = false;
+	}
 }
 
 // What the thread made is taken: to be played, or dropped when no one is waiting for it any more.
@@ -39,9 +58,20 @@ static void settle_diff(activity_view_t *av)
 	}
 	av->diff_task = NULL;
 	av->diff_ready = av->diff_ok && !av->diff_same;
+	// Something else was asked for while it was being made: that is made now.
+	if(av->diff_open && !diff_is_asked(av))
+	{
+		if(av->diff_ready)
+		{
+			emu_view_shutdown(&av->diff_emu);
+			av->diff_ready = false;
+		}
+		start_diff(av);
+		return;
+	}
 	if(!av->diff_ok)
 	{
-		snprintf(av->replay_err, sizeof(av->replay_err), "Unable to play the movies against each other: %.180s", av->diff_err);
+		snprintf(av->replay_err, sizeof(av->replay_err), "Unable to play the movies side by side: %.180s", av->diff_err);
 		av->diff_open = false;
 	}
 	if(av->diff_ready && !av->diff_open)
@@ -110,6 +140,7 @@ void activity_view_reset(activity_view_t *av)
 	av->img_popup_open = false;
 	av->dir_shown = false;
 	av->replay_err[0] = 0;
+	av->num_folds = 0;
 }
 
 void activity_view_shutdown(activity_view_t *av)
@@ -646,43 +677,48 @@ static const char *file_name(const char *path)
 	return name;
 }
 
-// The whole movie the run made, on its own: from its first frame.
-static void open_movie_replay(activity_view_t *av, const char *rom_path, Font font_reg, Font font_bold)
+// The whole movie a pass made, on its own: from its first frame.
+static void open_movie_replay(activity_view_t *av, const finding_pass_t *ps, const char *rom_path, Font font_reg, Font font_bold)
 {
 	finding_item_t whole;
 	memset(&whole, 0, sizeof(whole));
-	snprintf(whole.fm2, sizeof(whole.fm2), "%s", av->data.movie);
-	snprintf(whole.title, sizeof(whole.title), "%.150s", file_name(av->data.movie));
-	snprintf(whole.description, sizeof(whole.description), "The whole movie as the run left it: %d frames.", av->data.movie_frames);
+	snprintf(whole.fm2, sizeof(whole.fm2), "%s", ps->movie);
+	snprintf(whole.title, sizeof(whole.title), "%.150s", file_name(ps->movie));
+	snprintf(whole.description, sizeof(whole.description), "The whole movie as pass %d left it: %d frames.", ps->id, ps->movie_frames);
 	whole.start_frame = 0;
 	whole.hit_frame = -1;
 	open_finding_replay(av, &whole, rom_path, font_reg, font_bold);
 }
 
-// The movie the run made against the one it was made from. Both are gone through first, to every place they
-// differ at: on a thread, as that takes a while for a long movie. Asked for again while that is still going
-// on, it is the same that is waited for.
-static void open_movie_diff(activity_view_t *av, const char *rom_path)
+// The movie a pass made beside the one it was made from: whole, or at the places they differ. For those both
+// are gone through first, to every place they differ at: on a thread, as that takes a while for a long movie.
+// Asked for while another is still being made, it is made when that one is done: see settle_diff.
+static void open_movie_diff(activity_view_t *av, const finding_pass_t *ps, const char *rom_path, bool whole)
 {
 	stop_replay(av);
 	av->replay_err[0] = 0;
 	av->diff_open = true;
-	if(av->diff_task || av->diff_ready)
+	av->diff_whole = whole;
+	snprintf(av->diff_old, sizeof(av->diff_old), "%s", ps->original);
+	snprintf(av->diff_new, sizeof(av->diff_new), "%s", ps->movie);
+	if(av->diff_task)
 	{
 		return;
 	}
-	snprintf(av->diff_rom, sizeof(av->diff_rom), "%s", (rom_path && *rom_path) ? rom_path : av->data.findings_rom);
-	snprintf(av->diff_old, sizeof(av->diff_old), "%s", av->data.original);
-	snprintf(av->diff_new, sizeof(av->diff_new), "%s", av->data.movie);
-	av->diff_err[0] = 0;
-	if(NULL == (av->diff_task = plat_task_start(prepare_diff, av)))
+	if(av->diff_ready)
 	{
-		snprintf(av->replay_err, sizeof(av->replay_err), "Unable to start going through the movies.");
-		av->diff_open = false;
+		if(diff_is_asked(av))
+		{
+			return;
+		}
+		emu_view_shutdown(&av->diff_emu);
+		av->diff_ready = false;
 	}
+	snprintf(av->diff_rom, sizeof(av->diff_rom), "%s", (rom_path && *rom_path) ? rom_path : av->data.findings_rom);
+	start_diff(av);
 }
 
-// Over the tab: the two movies side by side, at the places they differ, as pnes --diff plays them.
+// Over the tab: the two movies side by side. Whole, or at the places they differ, as pnes --diff plays them.
 static void draw_movie_diff(activity_view_t *av, Rectangle rect, Font font_reg, Font font_bold, bool allow_input)
 {
 	const Rectangle box = { rect.x + 20.0f, rect.y + 16.0f, rect.width - 40.0f, rect.height - 32.0f };
@@ -691,7 +727,7 @@ static void draw_movie_diff(activity_view_t *av, Rectangle rect, Font font_reg, 
 
 	DrawRectangleRec(rect, (Color){ 6, 8, 12, 215 });
 	snprintf(names, sizeof(names), "%.120s  |  %.120s", file_name(av->diff_old), file_name(av->diff_new));
-	tui_box(box, "OLD AGAINST NEW", names, TUI_BORDER_HI, TUI_GREEN, TUI_PANEL, font_bold);
+	tui_box(box, av->diff_whole ? "OLD AND NEW" : "OLD AGAINST NEW", names, TUI_BORDER_HI, TUI_GREEN, TUI_PANEL, font_bold);
 
 	const bool close_clicked = tui_action(close_r, "Esc", "Close", font_reg, font_bold, TUI_AMBER, false, allow_input);
 	if(close_clicked || (allow_input && IsKeyPressed(KEY_ESCAPE)))
@@ -711,7 +747,8 @@ static void draw_movie_diff(activity_view_t *av, Rectangle rect, Font font_reg, 
 		emu_view_update(&av->diff_emu, allow_input, false);
 		DrawRectangleRec(emu_r, BLACK);
 		emu_view_draw(&av->diff_emu, emu_r, true);
-		draw_text_ellipsized(font_reg, "Space: play this difference    N: the next    B: the one before    Rewind and fast forward as in the game",
+		draw_text_ellipsized(font_reg, av->diff_whole ? "Space: pause    Step, rewind and fast forward as in the game"
+			: "Space: play this difference    N: the next    B: the one before    Rewind and fast forward as in the game",
 			box.x + 14.0f, close_r.y + 9.0f, box.width - 200.0f, 13.0f, TUI_MUTED);
 		return;
 	}
@@ -719,7 +756,7 @@ static void draw_movie_diff(activity_view_t *av, Rectangle rect, Font font_reg, 
 	const Vector2 mid = { box.x + (box.width * 0.5f), box.y + (box.height * 0.5f) };
 	if(av->diff_task)
 	{
-		const char *text = "Going through both movies, to every place they differ at...";
+		const char *text = av->diff_whole ? "Loading both movies..." : "Going through both movies, to every place they differ at...";
 		const Vector2 size = MeasureTextEx(font_bold, text, 15.0f, 0.0f);
 		tui_spinner((Vector2){ mid.x, mid.y - 34.0f }, 22.0f, TUI_GREEN);
 		DrawTextEx(font_bold, text, (Vector2){ mid.x - (size.x * 0.5f), mid.y + 6.0f }, 15.0f, 0.0f, TUI_BRIGHT);
@@ -811,6 +848,217 @@ static void draw_inline_replay(activity_view_t *av, Rectangle rect, Font font_re
 	}
 }
 
+// How the movie of a pass is played: on its own, beside the one it was made from, or the two where they differ.
+#define MOVIE_ALONE	1
+#define MOVIE_BOTH	2
+#define MOVIE_DIFF	3
+
+// Whether a pass is folded: as it was left by hand, and otherwise all are but the newest.
+static bool pass_shut(const activity_view_t *av, const finding_pass_t *ps, bool newest)
+{
+	for(int i = 0; i < av->num_folds; ++i)
+	{
+		if(av->fold_ids[i] == ps->id)
+		{
+			return av->fold_shut[i];
+		}
+	}
+	return !newest;
+}
+
+static void set_pass_shut(activity_view_t *av, int id, bool shut)
+{
+	int i = 0;
+	while((i < av->num_folds) && (av->fold_ids[i] != id))
+	{
+		++i;
+	}
+	if((i == av->num_folds) && (ACTIVITY_MAX_PASSES == i))
+	{
+		// No room: the one that was folded longest ago is forgotten.
+		memmove(av->fold_ids, av->fold_ids + 1, sizeof(av->fold_ids) - sizeof(av->fold_ids[0]));
+		memmove(av->fold_shut, av->fold_shut + 1, sizeof(av->fold_shut) - sizeof(av->fold_shut[0]));
+		i = --av->num_folds;
+	}
+	if(i == av->num_folds)
+	{
+		++av->num_folds;
+	}
+	av->fold_ids[i] = id;
+	av->fold_shut[i] = shut;
+}
+
+// The line a pass begins with: which it is, from when, how much is in it, and whether it is over. A click on it
+// folds the pass, and unfolds it. Returns the height of it.
+static float draw_pass_header(activity_view_t *av, const finding_pass_t *ps, bool shut, Rectangle inner, float fy, Font font_reg, Font font_bold, bool can_click)
+{
+	const Rectangle hr = { inner.x, fy, inner.width, 30.0f };
+	if(((hr.y + hr.height) < inner.y) || (hr.y > (inner.y + inner.height)))
+	{
+		return hr.height;
+	}
+	const bool over = 0 != ps->ended[0];
+	const Color col = over ? TUI_GREEN : TUI_AMBER;
+	const char *state = over ? "DONE" : "IN PROGRESS";
+	const bool hov = can_click && CheckCollisionPointRec(GetMousePosition(), hr);
+	const float state_w = badge_width(font_bold, state);
+	char name[48], rest[96];
+
+	snprintf(name, sizeof(name), "[%c] PASS %d", shut ? '+' : '-', ps->id);
+	snprintf(rest, sizeof(rest), "%.31s   %d item%s", ps->started, ps->count, (1 == ps->count) ? "" : "s");
+	const float name_w = MeasureTextEx(font_bold, name, 14.0f, 0.0f).x;
+	DrawRectangleRec(hr, hov ? TUI_HOV_BG : TUI_SEL_BG);
+	DrawRectangle((int)hr.x, (int)hr.y, 4, (int)hr.height, col);
+	DrawTextEx(font_bold, name, (Vector2){ hr.x + 12.0f, hr.y + 8.0f }, 14.0f, 0.0f, hov ? TUI_BRIGHT : col);
+	draw_text_ellipsized(font_reg, rest, hr.x + 26.0f + name_w, hr.y + 9.0f, hr.width - 46.0f - name_w - state_w, 12.5f, TUI_MUTED);
+	tui_badge(hr.x + hr.width - state_w - 8.0f, hr.y + 5.0f, state, TUI_BAR_BG, col, font_bold);
+	if(hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
+	{
+		set_pass_shut(av, ps->id, !shut);
+	}
+	return hr.height;
+}
+
+// The whole movie of a pass, in `mr`. Returns how it was asked to be played, 0 when it was not.
+static int draw_movie_card(const finding_pass_t *ps, Rectangle mr, Rectangle inner, Font font_reg, Font font_bold, bool can_click)
+{
+	if(((mr.y + mr.height) < inner.y) || (mr.y > (inner.y + inner.height)))
+	{
+		return 0;
+	}
+	const bool has_old = ps->original[0] && plat_file_exists(ps->original);
+	const float badge_w = badge_width(font_bold, "THE MOVIE");
+	const int fewer = ps->original_frames - ps->movie_frames;
+	int how = 0;
+	char line[400];
+
+	if(has_old && (0 != fewer))
+	{
+		snprintf(line, sizeof(line), "%d frames: %d %s than %.200s (%d).", ps->movie_frames, (fewer > 0) ? fewer : -fewer,
+			(fewer > 0) ? "fewer" : "more", file_name(ps->original), ps->original_frames);
+	}
+	else if(has_old)
+	{
+		snprintf(line, sizeof(line), "%d frames, as many as %.200s.", ps->movie_frames, file_name(ps->original));
+	}
+	else
+	{
+		snprintf(line, sizeof(line), "%d frames.", ps->movie_frames);
+	}
+	DrawRectangleRec(mr, TUI_BG);
+	DrawRectangleLines((int)mr.x, (int)mr.y, (int)mr.width, (int)mr.height, TUI_GREEN);
+	DrawRectangle((int)mr.x, (int)mr.y, 4, (int)mr.height, TUI_GREEN);
+	tui_badge(mr.x + 12.0f, mr.y + 10.0f, "THE MOVIE", TUI_SEL_BG, TUI_GREEN, font_bold);
+	draw_text_ellipsized(font_bold, file_name(ps->movie), mr.x + 20.0f + badge_w, mr.y + 11.0f, mr.width - 32.0f - badge_w, 14.5f, TUI_BRIGHT);
+	draw_text_ellipsized(font_reg, line, mr.x + 12.0f, mr.y + 38.0f, mr.width - 24.0f, 12.5f, TUI_TEAL);
+
+	// Three in a row, as wide as there is room for.
+	const float gap_w = 10.0f;
+	const float room_w = (mr.width - 24.0f - (2.0f * gap_w)) / 3.0f;
+	const float btn_w = (room_w < 210.0f) ? room_w : 210.0f;
+	const Rectangle btn = { mr.x + 12.0f, mr.y + 62.0f, btn_w, 28.0f };
+	if(tui_action(btn, "DIFF", "New and Old", font_reg, font_bold, TUI_GREEN, has_old, can_click && has_old))
+	{
+		how = MOVIE_DIFF;
+	}
+	if(tui_action((Rectangle){ btn.x + btn_w + gap_w, btn.y, btn_w, btn.height }, "PLAY", "New and Old", font_reg, font_bold, TUI_GREEN, false, can_click && has_old))
+	{
+		how = MOVIE_BOTH;
+	}
+	if(tui_action((Rectangle){ btn.x + (2.0f * (btn_w + gap_w)), btn.y, btn_w, btn.height }, "PLAY", "On its own", font_reg, font_bold, TUI_CYAN, false, can_click))
+	{
+		how = MOVIE_ALONE;
+	}
+	return how;
+}
+
+// A finding at `fy`: what it is, with its picture and its movie when it has them, as high as its text needs.
+// Returns the height of it.
+static float draw_finding_card(activity_view_t *av, const finding_item_t *f, Rectangle inner, float fy, Font font_reg, Font font_bold, bool bg_input, bool *play, bool *popup)
+{
+	Texture2D *thumb = get_thumb(av, f->screenshot);
+	const bool playable = (0 != f->fm2[0]) && plat_file_exists(f->fm2);
+	const char *flabel = finding_label(f->type);
+	const float badge_w = badge_width(font_bold, flabel);
+
+	const float thumb_w = thumb ? 128.0f : 0.0f;
+	const float thumb_h = thumb ? 120.0f : 0.0f;
+	const float text_w = inner.width - 24.0f - (thumb ? (thumb_w + 14.0f) : 0.0f);
+
+	const bool title_inline = (text_w - badge_w - 8.0f) >= 140.0f;
+	const float title_w = title_inline ? (text_w - badge_w - 8.0f) : text_w;
+	const float title_h = layout_wrapped_text(font_bold, f->title, title_w, 14.5f, false, 0.0f, 0.0f, 0.0f, TUI_BRIGHT);
+	const float hdr_h = title_inline ? ((title_h > 22.0f) ? title_h : 22.0f) : (26.0f + title_h);
+
+	char meta[160] = { 0 };
+	size_t mp_len = 0;
+	if(f->start_frame >= 0) mp_len += (size_t)snprintf(meta + mp_len, sizeof(meta) - mp_len, "start f%d  ", f->start_frame);
+	if(f->hit_frame >= 0) mp_len += (size_t)snprintf(meta + mp_len, sizeof(meta) - mp_len, "hit f%d  ", f->hit_frame);
+	if(f->frames_saved != 0) mp_len += (size_t)snprintf(meta + mp_len, sizeof(meta) - mp_len, "(%d frames saved)  ", f->frames_saved);
+	if(playable) snprintf(meta + mp_len, sizeof(meta) - mp_len, "%s", f->verified ? "[verified]" : "[unverified]");
+
+	const float meta_h = meta[0] ? (layout_wrapped_text(font_reg, meta, text_w, 12.5f, false, 0.0f, 0.0f, 0.0f, TUI_TEAL) + 4.0f) : 0.0f;
+	const float desc_h = layout_wrapped_text(font_reg, f->description, text_w, 13.0f, false, 0.0f, 0.0f, 0.0f, TUI_TEXT);
+
+	float card_h = 12.0f + hdr_h + 6.0f + meta_h + desc_h + (playable ? 44.0f : 12.0f);
+	const float min_h = thumb ? (thumb_h + 24.0f) : 92.0f;
+	if(card_h < min_h) card_h = min_h;
+
+	const Rectangle cr = { inner.x, fy, inner.width, card_h };
+
+	if(((cr.y + cr.height) >= inner.y) && (cr.y <= (inner.y + inner.height)))
+	{
+		const Color fc = finding_color(f->type);
+		DrawRectangleRec(cr, TUI_BG);
+		DrawRectangleLines((int)cr.x, (int)cr.y, (int)cr.width, (int)cr.height, fc);
+		DrawRectangle((int)cr.x, (int)cr.y, 4, (int)cr.height, fc);
+
+		float ty = cr.y + 10.0f;
+		tui_badge(cr.x + 12.0f, ty, flabel, TUI_SEL_BG, fc, font_bold);
+		if(title_inline)
+		{
+			layout_wrapped_text(font_bold, f->title, title_w, 14.5f, true, cr.x + 12.0f + badge_w + 8.0f, ty + 1.0f, cr.y + card_h - 8.0f, TUI_BRIGHT);
+		}
+		else
+		{
+			layout_wrapped_text(font_bold, f->title, text_w, 14.5f, true, cr.x + 12.0f, ty + 26.0f, cr.y + card_h - 8.0f, TUI_BRIGHT);
+		}
+		ty += hdr_h + 6.0f;
+
+		if(meta[0])
+		{
+			layout_wrapped_text(font_reg, meta, text_w, 12.5f, true, cr.x + 12.0f, ty, cr.y + card_h - 8.0f, TUI_TEAL);
+			ty += meta_h;
+		}
+
+		layout_wrapped_text(font_reg, f->description, text_w, 13.0f, true, cr.x + 12.0f, ty, cr.y + card_h - (playable ? 40.0f : 8.0f), TUI_TEXT);
+
+		if(thumb)
+		{
+			const Rectangle tbox = { cr.x + cr.width - thumb_w - 10.0f, cr.y + 12.0f, thumb_w, thumb_h };
+			if(draw_clickable_thumb(thumb, tbox, inner, bg_input && (0 == av->sb_drag_pane), fc, font_bold))
+			{
+				open_image_popup(av, f->screenshot, flabel, f->title, f->description, meta, fc);
+				*popup = true;
+			}
+		}
+
+		if(playable)
+		{
+			char plabel[64];
+			if(f->start_frame >= 0) snprintf(plabel, sizeof(plabel), "Play from frame %d", f->start_frame);
+			else snprintf(plabel, sizeof(plabel), "Play Replay");
+			const Rectangle pbtn = { cr.x + 12.0f, cr.y + card_h - 36.0f, 224.0f, 28.0f };
+			const bool pbtn_visible = CheckCollisionPointRec(GetMousePosition(), inner);
+			if(tui_action(pbtn, "PLAY", plabel, font_reg, font_bold, TUI_GREEN, false, bg_input && pbtn_visible && (0 == av->sb_drag_pane)))
+			{
+				*play = true;
+			}
+		}
+	}
+	return card_h;
+}
+
 // A path that is too long loses its start: the end of it is what tells one from another.
 static void draw_path_tail(Font font, const char *path, float x, float y, float max_w, float font_size, Color col)
 {
@@ -899,15 +1147,16 @@ void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_pat
 	}
 
 	//
-	// LEFT PANEL: FINAL FINDINGS
+	// LEFT PANEL: FINDINGS
 	//
 	{
 		char rtag[64];
-		if(av->data.has_findings) snprintf(rtag, sizeof(rtag), "%d item%s  |  %s", av->data.num_findings, (1 == av->data.num_findings) ? "" : "s", av->data.findings_time);
-		else snprintf(rtag, sizeof(rtag), "populated when run completes");
+		if(av->data.num_passes > 1) snprintf(rtag, sizeof(rtag), "%d items in %d passes", av->data.num_findings, av->data.num_passes);
+		else if(av->data.has_findings) snprintf(rtag, sizeof(rtag), "%d item%s", av->data.num_findings, (1 == av->data.num_findings) ? "" : "s");
+		else snprintf(rtag, sizeof(rtag), "as they are proven");
 
 		const Color left_border = av->data.has_findings ? ((0 == av->active_pane) ? TUI_GREEN : TUI_BORDER_HI) : TUI_BORDER;
-		tui_box(left_r, "FINAL FINDINGS", rtag, left_border, av->data.has_findings ? TUI_GREEN : TUI_MUTED, TUI_PANEL, font_bold);
+		tui_box(left_r, "FINDINGS", rtag, left_border, av->data.has_findings ? TUI_GREEN : TUI_MUTED, TUI_PANEL, font_bold);
 
 		// Under the findings: their directory, in the session's. The findings, the report, the movies and the
 		// pictures are written there as they come, so there is nothing to save, only somewhere to look.
@@ -931,7 +1180,7 @@ void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_pat
 			const Rectangle eclip = { left_r.x + 12.0f, left_r.y + 22.0f, left_r.width - 24.0f, left_r.height - 30.0f - foot_h };
 			BeginScissorMode((int)eclip.x, (int)eclip.y, (int)eclip.width, (int)eclip.height);
 			layout_wrapped_text(font_reg,
-				"Final findings will appear here once the AI finishes its research and calls report_findings at the end of the run.\n\nWatch live progress updates on the right, or switch to TAS Research (Alt+2) to chat.",
+				"Findings appear here as the AI proves them, one group for every pass it makes.\n\nWatch live progress updates on the right, or switch to TAS Research (Alt+2) to chat.",
 				eclip.width - 8.0f, 13.5f, true, eclip.x + 4.0f, eclip.y + 6.0f, eclip.y + eclip.height, TUI_MUTED);
 			EndScissorMode();
 		}
@@ -951,149 +1200,60 @@ void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_pat
 
 			BeginScissorMode((int)inner.x, (int)inner.y, (int)inner.width, (int)inner.height);
 			float fy = inner.y - av->findings_scroll;
+			const bool can_click = bg_input && CheckCollisionPointRec(GetMousePosition(), inner) && (0 == av->sb_drag_pane);
+			const finding_item_t *play = NULL;
+			const finding_pass_t *movie = NULL;
+			int how = 0;
 
-			// Dynamic-height Summary box
-			const float sum_text_h = layout_wrapped_text(font_reg, av->data.findings_summary, inner.width - 20.0f, 13.0f, false, 0.0f, 0.0f, 0.0f, TUI_BRIGHT);
-			const float sbox_h = ((28.0f + sum_text_h + 10.0f) > 64.0f) ? (28.0f + sum_text_h + 10.0f) : 64.0f;
-			const Rectangle sbox = { inner.x, fy, inner.width, sbox_h };
-			if(((sbox.y + sbox.height) >= inner.y) && (sbox.y <= (inner.y + inner.height)))
+			// The passes, the newest first: each under its header, with its summary, its movie and its findings.
+			for(int pi = av->data.num_passes - 1; pi >= 0; --pi)
 			{
-				DrawRectangleRec(sbox, TUI_BG);
-				DrawRectangleLines((int)sbox.x, (int)sbox.y, (int)sbox.width, (int)sbox.height, TUI_BORDER);
-				DrawTextEx(font_bold, "SUMMARY", (Vector2){ sbox.x + 10.0f, sbox.y + 6.0f }, 12.0f, 0.0f, TUI_CYAN);
-				layout_wrapped_text(font_reg, av->data.findings_summary, sbox.width - 20.0f, 13.0f, true, sbox.x + 10.0f, sbox.y + 24.0f, sbox.y + sbox.height - 6.0f, TUI_BRIGHT);
-			}
-			fy += sbox_h + 12.0f;
-
-			// The whole movie, when the run made one: on its own, or against the one it was made from.
-			int play_movie = 0;
-			if(av->data.movie[0] && plat_file_exists(av->data.movie))
-			{
-				const bool has_old = av->data.original[0] && plat_file_exists(av->data.original);
-				const bool can_click = bg_input && CheckCollisionPointRec(GetMousePosition(), inner) && (0 == av->sb_drag_pane);
-				const Rectangle mr = { inner.x, fy, inner.width, 100.0f };
-				if(((mr.y + mr.height) >= inner.y) && (mr.y <= (inner.y + inner.height)))
+				const finding_pass_t *ps = av->data.passes + pi;
+				const bool shut = pass_shut(av, ps, pi == (av->data.num_passes - 1));
+				fy += draw_pass_header(av, ps, shut, inner, fy, font_reg, font_bold, can_click) + 8.0f;
+				if(shut)
 				{
-					const float badge_w = badge_width(font_bold, "THE MOVIE");
-					const int fewer = av->data.original_frames - av->data.movie_frames;
-					char line[400];
-					if(has_old && (0 != fewer))
+					continue;
+				}
+
+				if(ps->summary[0])
+				{
+					const float sum_text_h = layout_wrapped_text(font_reg, ps->summary, inner.width - 20.0f, 13.0f, false, 0.0f, 0.0f, 0.0f, TUI_BRIGHT);
+					const float sbox_h = ((28.0f + sum_text_h + 10.0f) > 64.0f) ? (28.0f + sum_text_h + 10.0f) : 64.0f;
+					const Rectangle sbox = { inner.x, fy, inner.width, sbox_h };
+					if(((sbox.y + sbox.height) >= inner.y) && (sbox.y <= (inner.y + inner.height)))
 					{
-						snprintf(line, sizeof(line), "%d frames: %d %s than %.200s (%d).", av->data.movie_frames, (fewer > 0) ? fewer : -fewer,
-							(fewer > 0) ? "fewer" : "more", file_name(av->data.original), av->data.original_frames);
+						DrawRectangleRec(sbox, TUI_BG);
+						DrawRectangleLines((int)sbox.x, (int)sbox.y, (int)sbox.width, (int)sbox.height, TUI_BORDER);
+						DrawTextEx(font_bold, "SUMMARY", (Vector2){ sbox.x + 10.0f, sbox.y + 6.0f }, 12.0f, 0.0f, TUI_CYAN);
+						layout_wrapped_text(font_reg, ps->summary, sbox.width - 20.0f, 13.0f, true, sbox.x + 10.0f, sbox.y + 24.0f, sbox.y + sbox.height - 6.0f, TUI_BRIGHT);
 					}
-					else if(has_old)
+					fy += sbox_h + 10.0f;
+				}
+
+				if(ps->movie[0] && plat_file_exists(ps->movie))
+				{
+					const Rectangle mr = { inner.x, fy, inner.width, 100.0f };
+					const int asked = draw_movie_card(ps, mr, inner, font_reg, font_bold, can_click);
+					if(asked)
 					{
-						snprintf(line, sizeof(line), "%d frames, as many as %.200s.", av->data.movie_frames, file_name(av->data.original));
+						movie = ps;
+						how = asked;
 					}
-					else
+					fy += mr.height + 10.0f;
+				}
+
+				for(int i = 0; i < ps->count; ++i)
+				{
+					const finding_item_t *f = av->data.findings + ps->first + i;
+					bool asked = false;
+					fy += draw_finding_card(av, f, inner, fy, font_reg, font_bold, bg_input, &asked, &opened_popup_this_frame) + 10.0f;
+					if(asked)
 					{
-						snprintf(line, sizeof(line), "%d frames.", av->data.movie_frames);
-					}
-					DrawRectangleRec(mr, TUI_BG);
-					DrawRectangleLines((int)mr.x, (int)mr.y, (int)mr.width, (int)mr.height, TUI_GREEN);
-					DrawRectangle((int)mr.x, (int)mr.y, 4, (int)mr.height, TUI_GREEN);
-					tui_badge(mr.x + 12.0f, mr.y + 10.0f, "THE MOVIE", TUI_SEL_BG, TUI_GREEN, font_bold);
-					draw_text_ellipsized(font_bold, file_name(av->data.movie), mr.x + 20.0f + badge_w, mr.y + 11.0f, mr.width - 32.0f - badge_w, 14.5f, TUI_BRIGHT);
-					draw_text_ellipsized(font_reg, line, mr.x + 12.0f, mr.y + 38.0f, mr.width - 24.0f, 12.5f, TUI_TEAL);
-					if(tui_action((Rectangle){ mr.x + 12.0f, mr.y + 62.0f, 250.0f, 28.0f }, "PLAY", "Old against New", font_reg, font_bold, TUI_GREEN, has_old, can_click && has_old))
-					{
-						play_movie = 2;
-					}
-					if(tui_action((Rectangle){ mr.x + 272.0f, mr.y + 62.0f, 190.0f, 28.0f }, "PLAY", "On its own", font_reg, font_bold, TUI_CYAN, false, can_click))
-					{
-						play_movie = 1;
+						play = f;
 					}
 				}
-				fy += mr.height + 10.0f;
-			}
-
-			// Typed finding cards (dynamically sized so text never exits boxes)
-			int play_idx = -1;
-			for(int i = 0; i < av->data.num_findings; ++i)
-			{
-				const finding_item_t *f = av->data.findings + i;
-				Texture2D *thumb = get_thumb(av, f->screenshot);
-				const bool playable = (0 != f->fm2[0]) && plat_file_exists(f->fm2);
-				const char *flabel = finding_label(f->type);
-				const float badge_w = badge_width(font_bold, flabel);
-
-				const float thumb_w = thumb ? 128.0f : 0.0f;
-				const float thumb_h = thumb ? 120.0f : 0.0f;
-				const float text_w = inner.width - 24.0f - (thumb ? (thumb_w + 14.0f) : 0.0f);
-
-				const bool title_inline = (text_w - badge_w - 8.0f) >= 140.0f;
-				const float title_w = title_inline ? (text_w - badge_w - 8.0f) : text_w;
-				const float title_h = layout_wrapped_text(font_bold, f->title, title_w, 14.5f, false, 0.0f, 0.0f, 0.0f, TUI_BRIGHT);
-				const float hdr_h = title_inline ? ((title_h > 22.0f) ? title_h : 22.0f) : (26.0f + title_h);
-
-				char meta[160] = { 0 };
-				size_t mp_len = 0;
-				if(f->start_frame >= 0) mp_len += (size_t)snprintf(meta + mp_len, sizeof(meta) - mp_len, "start f%d  ", f->start_frame);
-				if(f->hit_frame >= 0) mp_len += (size_t)snprintf(meta + mp_len, sizeof(meta) - mp_len, "hit f%d  ", f->hit_frame);
-				if(f->frames_saved != 0) mp_len += (size_t)snprintf(meta + mp_len, sizeof(meta) - mp_len, "(%d frames saved)  ", f->frames_saved);
-				if(playable) snprintf(meta + mp_len, sizeof(meta) - mp_len, "%s", f->verified ? "[verified]" : "[unverified]");
-
-				const float meta_h = meta[0] ? (layout_wrapped_text(font_reg, meta, text_w, 12.5f, false, 0.0f, 0.0f, 0.0f, TUI_TEAL) + 4.0f) : 0.0f;
-				const float desc_h = layout_wrapped_text(font_reg, f->description, text_w, 13.0f, false, 0.0f, 0.0f, 0.0f, TUI_TEXT);
-
-				float card_h = 12.0f + hdr_h + 6.0f + meta_h + desc_h + (playable ? 44.0f : 12.0f);
-				const float min_h = thumb ? (thumb_h + 24.0f) : 92.0f;
-				if(card_h < min_h) card_h = min_h;
-
-				const Rectangle cr = { inner.x, fy, inner.width, card_h };
-
-				if(((cr.y + cr.height) >= inner.y) && (cr.y <= (inner.y + inner.height)))
-				{
-					const Color fc = finding_color(f->type);
-					DrawRectangleRec(cr, TUI_BG);
-					DrawRectangleLines((int)cr.x, (int)cr.y, (int)cr.width, (int)cr.height, fc);
-					DrawRectangle((int)cr.x, (int)cr.y, 4, (int)cr.height, fc);
-
-					float ty = cr.y + 10.0f;
-					tui_badge(cr.x + 12.0f, ty, flabel, TUI_SEL_BG, fc, font_bold);
-					if(title_inline)
-					{
-						layout_wrapped_text(font_bold, f->title, title_w, 14.5f, true, cr.x + 12.0f + badge_w + 8.0f, ty + 1.0f, cr.y + card_h - 8.0f, TUI_BRIGHT);
-					}
-					else
-					{
-						layout_wrapped_text(font_bold, f->title, text_w, 14.5f, true, cr.x + 12.0f, ty + 26.0f, cr.y + card_h - 8.0f, TUI_BRIGHT);
-					}
-					ty += hdr_h + 6.0f;
-
-					if(meta[0])
-					{
-						layout_wrapped_text(font_reg, meta, text_w, 12.5f, true, cr.x + 12.0f, ty, cr.y + card_h - 8.0f, TUI_TEAL);
-						ty += meta_h;
-					}
-
-					layout_wrapped_text(font_reg, f->description, text_w, 13.0f, true, cr.x + 12.0f, ty, cr.y + card_h - (playable ? 40.0f : 8.0f), TUI_TEXT);
-
-					if(thumb)
-					{
-						const Rectangle tbox = { cr.x + cr.width - thumb_w - 10.0f, cr.y + 12.0f, thumb_w, thumb_h };
-						if(draw_clickable_thumb(thumb, tbox, inner, bg_input && (0 == av->sb_drag_pane), fc, font_bold))
-						{
-							open_image_popup(av, f->screenshot, flabel, f->title, f->description, meta, fc);
-							opened_popup_this_frame = true;
-						}
-					}
-
-					if(playable)
-					{
-						char plabel[64];
-						if(f->start_frame >= 0) snprintf(plabel, sizeof(plabel), "Play from frame %d", f->start_frame);
-						else snprintf(plabel, sizeof(plabel), "Play Replay");
-						const Rectangle pbtn = { cr.x + 12.0f, cr.y + card_h - 36.0f, 224.0f, 28.0f };
-						const bool pbtn_visible = CheckCollisionPointRec(GetMousePosition(), inner);
-						if(tui_action(pbtn, "PLAY", plabel, font_reg, font_bold, TUI_GREEN, false, bg_input && pbtn_visible && (0 == av->sb_drag_pane)))
-						{
-							play_idx = i;
-						}
-					}
-				}
-				fy += card_h + 10.0f;
+				fy += 6.0f;
 			}
 			const float total_h = (fy + av->findings_scroll) - inner.y;
 			av->findings_max_scroll = (total_h > inner.height) ? (total_h - inner.height) : 0.0f;
@@ -1101,17 +1261,17 @@ void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_pat
 
 			draw_tui_scrollbar(av, 1, sb_track, total_h, inner.height, &av->findings_scroll, bg_input);
 
-			if(play_idx >= 0)
+			if(play)
 			{
-				open_finding_replay(av, av->data.findings + play_idx, rom_path, font_reg, font_bold);
+				open_finding_replay(av, play, rom_path, font_reg, font_bold);
 			}
-			else if(1 == play_movie)
+			else if(MOVIE_ALONE == how)
 			{
-				open_movie_replay(av, rom_path, font_reg, font_bold);
+				open_movie_replay(av, movie, rom_path, font_reg, font_bold);
 			}
-			else if(2 == play_movie)
+			else if(how)
 			{
-				open_movie_diff(av, rom_path);
+				open_movie_diff(av, movie, rom_path, MOVIE_BOTH == how);
 			}
 		}
 	}
@@ -1204,9 +1364,10 @@ void activity_view_draw(activity_view_t *av, Rectangle rect, const char *rom_pat
 			{ "PgUp/PgDn", "Scroll" },
 			{ "Tab", "Switch Pane" },
 			{ "Click Image", "Enlarge" },
+			{ "Click Pass", "Fold" },
 			{ "O", "Open Findings Dir" }
 		};
-		tui_footer(hints, 4, font_reg, font_bold);
+		tui_footer(hints, 5, font_reg, font_bold);
 	}
 	else
 	{

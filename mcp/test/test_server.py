@@ -153,7 +153,7 @@ def test_protocol(data):
 
     tools = c.rpc("tools/list")["result"]["tools"]
     names = [t["name"] for t in tools]
-    check(len(names) == len(set(names)) == 60, "60 tools, got %d" % len(names))
+    check(len(names) == len(set(names)) == 61, "61 tools, got %d" % len(names))
     for want in ("load", "seek", "step", "run_until", "read_ram", "watch_add", "branch_set_input", "branch_splice", "export_fm2", "series",
                  "search_estimate", "search_start", "search_status", "search_cancel", "search_results", "screenshot", "label_set", "note_add"):
         check(want in names, "tool %s is missing" % want)
@@ -724,32 +724,54 @@ def test_stats(data):
         sf = json.load(f)
     check(sf["search_frames"] == glitch["search"] and sf["searches"] == 3 and sf["rom"] == ROM and len(sf["history"]) >= 2, "live stats json updated: %s" % sf)
 
-    # Progress & one-shot final findings reporting
+    # Progress, and findings as they are proven: in passes
     p_reply = c.call("report_progress", kind="searching", message="Searching 1-1 jump window", frame=330)
     check("screenshot saved" in p_reply, "report_progress captures screenshot: %s" % p_reply)
     with open(os.path.join(data, "studio-activity.json")) as f:
         af = json.load(f)
     check(len(af["items"]) == 1 and af["items"][0]["kind"] == "searching" and os.path.exists(af["items"][0]["screenshot"]), "studio-activity.json + PNG created")
-    check("requires a non-negative integer start_frame" in c.err("report_findings", summary="bad", findings=[{"type": "input_sequence", "title": "x", "description": "y", "branch": 0}]),
+    check("requires a non-negative integer start_frame" in c.err("report_finding", type="input_sequence", title="x", description="y", branch=0),
           "input_sequence validates start_frame")
-    found = [
-        {"type": "input_sequence", "title": "Test jump", "description": "Clears obstacle early", "branch": 0, "start_frame": 300, "hit_frame": 330, "verified": True},
-        {"type": "dead_end", "title": "Ceiling zip", "description": "Collision check prevents entry"},
-        {"type": "improvement", "title": "Earlier jump", "description": "Two frames", "branch": 0, "start_frame": 300, "frames_saved": 2},
-    ]
-    # A movie that was improved is reported whole.
-    check("movie_branch" in c.err("report_findings", summary="Faster.", findings=found), "an improved movie has to come with its findings")
-    check("movie_branch must be integer" in c.err("report_findings", summary="Faster.", findings=found, movie_branch="0")
-          and "number of a branch" in c.err("report_findings", summary="Faster.", findings=found, movie_branch=-1), "as the number of a branch")
-    f_reply = c.call("report_findings", summary="Found a clip and ruled out a skip.", findings=found, movie_branch=0)
-    check("3 items" in f_reply and "happylee-smbwarpless-improved.fm2" in f_reply, "report_findings recorded: %s" % f_reply)
+    check("requires branch" in c.err("report_finding", type="improvement", title="x", description="y", start_frame=300), "and wants its branch")
+    check("must be one of" in c.err("report_finding", type="rumour", title="x", description="y")
+          and "no argument 'verified'" in c.err("report_finding", type="glitch", title="x", description="y", verified=False), "a finding is of a type, and proven")
+    check("no pass to end" in c.err("end_pass", summary="Nothing."), "there is no pass before there is a finding")
+    f_reply = c.call("report_finding", type="input_sequence", title="Test jump", description="Clears obstacle early", branch=0, start_frame=300, hit_frame=330)
+    check("Finding 1 of pass 1" in f_reply and "first of a new pass" in f_reply, "the first finding begins a pass: %s" % f_reply)
     with open(os.path.join(data, "studio-findings.json")) as f:
         ff = json.load(f)
-    check(len(ff["findings"]) == 3 and ff["findings"][0]["start_frame"] == 300 and os.path.exists(ff["findings"][0]["fm2"]) and os.path.exists(ff["findings"][0]["screenshot"]),
-          "studio-findings.json + fm2 + png exported")
-    check(os.path.basename(ff["movie"]) == "happylee-smbwarpless-improved.fm2" and os.path.exists(ff["movie"]) and os.path.samefile(ff["original"], os.path.join(ROOT, MOVIE))
-          and ff["movie_frames"] == ff["original_frames"] > 60000, "the whole movie is one of the findings, with what it was made from: %s" % {k: ff[k] for k in ff if k != "findings"})
-    check("already been called" in c.err("report_findings", summary="again", findings=[]), "report_findings refuses second call")
+    one = ff["passes"][0]
+    check(len(ff["passes"]) == 1 and one["pass"] == 1 and one["started"] and not one["ended"] and not one["summary"] and not one["movie"]
+          and list(one)[-1] == "findings", "it is there at once, in a pass that goes on: %s" % one)
+    check(len(one["findings"]) == 1 and one["findings"][0]["start_frame"] == 300 and os.path.basename(one["findings"][0]["fm2"]) == "pass-1-finding-1.fm2"
+          and os.path.exists(one["findings"][0]["fm2"]) and os.path.exists(one["findings"][0]["screenshot"]), "with its fm2 and its png")
+    check("Finding 2 of pass 1" in c.call("report_finding", type="dead_end", title="Ceiling zip", description="Collision check prevents entry")
+          and "Finding 3 of pass 1" in c.call("report_finding", type="improvement", title="Earlier jump", description="Two frames", branch=0, start_frame=300, frames_saved=2),
+          "the ones after it are of the same pass")
+    # A movie that was improved is reported whole.
+    check("movie_branch" in c.err("end_pass", summary="Faster."), "an improved movie has to come with the end of its pass")
+    check("movie_branch must be integer" in c.err("end_pass", summary="Faster.", movie_branch="0")
+          and "number of a branch" in c.err("end_pass", summary="Faster.", movie_branch=-1), "as the number of a branch")
+    e_reply = c.call("end_pass", summary="Found a clip and ruled out a skip.", movie_branch=0)
+    check("Pass 1 ended with 3 findings" in e_reply and "happylee-smbwarpless-improved.fm2" in e_reply, "the pass is ended: %s" % e_reply)
+    with open(os.path.join(data, "studio-findings.json")) as f:
+        one = json.load(f)["passes"][0]
+    check(one["ended"] and one["summary"] == "Found a clip and ruled out a skip." and len(one["findings"]) == 3 and one["findings"][2]["frames_saved"] == 2,
+          "with its summary and its findings")
+    check(os.path.basename(one["movie"]) == "happylee-smbwarpless-improved.fm2" and os.path.exists(one["movie"]) and os.path.samefile(one["original"], os.path.join(ROOT, MOVIE))
+          and one["movie_frames"] == one["original_frames"] > 60000, "the whole movie is with the pass, with what it was made from: %s" % {k: one[k] for k in one if k != "findings"})
+    check("no pass to end" in c.err("end_pass", summary="again"), "a pass is ended once")
+
+    # What is found after that is another pass: the first one stays as it is, with its movie.
+    check("Finding 1 of pass 2" in c.call("report_finding", type="improvement", title="Later jump", description="One frame", branch=0, start_frame=310, frames_saved=1),
+          "a finding after the end begins the next pass")
+    check("Pass 2 ended with 1 finding," in c.call("end_pass", summary="One more frame.", movie_branch=0), "which is ended as the first was")
+    with open(os.path.join(data, "studio-findings.json")) as f:
+        both = json.load(f)["passes"]
+    check(len(both) == 2 and both[0] == one and both[1]["pass"] == 2 and both[1]["summary"] == "One more frame."
+          and os.path.basename(both[1]["findings"][0]["fm2"]) == "pass-2-finding-1.fm2" and os.path.exists(both[0]["findings"][0]["fm2"]), "both passes are kept")
+    check(os.path.basename(both[1]["movie"]) == "happylee-smbwarpless-improved-2.fm2" and os.path.exists(both[1]["movie"]) and os.path.exists(both[0]["movie"]),
+          "each with its own movie")
     c.close()
 
     s = server.Session()
@@ -797,16 +819,10 @@ def gone_within(pid, seconds):
 
 def test_studio_session(tmp):
     print("=== A studio session: closed, opened again, and cut off ===")
-    codex_id = "01a2860b-afac-7742-9296-e556008819b4"
     agy_id = "6f1c0a52-3d0e-4b7e-9a41-0c5b7d2e8f11"
-    turn = {"session_id": codex_id, "thread_id": codex_id, "turn_id": "t1", "codex_version": "0.177.1"}
-    check(server.agent_session_id({"callId": "c1", "x-codex-turn-metadata": turn}) == codex_id, "the id Codex sends with a tool call")
-    check(server.agent_session_id({"x-codex-turn-metadata": json.dumps(turn)}) == codex_id, "the same as text")
-    check(server.agent_session_id({"x-codex-turn-metadata": dict(turn, thread_id="01a2860b-ffff-7742-9296-e556008819b4", parent_thread_id=codex_id)}) is None,
-          "a sub-agent's thread is not the conversation")
-    check(server.agent_session_id({"x-codex-turn-metadata": {"session_id": codex_id}}) == codex_id, "the session id where there is no thread id")
+    agy_id2 = "01a2860b-afac-7742-9296-e556008819b4"
     check(server.agent_session_id({"antigravity.google/root_conversation_id": agy_id}) == agy_id, "the id Antigravity sends with a tool call")
-    check(all(server.agent_session_id(m) is None for m in (None, "x", {}, {"progressToken": 1}, {"x-codex-turn-metadata": "{not json"}, {"x-codex-turn-metadata": 7},
+    check(all(server.agent_session_id(m) is None for m in (None, "x", {}, {"progressToken": 1},
                                                          {"antigravity.google/root_conversation_id": "a b"}, {"antigravity.google/root_conversation_id": "-rf"},
                                                          {"antigravity.google/root_conversation_id": "x" * 200})), "no id, and nothing that is not one")
 
@@ -824,9 +840,9 @@ def test_studio_session(tmp):
         return int(re.search(r"inside (\d+) tool calls", rows["Here"]).group(1))
 
     c = Client(data, env)
-    text = with_meta(c, {"callId": "c1", "x-codex-turn-metadata": turn}, "status")
+    text = with_meta(c, {"antigravity.google/root_conversation_id": agy_id2}, "status")
     check("No ROM loaded" in text and "Note:" not in text, "a new session has nothing to load again: %s" % text)
-    check(read_json(sd, "studio-agent.json")["session_id"] == codex_id, "the agent's id for the conversation is written down")
+    check(read_json(sd, "studio-agent.json")["session_id"] == agy_id2, "the agent's id for the conversation is written down")
     c.call("load", rom=ROM, fm2=MOVIE)
     check(read_json(sd, "studio-mcp-state.json") == {"rom": ROM, "fm2": MOVIE, "threads": None}, "what was loaded is written down")
     c.call("seek", frame=330)
@@ -871,19 +887,35 @@ def test_studio_session(tmp):
     check([e["message"] for e in read_json(sd, "logs", "activity.json")["items"]] == ["first", "second"], "with what was there before")
     after = stat_rows(c.call("stats"))
     check(after["session"] >= before["session"] >= 330 and tool_calls(after) > tool_calls(before), "the count goes on: %s after %s" % (after, before))
-    check("1 item" in c.call("report_findings", summary="Nothing there.", findings=[{"type": "dead_end", "title": "Wall", "description": "Solid."}], movie_branch=0), "findings")
+    check("Finding 1 of pass 1" in c.call("report_finding", type="dead_end", title="Wall", description="Solid."), "a finding")
     check(os.path.exists(os.path.join(sd, "findings", "findings.json")), "the findings are with the findings")
     with open(os.path.join(sd, "findings", "report.md")) as f:
         report = f.read()
-    check(os.path.exists(os.path.join(sd, "findings", "happylee-smbwarpless-improved.fm2")) and "## The movie" in report
-          and "`happylee-smbwarpless-improved.fm2`" in report and "--replay" in report and "--diff" in report, "the whole movie is with them, and the report says how to play it: %s" % report)
-    check("## Summary" in report and "Nothing there." in report and "### 1. [dead_end] Wall" in report and "**progress** (f" in report and "second" in report,
-          "the report has the findings, and the activity of both servers: %s" % report)
+    check("## Pass 1" in report and "Still going on" in report and "#### 1. [dead_end] Wall" in report and "### Summary" not in report,
+          "the report has the pass as far as it is: %s" % report)
     c.close()
 
+    # A pass that was going on goes on with the server after: its findings are in their file.
     c = Client(data, env)
-    text = c.err("report_findings", summary="again", findings=[])
-    check(text.startswith("Note:") and "already been called" in text, "findings reported before count after: %s" % text[:200])
+    text = c.call("report_finding", type="mechanic", title="Frame rule", description="Every 21 frames.")
+    check(text.startswith("Note:") and "Finding 2 of pass 1" in text, "the pass of the server before goes on: %s" % text[:200])
+    check("Pass 1 ended with 2 findings" in c.call("end_pass", summary="Nothing there.", movie_branch=0), "and is ended by this one")
+    with open(os.path.join(sd, "findings", "report.md")) as f:
+        report = f.read()
+    check(os.path.exists(os.path.join(sd, "findings", "happylee-smbwarpless-improved.fm2")) and "### The movie" in report
+          and "`happylee-smbwarpless-improved.fm2`" in report and "--replay" in report and "--diff" in report, "the whole movie is with it, and the report says how to play it: %s" % report)
+    check("### Summary" in report and "Nothing there." in report and "#### 2. [mechanic] Frame rule" in report and "**progress** (f" in report and "second" in report,
+          "the report has the findings, and the activity of both servers: %s" % report)
+
+    # Findings of before there were passes are the first pass, ended: what comes after is the second.
+    old = {"time": "2026-12-17 19:05:00", "rom": ROM, "rom_path": os.path.join(ROOT, ROM), "movie": "", "movie_frames": 0, "original": "", "original_frames": 0,
+           "summary": "As it was.", "findings": [{"id": 1, "type": "glitch", "title": "Old", "description": "From before.", "fm2": "", "screenshot": ""}]}
+    with open(os.path.join(sd, "findings", "findings.json"), "w") as f:
+        json.dump(old, f)
+    check("Finding 1 of pass 2" in c.call("report_finding", type="dead_end", title="New", description="After."), "findings of before are a pass")
+    both = read_json(sd, "findings", "findings.json")["passes"]
+    check(len(both) == 2 and both[0]["pass"] == 1 and both[0]["ended"] == "2026-12-17 19:05:00" and both[0]["summary"] == "As it was."
+          and both[0]["findings"][0]["title"] == "Old" and not both[1]["ended"] and both[1]["findings"][0]["title"] == "New", "kept as they were: %s" % both)
     c.close()
 
     c = Client(data, env)
@@ -902,7 +934,7 @@ def test_studio_session(tmp):
     # Without a studio session a server starts from nothing and leaves nothing of this behind.
     plain = os.path.join(tmp, "dataplain")
     c = Client(plain)
-    with_meta(c, {"x-codex-turn-metadata": turn}, "load", rom=ROM)
+    with_meta(c, {"antigravity.google/root_conversation_id": agy_id2}, "load", rom=ROM)
     check("#1" in c.call("report_progress", kind="progress", message="one", screenshot=False), "activity without a session")
     c.close()
     c = Client(plain)

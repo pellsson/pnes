@@ -286,7 +286,6 @@ class Session:
         self.last_tool = ""
         self.history = []
         self.activity = []
-        self.findings_reported = False
         self.agent_session = None  # the agent CLI's id for its conversation, as last written to AGENT_FILE
         self.reload = None  # the arguments of the last load of the server before this one: see restore_session
 
@@ -2089,8 +2088,41 @@ def capture_png_to_file(dst_path, branch=None, frame=None, scale=2):
                 pass
 
 
+PASS_KEYS = (("pass", 0), ("started", ""), ("ended", ""), ("summary", ""), ("movie", ""), ("movie_frames", 0), ("original", ""), ("original_frames", 0))
+
+
+def read_passes():
+    """The findings as they are in FINDINGS_FILE: one pass after the other, each with its findings, the last one
+    still going on when it has no "ended". A file of before there were passes is one pass, and ended."""
+    found = read_json(FINDINGS_FILE)
+    passes = found.get("passes")
+    if not isinstance(passes, list):
+        if not isinstance(found.get("findings"), list):
+            return []
+        passes = [dict(found, started=found.get("time", ""), ended=found.get("time", ""))]
+    out = []
+    for ps in passes:
+        if isinstance(ps, dict):
+            # What is said of a pass comes before its findings: pnes-studio reads it so.
+            one = {key: ps.get(key) or default for key, default in PASS_KEYS}
+            one["pass"] = one["pass"] or len(out) + 1
+            one["findings"] = [f for f in ps.get("findings") or [] if isinstance(f, dict)]
+            out.append(one)
+    return out
+
+
+def write_passes(passes):
+    atomic_write_json(FINDINGS_FILE, {
+        "ts": time.time(),
+        "rom": os.path.basename(S.rom) if S.rom else str(read_json(FINDINGS_FILE).get("rom") or ""),
+        "rom_path": S.rom or str(read_json(FINDINGS_FILE).get("rom_path") or ""),
+        "passes": passes,
+    })
+    write_report()
+
+
 def write_report():
-    """The session as a text to read, with its findings: the findings once there are any, and what was posted to the
+    """The session as a text to read, with its findings: the passes once there are any, and what was posted to the
     Activity tab. Written again whenever either changes, so that it is there however the session ends."""
     if not SESSION_DIR:
         return
@@ -2098,35 +2130,37 @@ def write_report():
     def rel(path):  # from where the report is
         return os.path.relpath(path, FINDINGS_DIR).replace("\\", "/") if path and os.path.exists(path) else ""
 
-    found = read_json(FINDINGS_FILE)
-    rom = os.path.basename(S.rom) if S.rom else str(found.get("rom") or "")
+    passes = read_passes()
+    rom = os.path.basename(S.rom) if S.rom else str(read_json(FINDINGS_FILE).get("rom") or "")
     lines = ["# %s: %s" % (os.path.basename(os.path.abspath(SESSION_DIR)), rom or "NES ROM"), ""]
-    if found:
-        items = [f for f in found.get("findings") or [] if isinstance(f, dict)]
-        lines += ["Completed %s." % found.get("time", ""), "", "## Summary", "", str(found.get("summary", "")), ""]
-        if rel(found.get("movie")):
+    for ps in passes:
+        items = [f for f in ps["findings"] if isinstance(f, dict)]
+        lines += ["## Pass %s" % ps["pass"], "", "Ended %s." % ps["ended"] if ps["ended"] else "Still going on: begun %s." % ps["started"], ""]
+        if ps["summary"]:
+            lines += ["### Summary", "", str(ps["summary"]), ""]
+        if rel(ps["movie"]):
             # The whole movie: what to play, and against what.
-            lines += ["## The movie", "", "- **Movie:** `%s` (%s frames)" % (rel(found["movie"]), found.get("movie_frames", "?"))]
-            if found.get("original"):
-                lines += ["- **Made from:** `%s` (%s frames)" % (found["original"], found.get("original_frames", "?")),
-                          "- **One against the other:** `pnes \"%s\" --replay \"%s\" --replay \"%s\" --diff`" % (
-                              found.get("rom_path") or rom, found["original"], found["movie"])]
+            lines += ["### The movie", "", "- **Movie:** `%s` (%s frames)" % (rel(ps["movie"]), ps["movie_frames"])]
+            if ps["original"]:
+                lines += ["- **Made from:** `%s` (%s frames)" % (ps["original"], ps["original_frames"]),
+                          "- **One beside the other:** `pnes \"%s\" --replay \"%s\" --replay \"%s\"`" % (
+                              read_json(FINDINGS_FILE).get("rom_path") or rom, ps["original"], ps["movie"]),
+                          "- **Where they differ:** the same with `--diff`"]
             lines.append("")
         if items:
-            lines += ["## Findings (%d)" % len(items), ""]
+            lines += ["### Findings (%d)" % len(items), ""]
         for i, f in enumerate(items):
-            lines += ["### %d. [%s] %s" % (i + 1, f.get("type", ""), f.get("title", "")), ""]
+            lines += ["#### %d. [%s] %s" % (i + 1, f.get("type", ""), f.get("title", "")), ""]
             for label, key in (("Start frame", "start_frame"), ("Hit frame", "hit_frame")):
                 if isinstance(f.get(key), int) and f[key] >= 0:
                     lines.append("- **%s:** %d" % (label, f[key]))
             if f.get("frames_saved"):
                 lines.append("- **Frames saved:** %s" % f["frames_saved"])
-            lines.append("- **Interpreter verified:** %s" % ("yes" if f.get("verified", True) else "no"))
             for label, key in (("Movie", "fm2"), ("Screenshot", "screenshot")):
                 if rel(f.get(key)):
                     lines.append("- **%s:** `%s`" % (label, rel(f[key])))
             lines += ["", str(f.get("description", "")), ""]
-    else:
+    if not passes:
         lines += ["No findings reported yet: this is the activity so far.", ""]
     if S.activity:
         lines += ["## Activity (%d)" % len(S.activity), ""]
@@ -2178,106 +2212,100 @@ def t_report_progress(a):
     return "Progress logged (#%d%s)." % (idx, ", screenshot saved" if shot_path else "")
 
 
-def t_report_findings(a):
-    if S.findings_reported:
-        raise ToolError("report_findings has already been called for this run. Only call it once at the very end.")
+def t_report_finding(a):
+    ftype = a["type"]
+    if ftype not in FINDING_TYPES:
+        raise ToolError("type must be one of: %s" % ", ".join(FINDING_TYPES))
+    title = a["title"].strip()
+    if not title:
+        raise ToolError("a finding needs a title")
+    branch = a.get("branch")
+    start_frame = a.get("start_frame")
+    hit_frame = a.get("hit_frame")
+    if ftype in ("input_sequence", "improvement"):
+        if start_frame is None or start_frame < 0:
+            raise ToolError("%s requires a non-negative integer start_frame" % ftype)
+        if S.rom and (branch is None or branch < 0):
+            raise ToolError("%s requires branch (so the replay can be exported for playback)" % ftype)
+
+    # The pass that goes on, or the one this finding begins.
+    passes = read_passes()
+    if not passes or passes[-1]["ended"]:
+        passes.append(dict(PASS_KEYS, findings=[]))
+        passes[-1].update({"pass": passes[-2]["pass"] + 1 if len(passes) > 1 else 1, "started": time.strftime("%Y-%m-%d %H:%M:%S")})
+    cur = passes[-1]
+    n = len(cur["findings"]) + 1
+
+    fm2_path = ""
+    shot_path = ""
+    if S.rom and branch is not None:
+        saved_status = None
+        if S.engine.proc and S.engine.proc.poll() is None:
+            try:
+                saved_status = S.engine.call("status")
+            except ToolError:
+                saved_status = None
+        try:
+            os.makedirs(FINDINGS_DIR, exist_ok=True)
+            fm2_path = os.path.join(FINDINGS_DIR, "pass-%d-finding-%d.fm2" % (cur["pass"], n))
+            length = S.engine.call("export", b=branch, path=fm2_path)["length"]
+            snap_frame = hit_frame if hit_frame is not None else (start_frame if start_frame is not None else max(0, length - 1))
+            shot_path = capture_png_to_file(os.path.join(FINDINGS_DIR, "pass-%d-finding-%d.png" % (cur["pass"], n)), branch=branch, frame=snap_frame, scale=2)
+        finally:
+            if saved_status and saved_status.get("loaded"):
+                try:
+                    S.engine.call("branch_select", b=saved_status["branch"], frame=saved_status["frame"])
+                except ToolError:
+                    pass
+
+    cur["findings"].append({
+        "id": n,
+        "type": ftype,
+        "title": title,
+        "description": a["description"].strip(),
+        "start_frame": start_frame if start_frame is not None else -1,
+        "hit_frame": hit_frame if hit_frame is not None else -1,
+        "frames_saved": a.get("frames_saved") or 0,
+        "verified": True,
+        "fm2": fm2_path,
+        "screenshot": shot_path,
+    })
+    write_passes(passes)
+    return "Finding %d of pass %d recorded%s. The user sees it in the Activity tab now%s." % (
+        n, cur["pass"], " (the first of a new pass)" if 1 == n else "", ", and can play it back" if fm2_path else "")
+
+
+def t_end_pass(a):
     summary = a["summary"].strip()
     if not summary:
         raise ToolError("summary is required")
-    raw_items = a["findings"]
-    if not isinstance(raw_items, list):
-        raise ToolError("findings must be a list")
     # A movie that was made better is a finding as a whole: what the user asked for is the movie.
     movie_branch = a.get("movie_branch")
     if movie_branch is not None and movie_branch < 0:
         raise ToolError("movie_branch is the number of a branch")
-    if movie_branch is None and S.movie and any(isinstance(r, dict) and r.get("type") == "improvement" for r in raw_items):
-        raise ToolError("the movie that was loaded was improved, so the whole improved movie belongs in the findings: give movie_branch, "
+    passes = read_passes()
+    if not passes or passes[-1]["ended"]:
+        raise ToolError("there is no pass to end: nothing was reported since the last one was ended. What was tried and ruled out is a "
+                        "finding as well (dead_end): report it with report_finding, then end the pass")
+    cur = passes[-1]
+    if movie_branch is None and S.movie and any(f.get("type") == "improvement" for f in cur["findings"]):
+        raise ToolError("the movie that was loaded was improved, so the whole improved movie belongs with the pass: give movie_branch, "
                         "the branch that has all of it, from its first frame to its last, with every improvement in it")
 
-    saved_status = None
-    if S.rom and S.engine.proc and S.engine.proc.poll() is None:
-        try:
-            saved_status = S.engine.call("status")
-        except ToolError:
-            saved_status = None
-
-    items = []
-    movie_path = ""
-    movie_frames = 0
-    try:
-        if movie_branch is not None and S.rom:
-            os.makedirs(FINDINGS_DIR, exist_ok=True)
-            stem = os.path.splitext(os.path.basename(S.movie or S.rom))[0]
-            movie_path = os.path.join(FINDINGS_DIR, "%s-improved.fm2" % stem if S.movie else "%s-movie.fm2" % stem)
-            movie_frames = S.engine.call("export", b=movie_branch, path=movie_path)["length"]
-        for i, raw in enumerate(raw_items):
-            if not isinstance(raw, dict):
-                raise ToolError("finding #%d must be an object" % (i + 1))
-            ftype = raw.get("type", "")
-            if ftype not in FINDING_TYPES:
-                raise ToolError("finding #%d type must be one of: %s" % (i + 1, ", ".join(FINDING_TYPES)))
-            title = str(raw.get("title", "")).strip()
-            desc = str(raw.get("description", "")).strip()
-            if not title:
-                raise ToolError("finding #%d needs a title" % (i + 1))
-            branch = raw.get("branch")
-            start_frame = raw.get("start_frame")
-            hit_frame = raw.get("hit_frame")
-            frames_saved = raw.get("frames_saved")
-            verified = bool(raw.get("verified", True))
-
-            if ftype in ("input_sequence", "improvement"):
-                if start_frame is None or not isinstance(start_frame, int) or isinstance(start_frame, bool) or start_frame < 0:
-                    raise ToolError("finding #%d (%s) requires a non-negative integer start_frame" % (i + 1, ftype))
-                if S.rom and (branch is None or not isinstance(branch, int) or isinstance(branch, bool) or branch < 0):
-                    raise ToolError("finding #%d (%s) requires branch (so the replay can be exported for playback)" % (i + 1, ftype))
-
-            fm2_path = ""
-            shot_path = ""
-            if S.rom and branch is not None and isinstance(branch, int) and not isinstance(branch, bool):
-                os.makedirs(FINDINGS_DIR, exist_ok=True)
-                fm2_dst = os.path.join(FINDINGS_DIR, "finding-%d.fm2" % (i + 1))
-                r_exp = S.engine.call("export", b=branch, path=fm2_dst)
-                fm2_path = fm2_dst
-                snap_frame = hit_frame if isinstance(hit_frame, int) else (start_frame if isinstance(start_frame, int) else max(0, r_exp["length"] - 1))
-                shot_path = capture_png_to_file(os.path.join(FINDINGS_DIR, "finding-%d.png" % (i + 1)), branch=branch, frame=snap_frame, scale=2)
-
-            items.append({
-                "id": i + 1,
-                "type": ftype,
-                "title": title,
-                "description": desc,
-                "start_frame": int(start_frame) if isinstance(start_frame, int) and not isinstance(start_frame, bool) else -1,
-                "hit_frame": int(hit_frame) if isinstance(hit_frame, int) and not isinstance(hit_frame, bool) else -1,
-                "frames_saved": int(frames_saved) if isinstance(frames_saved, int) and not isinstance(frames_saved, bool) else 0,
-                "verified": verified,
-                "fm2": fm2_path,
-                "screenshot": shot_path,
-            })
-    finally:
-        if saved_status and saved_status.get("loaded"):
-            try:
-                S.engine.call("branch_select", b=saved_status["branch"], frame=saved_status["frame"])
-            except ToolError:
-                pass
-
-    S.findings_reported = True
-    atomic_write_json(FINDINGS_FILE, {
-        "ts": time.time(),
-        "time": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "rom": os.path.basename(S.rom) if S.rom else "",
-        "rom_path": S.rom or "",
-        "movie": movie_path,
-        "movie_frames": movie_frames,
-        "original": (S.movie or "") if movie_path else "",
-        "original_frames": S.movie_frames if movie_path else 0,
-        "summary": summary,
-        "findings": items,
-    })
-    write_report()
-    return "Final findings recorded (%d item%s)%s. The user can review and play them back in the Activity tab; they are kept with the session." % (
-        len(items), "" if len(items) == 1 else "s", ", with the whole movie as %s" % os.path.basename(movie_path) if movie_path else "")
+    if movie_branch is not None and S.rom:
+        os.makedirs(FINDINGS_DIR, exist_ok=True)
+        # The movie of every pass is kept: the first has the name alone, the ones after it their number as well.
+        stem = os.path.splitext(os.path.basename(S.movie or S.rom))[0] + ("-improved" if S.movie else "-movie")
+        cur["movie"] = os.path.join(FINDINGS_DIR, "%s%s.fm2" % (stem, "-%d" % cur["pass"] if cur["pass"] > 1 else ""))
+        cur["movie_frames"] = S.engine.call("export", b=movie_branch, path=cur["movie"])["length"]
+        cur["original"] = S.movie or ""
+        cur["original_frames"] = S.movie_frames if S.movie else 0
+    cur["summary"] = summary
+    cur["ended"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    write_passes(passes)
+    count = len(cur["findings"])
+    return "Pass %d ended with %d finding%s%s. They are kept with the session. If the user asks for more, the next finding begins pass %d." % (
+        cur["pass"], count, "" if 1 == count else "s", ", and the whole movie as %s" % os.path.basename(cur["movie"]) if cur["movie"] else "", cur["pass"] + 1)
 
 
 EXPR_HELP = ("Expressions: ram[addr] ram16[addr] (addr may be computed), prev(...) = the same against the reference state, "
@@ -2516,12 +2544,24 @@ TOOLS = [
       "branch": INT("Optional branch to capture the screenshot from (default: selected)"),
       "frame": INT("Optional frame to capture the screenshot at (default: current)"),
       "screenshot": BOOL("Capture and attach a NES screenshot (default: true when a ROM is loaded)")}, ["kind", "message"], t_report_progress),
-    ("report_findings", "Submit the final structured findings at the VERY END of the run. MUST ONLY BE CALLED ONCE, AT THE VERY END. Automatically exports replay movies and preview screenshots for playable findings so the user can watch them back and save the full result bundle.",
-     {"summary": STR("Concise plain-English summary of what was accomplished/found (no internal branch IDs or tool names)"),
+    ("report_finding", "Post ONE finding, the moment it is proven: do not keep findings for the end. Proven means confirmed on the exact interpreter "
+                       "(an input sequence, an improvement, a glitch that reproduces), established from the game's own code and RAM (a mechanic), or "
+                       "tested thoroughly and ruled out (a dead end). Its replay movie and a screenshot are exported at once, so the user can play it "
+                       "back in the Activity tab while you go on. Findings are grouped into passes: one reported after a pass was ended begins the next.",
+     {"type": STR("One of: input_sequence, improvement, glitch, mechanic, dead_end"),
+      "title": STR("A few plain-English words (no internal branch IDs or tool names)"),
+      "description": STR("What it is and why it matters, in plain English"),
+      "branch": INT("The branch that has it, so that its replay can be exported. Required for input_sequence and improvement"),
+      "start_frame": INT("The frame to play it back from. Required for input_sequence and improvement"),
+      "hit_frame": INT("The frame it happens at"),
+      "frames_saved": INT("For an improvement: the frames it saves")}, ["type", "title", "description"], t_report_finding),
+    ("end_pass", "End the pass: call it when what the user asked for is done, after its last finding was reported. It gives the pass its summary "
+                 "and, when the movie that was loaded was improved, the whole improved movie. What the user asks for after that is a new pass, "
+                 "which begins by itself with its first finding and is ended the same way.",
+     {"summary": STR("Concise plain-English summary of what the pass accomplished and found (no internal branch IDs or tool names)"),
       "movie_branch": INT("The branch that has the whole movie as it now is, first frame to last, with every improvement in it. Required when the movie that was "
-                          "loaded was improved: it is written to the findings as a movie of its own, which the user plays against the original"),
-      "findings": {"type": "array", "description": "List of typed findings. Each: {type: 'input_sequence'|'improvement'|'glitch'|'mechanic'|'dead_end', title, description, branch (required for input_sequence/improvement), start_frame (required for input_sequence/improvement), hit_frame, frames_saved, verified}",
-                   "items": {"type": "object"}}}, ["summary", "findings"], t_report_findings),
+                          "loaded was improved in this pass: it is kept as a movie of its own, which the user plays against the original")},
+     ["summary"], t_end_pass),
 ]
 HANDLERS = {name: fn for name, _, _, _, fn in TOOLS}
 # Tools that leave everything as it was: the session where it is, nothing written. A client can run these unasked.
@@ -2555,16 +2595,6 @@ def agent_session_id(meta):
     if not isinstance(meta, dict):
         return None
     found = meta.get("antigravity.google/root_conversation_id")  # Antigravity
-    if not found:
-        turn = meta.get("x-codex-turn-metadata")  # Codex: an object, or the text of one as its HTTP header has it
-        if isinstance(turn, str):
-            try:
-                turn = json.loads(turn)
-            except ValueError:
-                turn = None
-        # A sub-agent's thread is not the conversation: the one that started it is.
-        if isinstance(turn, dict) and not turn.get("parent_thread_id"):
-            found = turn.get("thread_id") or turn.get("session_id")
     if isinstance(found, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", found):
         return found
     return None
@@ -2587,15 +2617,15 @@ def read_json(path):
 
 
 def restore_session():
-    """Carries on from the server that had this studio session before: its activity log, whether it reported
-    findings, its count of what was emulated, and the ROM it had loaded (see reload_rom). The engine's own state,
-    branches and watches and search results, went with that engine."""
+    """Carries on from the server that had this studio session before: its activity log, its count of what was
+    emulated, and the ROM it had loaded (see reload_rom). The findings are read from their file whenever they are
+    added to, so a pass that was going on goes on. The engine's own state, branches and watches and search results,
+    went with that engine."""
     if not SESSION_DIR:
         return
     items = read_json(ACTIVITY_FILE).get("items")
     if isinstance(items, list):
         S.activity = [e for e in items if isinstance(e, dict) and isinstance(e.get("id"), int)][-200:]
-    S.findings_reported = os.path.exists(FINDINGS_FILE)
 
     old = read_json(STATS_FILE)
     if old:

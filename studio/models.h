@@ -43,7 +43,7 @@ model_catalog_t;
 void models_init(model_catalog_t *cat);
 void models_shutdown(model_catalog_t *cat);
 
-// Begin populating `cat` for the given agent (instant for claude/codex, async for agy).
+// Begin populating `cat` for the given agent (instant for claude, async for agy).
 void models_begin_load(model_catalog_t *cat, const agent_info_t *agent, const char *cwd);
 
 // Poll async model fetch; returns true on the frame loading completes.
@@ -52,7 +52,6 @@ bool models_poll_load(model_catalog_t *cat);
 // Direct parsers (also used by unit tests).
 void models_load_claude(model_catalog_t *cat);
 void models_parse_agy_output(model_catalog_t *cat, const char *raw_output);
-void models_parse_codex_json(model_catalog_t *cat, const char *json);
 
 // Find matching (model_idx, effort_idx) for saved config values, or best default (index 0, highest effort).
 void models_find_selection(const model_catalog_t *cat, const char *saved_model, const char *saved_effort, int *out_model_idx, int *out_effort_idx);

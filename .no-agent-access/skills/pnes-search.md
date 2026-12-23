@@ -12,7 +12,7 @@ also come later, or be in the bookmark notes.
 
 ## 0. Know the game
 
-Read `{{shared:know-the-game.md}}` and do what it says before anything else that
+Read `{{shared:shared-instruction.md}}` and do what it says before anything else that
 is not opening the window: the user can play while the game is being mapped.
 
 ## 1. Get the bookmarks
@@ -61,10 +61,10 @@ beam and glitch results to a branch and check the condition with `series`).
 
 1. Add a `note_add` line per bookmark for finds and for dead ends so future sessions
    remember what was tried.
-2. Call `report_findings(summary, findings)` **once, at the very end** (`know-the-game.md`,
-   section 7). Include every confirmed result as an `"input_sequence"` (or `"glitch"`) with
-   its `branch`, `start_frame`, and `hit_frame`, plus `"mechanic"` or `"dead_end"` entries
-   for anything ruled out.
+2. Every confirmed result is posted with `report_finding` the moment it is confirmed
+   (`shared-instruction.md`, section 7): an `"input_sequence"` (or `"glitch"`) with its
+   `branch`, `start_frame`, and `hit_frame`, and a `"mechanic"` or `"dead_end"` for anything
+   established or ruled out. Post what is still missing, then call `end_pass(summary)`.
 3. Give a concise plain-English summary in chat (one short row per bookmark by its title,
    what was tried, and whether a solution was found). Do not mention internal branch numbers,
    raw MCP tool names, or print a stats table — the user can replay any find from the

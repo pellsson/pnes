@@ -37,6 +37,12 @@ typedef struct activity_view
 	// its path is what there is.
 	bool dir_shown;
 
+	// The passes that were folded or unfolded by hand, by their ids. One that was not is open when it is the
+	// newest, and folded when it is not.
+	int fold_ids[ACTIVITY_MAX_PASSES];
+	bool fold_shut[ACTIVITY_MAX_PASSES];
+	int num_folds;
+
 	// Centered image lightbox popup
 	bool img_popup_open;
 	char img_popup_path[1024];
@@ -55,17 +61,22 @@ typedef struct activity_view
 	int replay_hit_frame;
 	char replay_err[256];
 
-	// The movie the run made against the one it was made from, as pnes --diff plays them: over the tab, once
-	// both were gone through to where they differ. That takes a while, and is done on a thread.
+	// The movie a pass made beside the one it was made from, over the tab: at the places they differ, as
+	// pnes --diff plays them, or both whole, from the first frame. For their differences both are gone through
+	// first. That takes a while, and is done on a thread: what it makes may no longer be what is asked for.
 	bool diff_open;
+	bool diff_whole;	// asked for: both whole, not where they differ
+	char diff_old[1024];
+	char diff_new[1024];
+	bool diff_made_whole;	// what the thread makes, or made
+	char diff_made_old[1024];
+	char diff_made_new[1024];
 	bool diff_ready;	// there is something to play
 	bool diff_ok;		// what the thread says of it: whether it went well, and whether the movies are the same
 	bool diff_same;
 	plat_task_t *diff_task;
 	emu_view_t diff_emu;
 	char diff_rom[1024];
-	char diff_old[1024];
-	char diff_new[1024];
 	char diff_err[256];
 }
 activity_view_t;

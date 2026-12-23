@@ -11,7 +11,7 @@ They come before the defaults below. Without a ROM or a movie, ask.
 
 ## 0. Know the game
 
-Read `{{shared:know-the-game.md}}` and do what it says before anything else. In
+Read `{{shared:shared-instruction.md}}` and do what it says before anything else. In
 addition, find the published best TAS of this game and category: what it does that this movie
 does not is the first list of candidates.
 
@@ -104,10 +104,12 @@ Everything found on the JIT is confirmed on the interpreter before it is believe
 ## 6. Report
 
 - Add `note_add` entries per finding and per dead end so the next run does not repeat them.
-- Call `report_findings(summary, findings)` **once, at the very end** (`know-the-game.md`,
-  section 7). Include the final improved run as an `"improvement"` finding (with its
-  `branch`, `start_frame`, `hit_frame`, and `frames_saved`), individual notable segment saves
-  as `"input_sequence"` entries, and any `"mechanic"` or `"dead_end"` entries.
+- Every finding is posted with `report_finding` the moment it is proven
+  (`shared-instruction.md`, section 7): a save that holds to the end of the movie as an
+  `"improvement"` (with its `branch`, `start_frame`, `hit_frame`, and `frames_saved`), a
+  notable segment save as an `"input_sequence"`, and any `"mechanic"` or `"dead_end"`. Post
+  what is still missing, then call `end_pass(summary, movie_branch)` with the branch that
+  has the whole improved movie.
 - Write a clear plain-English summary in chat:
   - The split table (old vs new, lower bound, slack left, total frames saved).
   - Per save: where it happens, how many frames it saves, and how it works.

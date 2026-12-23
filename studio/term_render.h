@@ -25,6 +25,9 @@ typedef struct term_renderer
 	u64 copied_until;
 	int repeat_key;
 	u64 repeat_next;
+	int last_cx;
+	int last_cy;
+	u64 cursor_active_ms;
 }
 term_renderer_t;
 
@@ -38,6 +41,6 @@ void term_renderer_grid_size(const term_renderer_t *tr, Rectangle rect, int *out
 void term_renderer_input(term_renderer_t *tr, term_state_t *t, term_write_fn write_fn, void *write_ctx, Rectangle rect, bool focused);
 
 // Draw the terminal inside `rect`.
-void term_renderer_draw(const term_renderer_t *tr, const term_state_t *t, Rectangle rect, bool focused, bool alive, int exit_code);
+void term_renderer_draw(term_renderer_t *tr, const term_state_t *t, Rectangle rect, bool focused, bool alive, int exit_code);
 
 #endif

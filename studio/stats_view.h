@@ -48,6 +48,9 @@ typedef struct stats_view
 	double active_since;
 	char last_tool[64];
 
+	// The frames that were emulated when the tab was last looked at: its badge says how many came since.
+	u64 seen_frames;
+
 	// Live in-progress delta from pnes-tas
 	bool live_active;
 	char live_kind[64];
@@ -68,6 +71,9 @@ void stats_view_poll(stats_view_t *sv);
 void stats_view_draw(const stats_view_t *sv, Rectangle rect, Font font_reg, Font font_bold);
 
 // Short badge text for top tab bar (e.g. "1.2M f" or "RUN")
+// What is there now has been seen.
+void stats_view_seen(stats_view_t *sv);
+// The frames emulated since it was last seen: nothing when there were none.
 void stats_view_badge(const stats_view_t *sv, char *out, size_t out_size, bool *is_running);
 
 #endif

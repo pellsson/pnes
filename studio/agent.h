@@ -10,7 +10,6 @@ typedef enum agent_kind
 {
 	AGENT_CLAUDE = 0,
 	AGENT_AGY,
-	AGENT_CODEX,
 	AGENT_COUNT
 }
 agent_kind_t;
@@ -26,10 +25,10 @@ studio_workflow_t;
 typedef struct agent_info
 {
 	agent_kind_t kind;
-	const char *id;				// "claude", "agy", "codex"
-	const char *display_name;	// "Claude Code", "Antigravity", "OpenAI Codex"
-	const char *short_name;		// "Claude", "Antigravity", "Codex"
-	const char *exe_name;		// "claude", "agy", "codex"
+	const char *id;				// "claude", "agy"
+	const char *display_name;	// "Claude Code", "Antigravity"
+	const char *short_name;		// "Claude", "Antigravity"
+	const char *exe_name;		// "claude", "agy"
 	const char *install_hint;
 	bool found;
 	char exe_path[512];

@@ -256,6 +256,16 @@ static void fmt_span(double sec, char *out, size_t cap)
 	}
 }
 
+static u64 frames_emulated(const stats_view_t *sv)
+{
+	return sv->search_frames + sv->session_frames + (sv->live_active ? sv->live_extra_frames : 0);
+}
+
+void stats_view_seen(stats_view_t *sv)
+{
+	sv->seen_frames = frames_emulated(sv);
+}
+
 void stats_view_badge(const stats_view_t *sv, char *out, size_t out_size, bool *is_running)
 {
 	const bool running = sv->live_active || (0 != sv->active_tool[0]);
@@ -263,16 +273,14 @@ void stats_view_badge(const stats_view_t *sv, char *out, size_t out_size, bool *
 	{
 		*is_running = running;
 	}
-	const u64 frames = sv->search_frames + sv->session_frames + (sv->live_active ? sv->live_extra_frames : 0);
-	if(frames > 0)
+	// Fewer than were seen: the count was started again, and all of it is new.
+	const u64 frames = frames_emulated(sv);
+	const u64 since = (frames < sv->seen_frames) ? frames : (frames - sv->seen_frames);
+	if(since > 0)
 	{
 		char compact[32];
-		fmt_compact(frames, compact, sizeof(compact));
+		fmt_compact(since, compact, sizeof(compact));
 		snprintf(out, out_size, "%s%s f", running ? "* " : "", compact);
-	}
-	else if(running)
-	{
-		snprintf(out, out_size, "LIVE");
 	}
 	else
 	{
@@ -391,20 +399,24 @@ void stats_view_draw(const stats_view_t *sv, Rectangle rect, Font font_reg, Font
 		fmt_commas((u64)nes_sec, sc, sizeof(sc));
 		snprintf(s2, sizeof(s2), "%s s real hardware", sc);
 	}
+	// The speed of the search that is running: none runs, none is had. Under it what they all came to.
+	{
+		const double now_fps = (sv->live_active && (sv->live_extra_seconds > 0.001)) ? ((double)sv->live_extra_frames / sv->live_extra_seconds) : 0.0;
+		char fc[32];
+		fmt_commas((u64)now_fps, fc, sizeof(fc));
+		snprintf(v3, sizeof(v3), "%s fps", fc);
+	}
 	if(search_sec > 0.001)
 	{
 		const double fps = (double)search_f / search_sec;
 		const double mult = (fps * (double)(sv->frame_clocks ? sv->frame_clocks : (341ULL * 4ULL * 262ULL))) / MASTER_HZ;
-		char fc[32];
-		fmt_commas((u64)fps, fc, sizeof(fc));
-		snprintf(v3, sizeof(v3), "%s fps/s", fc);
-		char mc[32];
+		char ac[32], mc[32];
+		fmt_compact((u64)fps, ac, sizeof(ac));
 		fmt_commas((u64)mult, mc, sizeof(mc));
-		snprintf(s3, sizeof(s3), "%sx real NES", mc);
+		snprintf(s3, sizeof(s3), "avg %s fps  |  %sx real NES", ac, mc);
 	}
 	else
 	{
-		snprintf(v3, sizeof(v3), "--");
 		snprintf(s3, sizeof(s3), "awaiting first search");
 	}
 	fmt_commas(searches, v4, sizeof(v4));

@@ -48,6 +48,13 @@ typedef struct term_state
 	int alt_cols, alt_rows;
 	bool alt_active;
 
+	// Synchronized output (?2026) snapshot held while the app is mid-redraw
+	term_cell_t *sync_cells;
+	int sync_cols, sync_rows;
+	int sync_cx, sync_cy;
+	bool sync_cursor_visible;
+	bool sync_active;
+
 	// Scrollback ring buffer (primary screen only)
 	term_cell_t **sb_lines;
 	int *sb_widths;
@@ -67,6 +74,9 @@ typedef struct term_state
 	term_saved_t saved_alt;
 
 	bool cursor_visible;
+	bool cursor_blink;
+	int cursor_shape;		// 0/5/6 bar, 1/2 block, 3/4 underline (DECSCUSR)
+	u32 last_cp;			// last printed graphic codepoint (for CSI b REP)
 	bool app_cursor_keys;	// DECCKM (?1)
 	bool bracketed_paste;	// ?2004
 	bool mouse_tracking;	// ?1000 / ?1002 / ?1003
@@ -79,9 +89,11 @@ typedef struct term_state
 	u32 utf8_cp;
 	int utf8_rem;
 	int csi_params[16];
+	bool csi_sub[16];		// true if param followed ':' (subparameter) instead of ';'
 	int csi_nparams;
 	int csi_cur;
 	bool csi_has_cur;
+	bool csi_cur_sub;
 	char csi_priv;
 	char csi_inter;
 	char osc_buf[512];
@@ -107,8 +119,14 @@ void term_scroll_view(term_state_t *t, int delta_lines);
 // Fetch row by virtual index (0..rows-1 = active screen, -1..-sb_count = scrollback).
 const term_cell_t *term_get_virt_row(const term_state_t *t, int virt_row, int *out_width);
 
-// Fetch row `vis_row` (0 = top of viewport .. rows-1 = bottom), accounting for scroll_offset.
+// Fetch row `vis_row` (0 = top of viewport .. rows-1 = bottom), accounting for scroll_offset and ?2026 sync.
 const term_cell_t *term_get_visible_row(const term_state_t *t, int vis_row, int *out_width);
+
+// Cursor position and visibility matching the currently displayed frame (live or ?2026 snapshot).
+void term_get_display_cursor(const term_state_t *t, int *out_cx, int *out_cy, bool *out_visible);
+
+// Cancel an active synchronized-output (?2026) frame (safety fallback on timeout).
+void term_end_sync(term_state_t *t);
 
 // Extract currently selected text into a newly malloc'd UTF-8 string (caller frees). Returns NULL if no selection.
 char *term_copy_selection(const term_state_t *t);

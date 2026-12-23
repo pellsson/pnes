@@ -116,14 +116,6 @@ void config_load(studio_config_t *cfg)
 		{
 			snprintf(cfg->agent_effort[1], sizeof(cfg->agent_effort[1]), "%s", val);
 		}
-		else if(0 == strcmp(line, "model_codex"))
-		{
-			snprintf(cfg->agent_model[2], sizeof(cfg->agent_model[2]), "%s", val);
-		}
-		else if(0 == strcmp(line, "effort_codex"))
-		{
-			snprintf(cfg->agent_effort[2], sizeof(cfg->agent_effort[2]), "%s", val);
-		}
 		else if(0 == strcmp(line, "keep_game_running"))
 		{
 			cfg->keep_game_running = (0 != atoi(val));
@@ -177,13 +169,10 @@ bool config_save(const studio_config_t *cfg)
 		"effort_claude=%s\n"
 		"model_agy=%s\n"
 		"effort_agy=%s\n"
-		"model_codex=%s\n"
-		"effort_codex=%s\n"
 		"keep_game_running=%d\n",
 		cfg->last_dir, cfg->default_agent,
 		cfg->agent_model[0], cfg->agent_effort[0],
 		cfg->agent_model[1], cfg->agent_effort[1],
-		cfg->agent_model[2], cfg->agent_effort[2],
 		cfg->keep_game_running ? 1 : 0);
 	bool ok = (n > 0) && (n < CAP);
 	for(int a = 0; ok && (a < EMU_ACTION_COUNT); ++a)

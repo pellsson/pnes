@@ -1,4 +1,4 @@
-# Know the game before searching it
+# Shared instructions
 
 Read by `/pnes-search` and `/pnes-improve-tas` before anything else. A search is only as good
 as the condition it is given, and the condition comes from knowing where the game keeps its
@@ -7,6 +7,18 @@ the game's glitches and TAS strategies matter as much as its addresses.
 
 Scale the effort to the task: enough to state the goal as an expression and to know which
 known tricks apply. Come back and go deeper when a search finds nothing.
+
+## 0. Check MCP access
+
+The `pnes-tas` MCP server exposes ~50 tools, so your client may lazy-load or defer them
+rather than declaring them as top-level tools. Follow the **pnes-tas MCP server** section in
+your project instructions (`AGENTS.md` or `CLAUDE.md`) to discover and invoke them.
+
+Before doing anything else, actually call
+`report_progress(kind="research", message="Checking for MCP access", screenshot=false)`
+through the `pnes-tas` MCP server. Only if the server is genuinely absent after checking
+lazy/deferred MCP tools—or if the call itself returns an error—stop immediately, report the
+exact error to the user, and do not attempt shell or script workarounds.
 
 ## 1. What is already known
 
@@ -82,12 +94,12 @@ Then size every search from that number, not from the tools' defaults:
   inputs. Set `width`, `max_emulated_frames`, `max_seconds`, `trials` and the segment sizes
   from the budget: a fast machine should search wider and deeper than the defaults, a slow
   one narrower.
-- Use reason for how long a search may take: there is no fixed limit. Ask what this search
-  can show and what it costs on this machine, and pick the depth and the combinations where
-  the two meet. A few minutes is fine as long as it makes sense for the question; so is a few
-  seconds. Several different formulations usually beat one enormous search, and cutting the
-  space with what is known about the game (fewer buttons, `max_presses`, `prune`, a better
-  `key`) buys more depth than time does.
+- Search deep rather than shallow: 30 to 60 seconds a search is the baseline. Less when a
+  few inputs over a few frames settle the question. More when an angle is promising and
+  needs the depth. A few seconds too many beats a short search that misses. Several
+  different formulations usually beat one enormous search, and cutting the space with what
+  is known about the game (fewer buttons, `max_presses`, `prune`, a better `key`) buys more
+  depth than time does.
 - Hours only when both hold: high confidence that the thing exists, and shallower searches
   that already came close to it. Tell the user the estimate before starting one. Never spend
   hours on a blind search.
@@ -101,7 +113,7 @@ So the next session starts at step 1 and stops there:
   its preconditions, the URLs worth reading again, and claims that turned out false.
 - The measured speed is not written down: it belongs to the machine, not to the game.
 
-## 7. Communicating progress and final findings
+## 7. Communicating progress and findings
 
 The user is watching in `pnes-studio` (which already displays live emulation statistics in
 its Stats tab — do **not** print a closing `stats` table in your reply).
@@ -127,10 +139,12 @@ its Stats tab — do **not** print a closing `stats` table in your reply).
   the Activity tab, post it there too. Keep `screenshot=true` (the default) whenever the
   current NES frame illustrates what you are working on, and pass `branch`/`frame` when
   pointing at a specific spot.
-- **Final findings (`report_findings`) — VERY IMPORTANT.** At the **very end** of the run,
-  once all searches and verification are complete, you MUST call `report_findings(summary, findings)`
-  **EXACTLY ONCE**. Never call `report_findings` mid-run and never call it more than once.
-  Include typed entries for everything discovered:
+- **Findings (`report_finding`) — VERY IMPORTANT.** Post every finding with
+  `report_finding(type, title, description, ...)` **the moment it is proven**, one call for
+  each. Never keep findings for the end: the user sees each one in the Activity tab at once,
+  and it is kept if the run is cut short. Only what is proven is a finding: confirmed on the
+  exact interpreter, established from the game's own code and RAM, or tested thoroughly and
+  ruled out. A lead is a `report_progress` update until then. The types:
   - `input_sequence`: any verified sequence of inputs that satisfies a search goal or clip
     (MUST include `branch`, `start_frame`, `hit_frame`, `title`, and a plain-English `description`
     so the user can play it back directly from `start_frame` in the Activity tab)
@@ -140,8 +154,14 @@ its Stats tab — do **not** print a closing `stats` table in your reply).
     `start_frame`, `hit_frame` when reproducible)
   - `mechanic`: an important game mechanic, frame rule, or RAM discovery worth keeping
   - `dead_end`: an idea thoroughly tested and ruled out
+- **The end of a pass (`end_pass`) — VERY IMPORTANT.** When what the user asked for is done
+  and its last finding is posted, you MUST call `end_pass(summary, movie_branch)`. It gives
+  the pass its summary and, when the movie that was loaded was improved, the whole improved
+  movie: `movie_branch` is the branch that has all of it, first frame to last. If the user
+  then asks for more, that is a new pass: post its findings as they are proven, and end it
+  the same way.
 
-After `report_findings` succeeds, give the user a short, clear plain-English closing reply
+After `end_pass` succeeds, give the user a short, clear plain-English closing reply
 pointing them to the Activity tab, where they can replay the finds. Everything is kept with
 the session: its directory has the findings, a report, the movies and the pictures.
 

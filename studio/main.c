@@ -24,7 +24,7 @@
 #include <time.h>
 
 // A resumed agent that ends with an error within this long, with nothing typed to it, had no conversation to
-// carry on: Claude Code says so within a second, Codex within two.
+// carry on: Claude Code says so within a second.
 #define RESUME_FAIL_MS	6000
 #define SESSION_NAME_MAX	60
 #define WS_NOTICE_MS	12000
@@ -146,6 +146,7 @@ typedef struct app_state
 	bool naming_session;
 	text_edit_t new_name;
 	bool resumed; // the agent was started to carry on its conversation, not on the session's prompt
+	bool chat_kept; // the agent that ended has a conversation to carry on
 	bool typed_to; // something was typed to the agent since it was started
 	u64 launch_ms;
 	char ws_notice[160];
@@ -529,6 +530,11 @@ static bool start_workspace(app_state_t *app, bool resume)
 		static const char idle[] = "{\"active\":false}";
 		plat_write_file_atomic(app->stats.live_path, idle, sizeof(idle) - 1);
 	}
+	// What is in a session when it is opened has been seen: its tabs say what comes after.
+	activity_view_poll(&app->activity);
+	stats_view_poll(&app->stats);
+	activity_data_seen(&app->activity.data);
+	stats_view_seen(&app->stats);
 
 	const agent_info_t *agent = &app->agents[app->selected_agent];
 	char resume_id[128] = { 0 };
@@ -651,6 +657,19 @@ static void goto_sessions(app_state_t *app)
 	refresh_sessions(app);
 	app->confirm_delete = false;
 	app->screen = SCREEN_SESSIONS;
+}
+
+// The agent ended, as it does when Ctrl+C is pressed once too often: it is started again in the session that
+// is open, to carry on the chat it had. One that had none starts on the session's prompt, and says so.
+static void resume_chat(app_state_t *app)
+{
+	if(start_workspace(app, true))
+	{
+		app->tab = TAB_RESEARCH;
+		return;
+	}
+	app->sess_open = false;
+	goto_sessions(app);
 }
 
 // Ends the agent, and with it everything it had running. The session stays as it is in its directory.
@@ -1308,13 +1327,12 @@ static void screen_agent(app_state_t *app)
 	}
 	else if(IsKeyPressed(KEY_ONE)) { app->agent_cursor = 0; select_agent_now(app, 0); return; }
 	else if(IsKeyPressed(KEY_TWO)) { app->agent_cursor = 1; select_agent_now(app, 1); return; }
-	else if(IsKeyPressed(KEY_THREE)) { app->agent_cursor = 2; select_agent_now(app, 2); return; }
 	else if(IsKeyPressed(KEY_R)) { agent_detect_all(app->agents); }
 	else if(IsKeyPressed(KEY_ENTER)) { select_agent_now(app, app->agent_cursor); return; }
 	else if(IsKeyPressed(KEY_ESCAPE)) { app->banner_err[0] = 0; goto_sessions(app); return; }
 
 	const float w = (float)GetScreenWidth() - 48.0f;
-	const Rectangle list_box = { 24.0f, y, w, 178.0f };
+	const Rectangle list_box = { 24.0f, y, w, 34.0f + ((float)AGENT_COUNT * 48.0f) };
 	tui_box(list_box, "SELECT CODING AGENT", "clean isolated launch (no global memory/config)", TUI_BORDER_HI, TUI_CYAN, TUI_PANEL, app->tr.font_bold);
 
 	const Vector2 mp = GetMousePosition();
@@ -1368,8 +1386,7 @@ static void screen_agent(app_state_t *app)
 
 	const char *base_dst = (AGENT_CLAUDE == cur->kind) ? "CLAUDE.md" : "AGENTS.md";
 	const char *skills_dst = (AGENT_CLAUDE == cur->kind) ? ".claude/skills/<skill>/SKILL.md" : ".agents/skills/<skill>/SKILL.md";
-	const char *mcp_dst = (AGENT_CLAUDE == cur->kind) ? ".mcp.json"
-		: ((AGENT_AGY == cur->kind) ? ".agents/plugins/pnes/{plugin.json, mcp_config.json}" : ".codex/config.toml (+ -c overrides)");
+	const char *mcp_dst = (AGENT_CLAUDE == cur->kind) ? ".mcp.json" : ".agents/plugins/pnes/{plugin.json, mcp_config.json}";
 
 	char l1[160], l2[160], l3[160];
 	snprintf(l1, sizeof(l1), "Base Instructions : .no-agent-access/BASE.md   ->  %s", base_dst);
@@ -1657,14 +1674,7 @@ static void screen_model(app_state_t *app)
 		models_resolve_launch(&app->models, app->model_cursor, app->effort_cursor, fm, sizeof(fm), fe, sizeof(fe), fen, sizeof(fen));
 		if(fm[0] && fe[0])
 		{
-			if(AGENT_CODEX == app->selected_agent)
-			{
-				snprintf(preview, sizeof(preview), "Launch flags:  --model %s  -c model_reasoning_effort=\"%s\"", fm, fe);
-			}
-			else
-			{
-				snprintf(preview, sizeof(preview), "Launch flags:  --model %s  --effort %s", fm, fe);
-			}
+			snprintf(preview, sizeof(preview), "Launch flags:  --model %s  --effort %s", fm, fe);
 		}
 		else if(fm[0])
 		{
@@ -1672,14 +1682,7 @@ static void screen_model(app_state_t *app)
 		}
 		else if(fe[0])
 		{
-			if(AGENT_CODEX == app->selected_agent)
-			{
-				snprintf(preview, sizeof(preview), "Launch flags:  -c model_reasoning_effort=\"%s\"", fe);
-			}
-			else
-			{
-				snprintf(preview, sizeof(preview), "Launch flags:  --effort %s", fe);
-			}
+			snprintf(preview, sizeof(preview), "Launch flags:  --effort %s", fe);
 		}
 		else
 		{
@@ -1718,12 +1721,12 @@ static void screen_model(app_state_t *app)
 	tui_footer(hints, 5, app->tr.font_reg, app->tr.font_bold);
 }
 
-static void launch_mode(app_state_t *app, int idx)
+static void launch_mode(app_state_t *app, studio_workflow_t workflow)
 {
 	leave_draft(app);
 	stop_emu(app);
 	app->bookmarks.count = 0;
-	app->workflow = (studio_workflow_t)idx;
+	app->workflow = workflow;
 	text_edit_set(&app->goal, "");
 	app->banner_err[0] = 0;
 	ui_picker_open(&app->picker, picker_start_dir(app));
@@ -1737,6 +1740,12 @@ static void screen_mode(app_state_t *app)
 	y = draw_error_box(app, y);
 
 	enum { NUM_MODES = 3 };
+	// In the order they are offered: what a row starts is its own to say.
+	const struct { studio_workflow_t workflow; const char *title; const char *skill; const char *summary; Color accent; } modes[NUM_MODES] = {
+		{ WORKFLOW_IMPROVE, "Improve a TAS Movie", "/pnes-improve-tas", "Pick a ROM + FM2/BK2 replay; the AI maps the game, triages segments, and finds frame saves.", TUI_GREEN },
+		{ WORKFLOW_SEARCH, "Search for Glitches & Strategies", "/pnes-search", "Play in the embedded NES emulator, drop bookmarks (B), then let the AI search every spot.", TUI_CYAN },
+		{ WORKFLOW_PLAYGROUND, "Playground", "no prompt", "Pick a ROM and go: the game, and the AI with its tools and skills. Nothing is asked of it until you do.", TUI_MAUVE }
+	};
 	if(IsKeyPressed(KEY_DOWN) || IsKeyPressed(KEY_J))
 	{
 		app->mode_cursor = (app->mode_cursor + 1) % NUM_MODES;
@@ -1745,22 +1754,16 @@ static void screen_mode(app_state_t *app)
 	{
 		app->mode_cursor = (app->mode_cursor + NUM_MODES - 1) % NUM_MODES;
 	}
-	else if(IsKeyPressed(KEY_ONE)) { launch_mode(app, 0); return; }
-	else if(IsKeyPressed(KEY_TWO)) { launch_mode(app, 1); return; }
-	else if(IsKeyPressed(KEY_THREE)) { launch_mode(app, 2); return; }
+	else if(IsKeyPressed(KEY_ONE)) { launch_mode(app, modes[0].workflow); return; }
+	else if(IsKeyPressed(KEY_TWO)) { launch_mode(app, modes[1].workflow); return; }
+	else if(IsKeyPressed(KEY_THREE)) { launch_mode(app, modes[2].workflow); return; }
 	else if(IsKeyPressed(KEY_M)) { enter_model_screen(app, false); return; }
-	else if(IsKeyPressed(KEY_ENTER)) { launch_mode(app, app->mode_cursor); return; }
+	else if(IsKeyPressed(KEY_ENTER)) { launch_mode(app, modes[app->mode_cursor].workflow); return; }
 	else if(IsKeyPressed(KEY_ESCAPE)) { app->banner_err[0] = 0; app->screen = SCREEN_AGENT; return; }
 
 	const float w = (float)GetScreenWidth() - 48.0f;
 	const Rectangle menu_box = { 24.0f, y, w, 34.0f + ((float)NUM_MODES * 68.0f) };
 	tui_box(menu_box, "CHOOSE WORKFLOW", "select a task", TUI_BORDER_HI, TUI_CYAN, TUI_PANEL, app->tr.font_bold);
-
-	const struct { const char *title; const char *skill; const char *summary; Color accent; } modes[NUM_MODES] = {
-		{ "Search for Glitches & Strategies", "/pnes-search", "Play in the embedded NES emulator, drop bookmarks (B), then let the AI search every spot.", TUI_CYAN },
-		{ "Improve a TAS Movie", "/pnes-improve-tas", "Pick a ROM + FM2/BK2 replay; the AI maps the game, triages segments, and finds frame saves.", TUI_GREEN },
-		{ "Playground", "no prompt", "Pick a ROM and go: the game, and the AI with its tools and skills. Nothing is asked of it until you do.", TUI_MAUVE }
-	};
 
 	const Vector2 mp = GetMousePosition();
 	int clicked = -1;
@@ -1790,7 +1793,7 @@ static void screen_mode(app_state_t *app)
 	}
 	if(clicked >= 0)
 	{
-		launch_mode(app, clicked);
+		launch_mode(app, modes[clicked].workflow);
 		return;
 	}
 
@@ -1808,7 +1811,7 @@ static void screen_mode(app_state_t *app)
 	}
 	if(tui_action((Rectangle){ 430.0f, y, 195.0f, 34.0f }, "Enter", "Continue ->", app->tr.font_reg, app->tr.font_bold, TUI_CYAN, true, true))
 	{
-		launch_mode(app, app->mode_cursor);
+		launch_mode(app, modes[app->mode_cursor].workflow);
 		return;
 	}
 
@@ -3034,7 +3037,7 @@ static void screen_workspace(app_state_t *app)
 	if(app->pty)
 	{
 		u8 buf[8192];
-		for(int iter = 0; iter < 8; ++iter)
+		for(int iter = 0; iter < 64; ++iter)
 		{
 			const int n = plat_pty_read(app->pty, buf, (int)sizeof(buf));
 			if(n > 0)
@@ -3047,11 +3050,18 @@ static void screen_workspace(app_state_t *app)
 				break;
 			}
 		}
+		const bool was_alive = app->pty_alive;
 		app->pty_alive = plat_pty_alive(app->pty, &app->pty_exit_code);
+		if(was_alive && !app->pty_alive)
+		{
+			// Asked once, when it ends: it is read from the session's directory.
+			char id[128];
+			app->chat_kept = studio_session_native_id(&app->sess, id, sizeof(id));
+		}
 
-		// An agent told to carry on a conversation it does not have says so and ends at once (Claude Code,
-		// Codex). The session then gets a new conversation, started on the prompt it began with. One that
-		// was typed to ended because of that, whatever it was.
+		// An agent told to carry on a conversation it does not have says so and ends at once (Claude Code).
+		// The session then gets a new conversation, started on the prompt it began with. One that was typed
+		// to ended because of that, whatever it was.
 		if(!app->pty_alive && app->resumed && !app->typed_to && (0 != app->pty_exit_code) && ((plat_get_ms() - app->launch_ms) < RESUME_FAIL_MS))
 		{
 			studio_session_forget_native_id(&app->sess);
@@ -3070,6 +3080,24 @@ static void screen_workspace(app_state_t *app)
 
 	if(app->term_ready)
 	{
+		static u64 sync_since = 0;
+		if(app->term.sync_active)
+		{
+			const u64 now = plat_get_ms();
+			if(0 == sync_since)
+			{
+				sync_since = now;
+			}
+			else if((now - sync_since) > 200)
+			{
+				term_end_sync(&app->term);
+				sync_since = 0;
+			}
+		}
+		else
+		{
+			sync_since = 0;
+		}
 		int cols = 0, rows = 0;
 		term_renderer_grid_size(&app->tr, body_r, &cols, &rows);
 		if((cols != app->term.cols) || (rows != app->term.rows))
@@ -3104,6 +3132,15 @@ static void screen_workspace(app_state_t *app)
 		{ "Stats", "(Alt+3)", "", TUI_GREEN, false },
 		{ "Playground", "(Alt+4)", "", TUI_MAUVE, false }
 	};
+	// A tab says what came since it was last the open one. The open one has seen it all.
+	if(TAB_ACTIVITY == app->tab)
+	{
+		activity_data_seen(&app->activity.data);
+	}
+	else if(TAB_STATS == app->tab)
+	{
+		stats_view_seen(&app->stats);
+	}
 	activity_data_badge(&app->activity.data, tabs[TAB_ACTIVITY].badge, sizeof(tabs[TAB_ACTIVITY].badge), &tabs[TAB_ACTIVITY].good);
 	if(tabs[TAB_ACTIVITY].good)
 	{
@@ -3186,7 +3223,12 @@ static void screen_workspace(app_state_t *app)
 	}
 	else if(TAB_RESEARCH == app->tab)
 	{
-		if(!switched_tab && !app->confirm_close)
+		// On the line that says the agent ended: the way back into its chat. A click on it is not one in the
+		// terminal under it, which would begin a selection there.
+		const bool ended = app->pty && !app->pty_alive;
+		const Rectangle resume_r = { body_r.x + body_r.width - 236.0f, body_r.y + body_r.height - 31.0f, 224.0f, 28.0f };
+		const bool on_resume = ended && CheckCollisionPointRec(GetMousePosition(), resume_r);
+		if(!switched_tab && !app->confirm_close && !on_resume)
 		{
 			term_renderer_input(&app->tr, &app->term, app->pty_alive ? pty_write_logged : NULL, app, body_r, true);
 		}
@@ -3197,6 +3239,16 @@ static void screen_workspace(app_state_t *app)
 			}
 		}
 		term_renderer_draw(&app->tr, &app->term, body_r, !app->confirm_close, app->pty_alive, app->pty_exit_code);
+		if(ended)
+		{
+			const bool can = !app->confirm_close && !switched_tab;
+			const bool key = can && !alt && !IsKeyDown(KEY_LEFT_CONTROL) && !IsKeyDown(KEY_RIGHT_CONTROL) && IsKeyPressed(KEY_R);
+			if(tui_action(resume_r, "R", app->chat_kept ? "Resume Chat" : "Start New Chat", app->tr.font_reg, app->tr.font_bold, TUI_GREEN, true, can) || key)
+			{
+				resume_chat(app);
+				return;
+			}
+		}
 	}
 	else if(TAB_STATS == app->tab)
 	{
@@ -3301,7 +3353,7 @@ int main(int argc, const char *argv[])
 		int i = 1;
 		if((0 == strcmp(argv[i], "--help")) || (0 == strcmp(argv[i], "-h")))
 		{
-			printf("Usage: %s [--install claude|agy|codex] [--clean-agent]\n", argv[0]);
+			printf("Usage: %s [--install claude|agy] [--clean-agent]\n", argv[0]);
 			return 0;
 		}
 		if(0 == strcmp(argv[i], "--clean-agent"))
@@ -3318,13 +3370,13 @@ int main(int argc, const char *argv[])
 		{
 			if((i + 1) >= argc)
 			{
-				fprintf(stderr, "--install requires a target: claude, agy, or codex\n");
+				fprintf(stderr, "--install requires a target: claude or agy\n");
 				return 1;
 			}
 			agent_kind_t kind;
 			if(!agent_parse_id(argv[++i], &kind))
 			{
-				fprintf(stderr, "Unknown agent '%s' (expected claude, agy, or codex)\n", argv[i]);
+				fprintf(stderr, "Unknown agent '%s' (expected claude or agy)\n", argv[i]);
 				return 1;
 			}
 			char err[256] = { 0 };

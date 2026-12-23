@@ -24,7 +24,6 @@ static void set_err(char *err, size_t size, const char *fmt, ...)
 static const agent_info_t k_agents[AGENT_COUNT] = {
 	{ AGENT_CLAUDE, "claude", "Claude Code", "Claude", "claude", "Install via: npm i -g @anthropic-ai/claude-code", false, { 0 } },
 	{ AGENT_AGY, "agy", "Antigravity", "Antigravity", "agy", "Install Antigravity CLI (`agy`) and ensure it is on PATH", false, { 0 } },
-	{ AGENT_CODEX, "codex", "OpenAI Codex", "Codex", "codex", "Install via: npm i -g @openai/codex", false, { 0 } },
 };
 
 void agent_detect_all(agent_info_t out[AGENT_COUNT])
@@ -56,7 +55,7 @@ bool agent_parse_id(const char *id, agent_kind_t *out)
 bool agent_clean_all(const char *repo_root)
 {
 	static const char *const files[] = { "CLAUDE.md", "AGENTS.md", "GEMINI.md", ".mcp.json" };
-	static const char *const dirs[] = { ".claude", ".agents", ".codex" };
+	static const char *const dirs[] = { ".claude", ".agents" };
 	bool ok = true;
 
 	for(size_t i = 0; i < (sizeof(files) / sizeof(files[0])); ++i)
@@ -453,7 +452,7 @@ static bool copy_dir_recursive(const char *src_dir, const char *dst_dir)
 	return true;
 }
 
-static bool write_mcp_json(const char *dst_path, const mcp_server_t *servers, int count)
+static bool write_mcp_json(const char *dst_path, const mcp_server_t *servers, int count, const char *cwd)
 {
 	sbuf_t b = { 0 };
 	sb_str(&b, "{\n  \"mcpServers\": {\n");
@@ -469,55 +468,16 @@ static bool write_mcp_json(const char *dst_path, const mcp_server_t *servers, in
 			if(j > 0) sb_str(&b, ", ");
 			sb_json_str(&b, servers[i].args[j]);
 		}
-		sb_str(&b, "]\n    }");
+		sb_str(&b, "]");
+		if(cwd && *cwd)
+		{
+			sb_str(&b, ",\n      \"cwd\": ");
+			sb_json_str(&b, cwd);
+		}
+		sb_str(&b, "\n    }");
 		sb_str(&b, ((i + 1) < count) ? ",\n" : "\n");
 	}
 	sb_str(&b, "  }\n}\n");
-	const bool ok = b.data && plat_write_file_atomic(dst_path, b.data, b.len);
-	free(b.data);
-	return ok;
-}
-
-// What studio puts in the agent's environment for the MCP server (main.c, start_workspace): where the session
-// that is open keeps its files. Claude Code and Antigravity start a server with all of their own environment.
-// Codex starts it with a handful of variables of its choosing, and of the rest only those it is told to pass on.
-static const char *const k_mcp_env_vars[] = {
-	"PNES_TAS_SESSION_DIR", "PNES_TAS_SAVE", "PNES_TAS_DATA", "PNES_TAS_STATS_FILE", "PNES_TAS_LIVE_STATS",
-	"PNES_TAS_ACTIVITY_FILE", "PNES_TAS_FINDINGS_FILE", "PNES_TAS_MEDIA_DIR", "PNES_STUDIO_PLAYGROUND"
-};
-
-// The names above as a TOML array, which is how a JSON one is written too.
-static void mcp_env_vars_list(char *out, size_t cap)
-{
-	size_t pos = (size_t)snprintf(out, cap, "[");
-	for(size_t i = 0; (i < (sizeof(k_mcp_env_vars) / sizeof(k_mcp_env_vars[0]))) && ((pos + 40) < cap); ++i)
-	{
-		pos += (size_t)snprintf(out + pos, cap - pos, "%s\"%s\"", i ? ", " : "", k_mcp_env_vars[i]);
-	}
-	snprintf(out + pos, cap - pos, "]");
-}
-
-static bool write_codex_toml(const char *dst_path, const mcp_server_t *servers, int count)
-{
-	char env_vars[400];
-	mcp_env_vars_list(env_vars, sizeof(env_vars));
-	sbuf_t b = { 0 };
-	for(int i = 0; i < count; ++i)
-	{
-		sb_str(&b, "[mcp_servers.");
-		sb_json_str(&b, servers[i].name);
-		sb_str(&b, "]\ncommand = ");
-		sb_json_str(&b, servers[i].command);
-		sb_str(&b, "\nargs = [");
-		for(int j = 0; j < servers[i].num_args; ++j)
-		{
-			if(j > 0) sb_str(&b, ", ");
-			sb_json_str(&b, servers[i].args[j]);
-		}
-		sb_str(&b, "]\nenv_vars = ");
-		sb_str(&b, env_vars);
-		sb_str(&b, "\n\n");
-	}
 	const bool ok = b.data && plat_write_file_atomic(dst_path, b.data, b.len);
 	free(b.data);
 	return ok;
@@ -663,7 +623,7 @@ bool agent_install(const char *repo_root, agent_kind_t kind, char *err, size_t e
 		{
 			char dst[1200];
 			join_path(dst, sizeof(dst), repo_root, ".mcp.json");
-			if(!write_mcp_json(dst, servers, nservers))
+			if(!write_mcp_json(dst, servers, nservers, NULL))
 			{
 				set_err(err, err_size, "Unable to write .mcp.json");
 				return false;
@@ -675,21 +635,11 @@ bool agent_install(const char *repo_root, agent_kind_t kind, char *err, size_t e
 			join_path(pdir, sizeof(pdir), repo_root, ".agents/plugins/pnes");
 			join_path(pjson, sizeof(pjson), pdir, "plugin.json");
 			join_path(mjson, sizeof(mjson), pdir, "mcp_config.json");
-			const char *manifest = "{\n  \"name\": \"pnes\"\n}\n";
-			if(!plat_mkdir_p(pdir) || !plat_write_file_atomic(pjson, manifest, strlen(manifest)) || !write_mcp_json(mjson, servers, nservers))
+			const char *manifest = "{\n  \"name\": \"pnes\",\n  \"version\": \"1.0.0\"\n}\n";
+			// Antigravity spawns plugin MCP servers with cwd set to the plugin directory, so pass repo_root.
+			if(!plat_mkdir_p(pdir) || !plat_write_file_atomic(pjson, manifest, strlen(manifest)) || !write_mcp_json(mjson, servers, nservers, repo_root))
 			{
 				set_err(err, err_size, "Unable to write Antigravity plugin MCP config");
-				return false;
-			}
-		}
-		else if(AGENT_CODEX == kind)
-		{
-			char cdir[1200], ctoml[1300];
-			join_path(cdir, sizeof(cdir), repo_root, ".codex");
-			join_path(ctoml, sizeof(ctoml), cdir, "config.toml");
-			if(!plat_mkdir_p(cdir) || !write_codex_toml(ctoml, servers, nservers))
-			{
-				set_err(err, err_size, "Unable to write .codex/config.toml");
 				return false;
 			}
 		}
@@ -775,6 +725,106 @@ void agent_build_prompt(studio_workflow_t wf, const char *rom_rel, const char *r
 	}
 }
 
+static int load_mcp_servers(const char *repo_root, mcp_server_t out[MAX_MCP_SERVERS])
+{
+	char mcp_src[1024];
+	snprintf(mcp_src, sizeof(mcp_src), "%.980s/%s/mcp/servers.json", repo_root, SOURCE_DIR);
+	char *mcp_txt = NULL;
+	if(!plat_read_file(mcp_src, &mcp_txt, NULL))
+	{
+		return 0;
+	}
+	const int ns = parse_mcp_servers(mcp_txt, out);
+	free(mcp_txt);
+	return ns;
+}
+
+static bool sanitize_mcp_name(const char *src, char *dst, size_t cap)
+{
+	bool changed = false;
+	size_t n = 0;
+	for(const char *p = src; *p && ((n + 1) < cap); ++p)
+	{
+		const unsigned char c = (unsigned char)*p;
+		if(isalnum(c) || ('_' == c))
+		{
+			dst[n++] = (char)c;
+		}
+		else
+		{
+			dst[n++] = '_';
+			changed = true;
+		}
+	}
+	dst[n] = 0;
+	return changed;
+}
+
+static void build_claude_settings(const mcp_server_t *servers, int ns, char *out, size_t cap)
+{
+	sbuf_t b = { 0 };
+	sb_str(&b, "{\"autoMemoryEnabled\":false,\"enableAllProjectMcpServers\":true");
+	if(ns > 0)
+	{
+		sb_str(&b, ",\"permissions\":{\"allow\":[");
+		bool first = true;
+		for(int i = 0; i < ns; ++i)
+		{
+			char rule[128], clean[64];
+			if(!first)
+			{
+				sb_str(&b, ",");
+			}
+			first = false;
+			snprintf(rule, sizeof(rule), "mcp__%.63s__*", servers[i].name);
+			sb_json_str(&b, rule);
+			if(sanitize_mcp_name(servers[i].name, clean, sizeof(clean)))
+			{
+				sb_str(&b, ",");
+				snprintf(rule, sizeof(rule), "mcp__%.63s__*", clean);
+				sb_json_str(&b, rule);
+			}
+		}
+		sb_str(&b, "]}");
+	}
+	sb_str(&b, "}");
+	snprintf(out, cap, "%s", b.data ? b.data : "{\"autoMemoryEnabled\":false}");
+	free(b.data);
+}
+
+static bool build_agy_settings(const mcp_server_t *servers, int ns, char *out, size_t cap)
+{
+	if(ns <= 0)
+	{
+		return false;
+	}
+	sbuf_t b = { 0 };
+	sb_str(&b, "{\"permissions\":{\"allow\":[");
+	bool first = true;
+	for(int i = 0; i < ns; ++i)
+	{
+		char rule[128];
+		if(!first)
+		{
+			sb_str(&b, ",");
+		}
+		first = false;
+		snprintf(rule, sizeof(rule), "mcp(pnes_%.63s/*)", servers[i].name);
+		sb_json_str(&b, rule);
+		sb_str(&b, ",");
+		snprintf(rule, sizeof(rule), "mcp(%.63s/*)", servers[i].name);
+		sb_json_str(&b, rule);
+	}
+	sb_str(&b, "]}}");
+	const bool ok = (NULL != b.data) && (b.len < cap);
+	if(ok)
+	{
+		memcpy(out, b.data, b.len + 1);
+	}
+	free(b.data);
+	return ok;
+}
+
 static void push_arg(int *argc, const char *argv_out[32], char storage[32][512], const char *val)
 {
 	if(*argc >= 30)
@@ -796,8 +846,11 @@ int agent_build_argv(const agent_info_t *info, const char *repo_root, const char
 
 	if(AGENT_CLAUDE == info->kind)
 	{
-		// Isolated project-only settings & MCP config, auto-memory disabled (preserves OAuth login)
-		char mcp_path[512];
+		// Isolated project-only settings & MCP config, auto-memory disabled, project MCP tools pre-approved (preserves OAuth login)
+		char mcp_path[512], settings[512];
+		mcp_server_t servers[MAX_MCP_SERVERS];
+		const int ns = load_mcp_servers(repo_root, servers);
+		build_claude_settings(servers, ns, settings, sizeof(settings));
 		snprintf(mcp_path, sizeof(mcp_path), "%.490s/.mcp.json", repo_root);
 		push_arg(&argc, argv_out, storage, "--setting-sources");
 		push_arg(&argc, argv_out, storage, "project");
@@ -806,7 +859,7 @@ int agent_build_argv(const agent_info_t *info, const char *repo_root, const char
 		push_arg(&argc, argv_out, storage, mcp_path);
 		push_arg(&argc, argv_out, storage, "--no-chrome");
 		push_arg(&argc, argv_out, storage, "--settings");
-		push_arg(&argc, argv_out, storage, "{\"autoMemoryEnabled\":false}");
+		push_arg(&argc, argv_out, storage, settings);
 		if(resume_id)
 		{
 			push_arg(&argc, argv_out, storage, "--resume");
@@ -835,8 +888,16 @@ int agent_build_argv(const agent_info_t *info, const char *repo_root, const char
 	}
 	else if(AGENT_AGY == info->kind)
 	{
-		// Isolated embedded language server (no shared global daemon)
+		// Isolated embedded language server (no shared global daemon), with project MCP tools pre-approved
 		push_arg(&argc, argv_out, storage, "--no-server");
+		mcp_server_t servers[MAX_MCP_SERVERS];
+		const int ns = load_mcp_servers(repo_root, servers);
+		char settings[512];
+		if(build_agy_settings(servers, ns, settings, sizeof(settings)))
+		{
+			push_arg(&argc, argv_out, storage, "--settings");
+			push_arg(&argc, argv_out, storage, settings);
+		}
 		if(resume_id)
 		{
 			push_arg(&argc, argv_out, storage, "--conversation");
@@ -855,80 +916,6 @@ int agent_build_argv(const agent_info_t *info, const char *repo_root, const char
 		if(prompt && *prompt)
 		{
 			push_arg(&argc, argv_out, storage, "-i");
-			argv_out[argc++] = prompt;
-		}
-	}
-	else if(AGENT_CODEX == info->kind)
-	{
-		// `codex resume <options> <id> [prompt]`. Every option goes after the subcommand: Codex has dropped
-		// the -c overrides in front of one when there were more behind it.
-		if(resume_id)
-		{
-			push_arg(&argc, argv_out, storage, "resume");
-			// Its "update available" picker would sit in front of the conversation.
-			push_arg(&argc, argv_out, storage, "-c");
-			push_arg(&argc, argv_out, storage, "check_for_update_on_startup=false");
-		}
-
-		// Clean inline TUI (preserves native scrollback), no daemon, memories disabled
-		push_arg(&argc, argv_out, storage, "--no-daemon");
-		push_arg(&argc, argv_out, storage, "--no-alt-screen");
-		push_arg(&argc, argv_out, storage, "--disable");
-		push_arg(&argc, argv_out, storage, "memories");
-		push_arg(&argc, argv_out, storage, "--disable");
-		push_arg(&argc, argv_out, storage, "external_agent_memory_import");
-		if(model && *model)
-		{
-			push_arg(&argc, argv_out, storage, "--model");
-			push_arg(&argc, argv_out, storage, model);
-		}
-		if(effort && *effort)
-		{
-			char ekv[64];
-			snprintf(ekv, sizeof(ekv), "model_reasoning_effort=\"%.31s\"", effort);
-			push_arg(&argc, argv_out, storage, "-c");
-			push_arg(&argc, argv_out, storage, ekv);
-		}
-
-		// Also pass MCP server via -c so it works even before the folder is marked trusted in ~/.codex/config.toml
-		char mcp_src[1024];
-		snprintf(mcp_src, sizeof(mcp_src), "%.980s/%s/mcp/servers.json", repo_root, SOURCE_DIR);
-		char *mcp_txt = NULL;
-		if(plat_read_file(mcp_src, &mcp_txt, NULL))
-		{
-			mcp_server_t servers[MAX_MCP_SERVERS];
-			const int ns = parse_mcp_servers(mcp_txt, servers);
-			free(mcp_txt);
-			char env_vars[400];
-			mcp_env_vars_list(env_vars, sizeof(env_vars));
-			for(int i = 0; (i < ns) && ((argc + 6) < 30); ++i)
-			{
-				char kv[512];
-				push_arg(&argc, argv_out, storage, "-c");
-				snprintf(kv, sizeof(kv), "mcp_servers.%.63s.command=\"%.127s\"", servers[i].name, servers[i].command);
-				push_arg(&argc, argv_out, storage, kv);
-
-				push_arg(&argc, argv_out, storage, "-c");
-				size_t pos = (size_t)snprintf(kv, sizeof(kv), "mcp_servers.%.63s.args=[", servers[i].name);
-				for(int j = 0; (j < servers[i].num_args) && ((pos + 16) < sizeof(kv)); ++j)
-				{
-					pos += (size_t)snprintf(kv + pos, sizeof(kv) - pos, "%s\"%.120s\"", j ? "," : "", servers[i].args[j]);
-				}
-				snprintf(kv + pos, sizeof(kv) - pos, "]");
-				push_arg(&argc, argv_out, storage, kv);
-
-				push_arg(&argc, argv_out, storage, "-c");
-				snprintf(kv, sizeof(kv), "mcp_servers.%.63s.env_vars=%s", servers[i].name, env_vars);
-				push_arg(&argc, argv_out, storage, kv);
-			}
-		}
-
-		if(resume_id)
-		{
-			push_arg(&argc, argv_out, storage, resume_id);
-		}
-		if(prompt && *prompt)
-		{
 			argv_out[argc++] = prompt;
 		}
 	}

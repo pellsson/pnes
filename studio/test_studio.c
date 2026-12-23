@@ -194,6 +194,57 @@ static void test_terminal(void)
 	feed_str(&t, "\x1b[3J");
 	check(t.sb_count == sb_after, "CSI 3J preserves scrollback");
 
+	// Reset scroll region, test CBT (CSI Z) and CHT (CSI I) tab navigation
+	feed_str(&t, "\x1b[r\x1b[2J\x1b[1;26H"); // col 25 (0-based)
+	feed_str(&t, "\x1b[Z");
+	check(24 == t.cx, "CSI Z moves back 1 tab stop (25 -> 24)");
+	feed_str(&t, "\x1b[2Z");
+	check(8 == t.cx, "CSI 2Z moves back 2 tab stops (24 -> 8)");
+	feed_str(&t, "\x1b[2I");
+	check(24 == t.cx, "CSI 2I moves forward 2 tab stops (8 -> 24)");
+
+	// Kitty keyboard pop (CSI < 1 u) must NOT trigger restore_cursor (CSI u)
+	feed_str(&t, "\x1b[2;3H\x1b[s\x1b[5;12H\x1b[<1u");
+	check((11 == t.cx) && (4 == t.cy), "CSI < 1 u does not fall through to restore_cursor");
+
+	// DECSCUSR cursor style (CSI Ps SP q)
+	feed_str(&t, "\x1b[2 q");
+	check((2 == t.cursor_shape) && !t.cursor_blink, "CSI 2 SP q sets steady block cursor");
+	feed_str(&t, "\x1b[0 q");
+	check((0 == t.cursor_shape) && t.cursor_blink, "CSI 0 SP q resets default blinking bar cursor");
+
+	// SGR colon subparameters: 4:0 clears underline without resetting fg; 38:2::r:g:b sets truecolor
+	feed_str(&t, "\x1b[m\x1b[38:2::17:34:51m\x1b[4:3mA\x1b[4:0mB");
+	r0 = term_get_visible_row(&t, 4, &w);
+	check(('A' == r0[11].cp) && (0x112233FFu == r0[11].fg) && (0 != (r0[11].attr & TERM_ATTR_UNDERLINE)) && (0 == (r0[11].attr & TERM_ATTR_ITALIC)),
+		"SGR 38:2::r:g:b and 4:3 curly underline");
+	check(('B' == r0[12].cp) && (0x112233FFu == r0[12].fg) && (0 == (r0[12].attr & TERM_ATTR_UNDERLINE)),
+		"SGR 4:0 disables underline without resetting color");
+
+	// CSI b (REP) + zero-width variation selector does not advance cursor
+	feed_str(&t, "\x1b[m\x1b[7;1HX\x1b[3b\xef\xb8\x8fY");
+	const term_cell_t *r6 = term_get_visible_row(&t, 6, &w);
+	check(('X' == r6[0].cp) && ('X' == r6[3].cp) && ('Y' == r6[4].cp), "CSI b REP and zero-width codepoint");
+
+	// Synchronized output (?2026) freezes displayed frame & answers DECRQM (?2026$p)
+	g_reply_len = 0;
+	feed_str(&t, "\x1b[?2026$p");
+	check(0 == strcmp(g_reply_buf, "\x1b[?2026;2$y"), "DECRQM ?2026 reports reset");
+	feed_str(&t, "\x1b[8;1HOLD\x1b[?2026h\x1b[8;1HNEW");
+	const term_cell_t *r7 = term_get_visible_row(&t, 7, &w);
+	check(('O' == r7[0].cp) && ('L' == r7[1].cp) && ('D' == r7[2].cp), "?2026h holds previous frame while redrawing");
+	g_reply_len = 0;
+	feed_str(&t, "\x1b[?2026$p");
+	check(0 == strcmp(g_reply_buf, "\x1b[?2026;1$y"), "DECRQM ?2026 reports set");
+	feed_str(&t, "\x1b[?2026l");
+	r7 = term_get_visible_row(&t, 7, &w);
+	check(('N' == r7[0].cp) && ('E' == r7[1].cp) && ('W' == r7[2].cp), "?2026l reveals completed frame");
+
+	// DL (CSI M) resets cursor column and does not pollute scrollback
+	const int sb_dl = t.sb_count;
+	feed_str(&t, "\x1b[1;10H\x1b[M");
+	check((0 == t.cx) && (t.sb_count == sb_dl), "CSI M resets cx and does not push to scrollback");
+
 	term_free(&t);
 }
 
@@ -205,34 +256,46 @@ static void test_bookmarks_and_agent(void)
 	check(plat_mkdir_p(root), "create temp workspace");
 
 	// Copy .no-agent-access/ into temp workspace by reading real repo's files
-	char dst_naa[600], dst_skills[640], dst_shared[680], dst_mcp[640];
+	char dst_naa[600], dst_skills[640], dst_shared[680], dst_mcp[640], dst_claude[640], dst_agy[640];
 	snprintf(dst_naa, sizeof(dst_naa), "%s/.no-agent-access", root);
 	snprintf(dst_skills, sizeof(dst_skills), "%s/skills", dst_naa);
 	snprintf(dst_shared, sizeof(dst_shared), "%s/shared", dst_skills);
 	snprintf(dst_mcp, sizeof(dst_mcp), "%s/mcp", dst_naa);
-	check(plat_mkdir_p(dst_shared) && plat_mkdir_p(dst_mcp), "create temp .no-agent-access tree");
+	snprintf(dst_claude, sizeof(dst_claude), "%s/claude", dst_naa);
+	snprintf(dst_agy, sizeof(dst_agy), "%s/agy", dst_naa);
+	check(plat_mkdir_p(dst_shared) && plat_mkdir_p(dst_mcp) && plat_mkdir_p(dst_claude) && plat_mkdir_p(dst_agy), "create temp .no-agent-access tree");
 
 	char p[1024];
 	snprintf(p, sizeof(p), "%s/BASE.md", dst_naa);
 	check(plat_copy_file(".no-agent-access/BASE.md", p), "copy BASE.md");
+	snprintf(p, sizeof(p), "%s/BASE.append.md", dst_claude);
+	check(plat_copy_file(".no-agent-access/claude/BASE.append.md", p), "copy claude BASE.append.md");
+	snprintf(p, sizeof(p), "%s/BASE.append.md", dst_agy);
+	check(plat_copy_file(".no-agent-access/agy/BASE.append.md", p), "copy agy BASE.append.md");
 	snprintf(p, sizeof(p), "%s/pnes-search.md", dst_skills);
 	check(plat_copy_file(".no-agent-access/skills/pnes-search.md", p), "copy pnes-search.md");
 	snprintf(p, sizeof(p), "%s/pnes-improve-tas.md", dst_skills);
 	check(plat_copy_file(".no-agent-access/skills/pnes-improve-tas.md", p), "copy pnes-improve-tas.md");
-	snprintf(p, sizeof(p), "%s/know-the-game.md", dst_shared);
-	check(plat_copy_file(".no-agent-access/skills/shared/know-the-game.md", p), "copy know-the-game.md");
+	snprintf(p, sizeof(p), "%s/shared-instruction.md", dst_shared);
+	check(plat_copy_file(".no-agent-access/skills/shared/shared-instruction.md", p), "copy shared-instruction.md");
 	snprintf(p, sizeof(p), "%s/servers.json", dst_mcp);
 	check(plat_copy_file(".no-agent-access/mcp/servers.json", p), "copy servers.json");
 
 	char err[256] = { 0 };
 	// 1. Install Claude
 	check(agent_install(root, AGENT_CLAUDE, err, sizeof(err)), "install claude");
-	snprintf(p, sizeof(p), "%s/CLAUDE.md", root); check(plat_file_exists(p), "CLAUDE.md exists");
+	snprintf(p, sizeof(p), "%s/CLAUDE.md", root);
+	{
+		char *txt = NULL;
+		check(plat_read_file(p, &txt, NULL) && (NULL != strstr(txt, "mcp__pnes-tas__")) && (NULL != strstr(txt, "ToolSearch")),
+			"CLAUDE.md includes claude MCP instructions");
+		free(txt);
+	}
 	snprintf(p, sizeof(p), "%s/.mcp.json", root); check(plat_file_exists(p), ".mcp.json exists");
 	snprintf(p, sizeof(p), "%s/.claude/skills/pnes-search/SKILL.md", root);
 	{
 		char *txt = NULL;
-		check(plat_read_file(p, &txt, NULL) && (NULL != strstr(txt, ".claude/skills/shared/know-the-game.md")) && (NULL == strstr(txt, "{{shared:")),
+		check(plat_read_file(p, &txt, NULL) && (NULL != strstr(txt, ".claude/skills/shared/shared-instruction.md")) && (NULL == strstr(txt, "{{shared:")),
 			"claude skill template expanded");
 		free(txt);
 	}
@@ -242,39 +305,39 @@ static void test_bookmarks_and_agent(void)
 	snprintf(p, sizeof(p), "%s/CLAUDE.md", root); check(!plat_file_exists(p), "CLAUDE.md cleaned");
 	snprintf(p, sizeof(p), "%s/.mcp.json", root); check(!plat_file_exists(p), ".mcp.json cleaned");
 	snprintf(p, sizeof(p), "%s/.claude", root); check(!plat_dir_exists(p), ".claude/ cleaned");
-	snprintf(p, sizeof(p), "%s/AGENTS.md", root); check(plat_file_exists(p), "AGENTS.md exists for agy");
-	snprintf(p, sizeof(p), "%s/.agents/plugins/pnes/plugin.json", root); check(plat_file_exists(p), "agy plugin.json exists");
-	snprintf(p, sizeof(p), "%s/.agents/plugins/pnes/mcp_config.json", root); check(plat_file_exists(p), "agy mcp_config.json exists");
+	snprintf(p, sizeof(p), "%s/AGENTS.md", root);
+	{
+		char *txt = NULL;
+		check(plat_read_file(p, &txt, NULL) && (NULL != strstr(txt, "pnes_pnes-tas")) && (NULL != strstr(txt, "call_mcp_tool")),
+			"AGENTS.md includes agy MCP instructions");
+		free(txt);
+	}
+	snprintf(p, sizeof(p), "%s/.agents/plugins/pnes/plugin.json", root);
+	{
+		char *txt = NULL;
+		check(plat_read_file(p, &txt, NULL) && (NULL != strstr(txt, "\"version\": \"1.0.0\"")),
+			"agy plugin.json exists with version");
+		free(txt);
+	}
+	snprintf(p, sizeof(p), "%s/.agents/plugins/pnes/mcp_config.json", root);
+	{
+		char *txt = NULL;
+		check(plat_read_file(p, &txt, NULL) && (NULL != strstr(txt, "\"cwd\": ")) && (NULL != strstr(txt, root)),
+			"agy mcp_config.json sets cwd to repo root");
+		free(txt);
+	}
 	snprintf(p, sizeof(p), "%s/.agents/skills/pnes-search/SKILL.md", root);
 	{
 		char *txt = NULL;
-		check(plat_read_file(p, &txt, NULL) && (NULL != strstr(txt, ".agents/skills/shared/know-the-game.md")) && (NULL != strstr(txt, "Antigravity")),
+		check(plat_read_file(p, &txt, NULL) && (NULL != strstr(txt, ".agents/skills/shared/shared-instruction.md")) && (NULL != strstr(txt, "Antigravity")),
 			"agy skill template expanded");
 		free(txt);
 	}
 
-	// 3. Install Codex -> removes Agy plugin, writes AGENTS.md + .agents/skills + .codex/config.toml
-	check(agent_install(root, AGENT_CODEX, err, sizeof(err)), "install codex");
-	snprintf(p, sizeof(p), "%s/.agents/plugins", root); check(!plat_dir_exists(p), "agy plugin cleaned");
-	snprintf(p, sizeof(p), "%s/.codex/config.toml", root);
-	{
-		char *txt = NULL;
-		check(plat_read_file(p, &txt, NULL) && (NULL != strstr(txt, "env_vars = [\"PNES_TAS_SESSION_DIR\", ")) && (NULL != strstr(txt, "\"PNES_TAS_DATA\", "))
-			&& (NULL != strstr(txt, "\"PNES_STUDIO_PLAYGROUND\"]")),
-			"codex is told which variables its MCP server is to get");
-		free(txt);
-	}
-	snprintf(p, sizeof(p), "%s/.codex/config.toml", root);
-	{
-		char *txt = NULL;
-		check(plat_read_file(p, &txt, NULL) && (NULL != strstr(txt, "[mcp_servers.\"pnes-tas\"]")), "codex config.toml valid");
-		free(txt);
-	}
-
-	// 4. Clean all
+	// 3. Clean all
 	check(agent_clean_all(root), "agent_clean_all");
 	snprintf(p, sizeof(p), "%s/AGENTS.md", root); check(!plat_file_exists(p), "AGENTS.md cleaned");
-	snprintf(p, sizeof(p), "%s/.codex", root); check(!plat_dir_exists(p), ".codex cleaned");
+	snprintf(p, sizeof(p), "%s/.agents", root); check(!plat_dir_exists(p), ".agents cleaned");
 
 	// 5. Bookmarks read + delete
 	char save_dir[640];
@@ -325,7 +388,7 @@ static void test_bookmarks_and_agent(void)
 	snprintf(p, sizeof(p), "%s/%s-3.pnessave", save_dir, rom_id);
 	check(bookmarks_load(&bms, save_dir, rom_id) && (0 == bms.count) && plat_file_exists(p), "all bookmarks removed, and no other save state");
 
-	// Clean launch flags + --model + effort check across all 3 agents
+	// Clean launch flags + --model + effort check across both agents
 	{
 		agent_info_t infos[AGENT_COUNT];
 		agent_detect_all(infos);
@@ -333,52 +396,44 @@ static void test_bookmarks_and_agent(void)
 		char storage[32][512];
 
 		int ac = agent_build_argv(&infos[AGENT_CLAUDE], root, "opus", "max", "hi", NULL, argv, storage);
-		bool has_proj = false, has_strict = false, has_model = false, has_effort = false;
+		bool has_proj = false, has_strict = false, has_model = false, has_effort = false, has_mcp_allow = false;
 		for(int i = 0; i < ac; ++i)
 		{
 			if(0 == strcmp(argv[i], "--setting-sources")) has_proj = true;
 			if(0 == strcmp(argv[i], "--strict-mcp-config")) has_strict = true;
+			if((0 == strcmp(argv[i], "--settings")) && ((i + 1) < ac)
+				&& (NULL != strstr(argv[i + 1], "\"enableAllProjectMcpServers\":true"))
+				&& (NULL != strstr(argv[i + 1], "\"mcp__pnes-tas__*\""))
+				&& (NULL != strstr(argv[i + 1], "\"mcp__pnes_tas__*\"")))
+			{
+				has_mcp_allow = true;
+			}
 			if((0 == strcmp(argv[i], "--model")) && ((i + 1) < ac) && (0 == strcmp(argv[i + 1], "opus"))) has_model = true;
 			if((0 == strcmp(argv[i], "--effort")) && ((i + 1) < ac) && (0 == strcmp(argv[i + 1], "max"))) has_effort = true;
 		}
-		check(has_proj && has_strict && has_model && has_effort, "claude clean flags + model + effort");
+		check(has_proj && has_strict && has_mcp_allow && has_model && has_effort, "claude clean flags + mcp allow + model + effort");
 
 		ac = agent_build_argv(&infos[AGENT_AGY], root, "gemini-pro-orchestrator-neon", "xhigh", "hi", NULL, argv, storage);
 		bool has_nosrv = false;
 		has_model = false;
 		has_effort = false;
+		has_mcp_allow = false;
 		for(int i = 0; i < ac; ++i)
 		{
 			if(0 == strcmp(argv[i], "--no-server")) has_nosrv = true;
+			if((0 == strcmp(argv[i], "--settings")) && ((i + 1) < ac)
+				&& (NULL != strstr(argv[i + 1], "\"mcp(pnes_pnes-tas/*)\""))
+				&& (NULL != strstr(argv[i + 1], "\"mcp(pnes-tas/*)\"")))
+			{
+				has_mcp_allow = true;
+			}
 			if((0 == strcmp(argv[i], "--model")) && ((i + 1) < ac) && (0 == strcmp(argv[i + 1], "gemini-pro-orchestrator-neon"))) has_model = true;
 			if((0 == strcmp(argv[i], "--effort")) && ((i + 1) < ac) && (0 == strcmp(argv[i + 1], "xhigh"))) has_effort = true;
 		}
-		check(has_nosrv && has_model && has_effort, "agy clean flags + model + effort");
-
-		ac = agent_build_argv(&infos[AGENT_CODEX], root, "gpt-6-luna", "max", "hi", NULL, argv, storage);
-		bool has_noalt = false, has_dis = false;
-		has_model = false;
-		has_effort = false;
-		for(int i = 0; i < ac; ++i)
-		{
-			if(0 == strcmp(argv[i], "--no-alt-screen")) has_noalt = true;
-			if((0 == strcmp(argv[i], "--disable")) && ((i + 1) < ac) && (0 == strcmp(argv[i + 1], "memories"))) has_dis = true;
-			if((0 == strcmp(argv[i], "--model")) && ((i + 1) < ac) && (0 == strcmp(argv[i + 1], "gpt-6-luna"))) has_model = true;
-			if((0 == strcmp(argv[i], "-c")) && ((i + 1) < ac) && (0 == strcmp(argv[i + 1], "model_reasoning_effort=\"max\""))) has_effort = true;
-		}
-		check(has_noalt && has_dis && has_model && has_effort, "codex clean flags + model + effort");
-		bool has_env = false;
-		for(int i = 1; i < ac; ++i)
-		{
-			if((0 == strcmp(argv[i - 1], "-c")) && (0 == strncmp(argv[i], "mcp_servers.", 12)) && (NULL != strstr(argv[i], ".env_vars=[\"PNES_TAS_SESSION_DIR\", ")))
-			{
-				has_env = true;
-			}
-		}
-		check(has_env, "codex passes the session's variables on to the MCP server");
+		check(has_nosrv && has_mcp_allow && has_model && has_effort, "agy clean flags + mcp allow + model + effort");
 	}
 
-	// Model catalog parsing & best-default selection across all 3 CLIs
+	// Model catalog parsing & best-default selection across both CLIs
 	{
 		model_catalog_t cat;
 		models_init(&cat);
@@ -415,19 +470,6 @@ static void test_bookmarks_and_agent(void)
 		models_resolve_launch(&cat, mi, ei, lm, sizeof(lm), le, sizeof(le), len, sizeof(len));
 		check((1 == mi) && (0 == strcmp(lm, "gemini-pro-orchestrator-neon")) && (0 == strcmp(le, "high")),
 			"agy non-suffixed model uses --effort flag");
-
-		// Codex models_cache.json visible-first + priority sort (includes all cached models)
-		const char *codex_raw =
-			"{\"models\":["
-			"{\"slug\":\"hidden-one\",\"display_name\":\"Hidden\",\"priority\":1,\"visibility\":\"hide\",\"supported_reasoning_levels\":[{\"effort\":\"high\"}]},"
-			"{\"slug\":\"gpt-5.6-luna\",\"display_name\":\"GPT-5.6-Luna\",\"priority\":4,\"visibility\":\"list\",\"supported_reasoning_levels\":[{\"effort\":\"low\"},{\"effort\":\"high\"}]},"
-			"{\"slug\":\"gpt-6-luna\",\"display_name\":\"GPT-6-Luna\",\"priority\":2,\"visibility\":\"list\",\"supported_reasoning_levels\":[{\"effort\":\"low\"},{\"effort\":\"medium\"},{\"effort\":\"max\"}]}"
-			"]}";
-		models_parse_codex_json(&cat, codex_raw);
-		models_find_selection(&cat, NULL, NULL, &mi, &ei);
-		models_resolve_launch(&cat, mi, ei, lm, sizeof(lm), le, sizeof(le), len, sizeof(len));
-		check((cat.count == 4) && (0 == mi) && (0 == strcmp(lm, "gpt-6-luna")) && (0 == strcmp(le, "max")),
-			"codex puts visible first by priority, keeps all models, defaults to best/max");
 		models_shutdown(&cat);
 	}
 
@@ -569,7 +611,7 @@ static void test_bookmarks_and_agent(void)
 
 	// Activity & Findings JSON polling + Save Result bundle export
 	{
-		activity_data_t ad;
+		static activity_data_t ad;
 		activity_data_init(&ad, save_dir);
 		check(studio_session_make_dirs(save_dir) && plat_dir_exists(ad.media_dir) && plat_dir_exists(ad.findings_dir), "the directories of a session");
 		char fm2[1200], png[1200];
@@ -604,8 +646,11 @@ static void test_bookmarks_and_agent(void)
 		check(activity_data_poll(&ad) && (1 == ad.num_items) && ad.has_findings && (1 == ad.num_findings)
 			&& (400 == ad.findings[0].start_frame) && (0 == strcmp(ad.findings[0].title, "Pipe Wall Clip")),
 			"activity_data_poll parses progress and findings");
-		check((0 == strcmp(ad.movie, fm2)) && (17880 == ad.movie_frames) && (0 == strcmp(ad.original, "/movies/smbwarp.fm2")) && (17882 == ad.original_frames),
-			"and the whole movie the run made, with the one it was made from");
+		check((1 == ad.num_passes) && (1 == ad.passes[0].id) && (0 == ad.passes[0].first) && (1 == ad.passes[0].count)
+			&& (0 == strcmp(ad.passes[0].ended, "2026-12-17 19:05:00")) && (0 == strcmp(ad.passes[0].started, ad.passes[0].ended))
+			&& (0 == strcmp(ad.passes[0].summary, "Found a clean wall clip.")), "findings of before there were passes are one pass, and ended");
+		check((0 == strcmp(ad.passes[0].movie, fm2)) && (17880 == ad.passes[0].movie_frames) && (0 == strcmp(ad.passes[0].original, "/movies/smbwarp.fm2"))
+			&& (17882 == ad.passes[0].original_frames), "with the whole movie the run made, and the one it was made from");
 		check(0 == strcmp(ad.dir, save_dir), "and it is all of the one directory, the session's");
 
 		// A movie and a picture written down where they no longer are, as by a session that was moved: found
@@ -623,7 +668,91 @@ static void test_bookmarks_and_agent(void)
 			&& activity_data_poll(&ad) && (2 == ad.num_items) && (1 == ad.num_findings), "activity and findings of a session that was moved");
 		check((0 == strcmp(ad.items[0].screenshot, shot)) && (0 == strcmp(ad.findings[0].fm2, fm2)), "a picture and a movie are found by their names");
 		check((0 == strcmp(ad.items[1].screenshot, "/gone/studio-media/prog-9.png")) && (0 == ad.findings[0].screenshot[0]), "one that is nowhere stays as written, and none stays none");
-		check((0 == ad.movie[0]) && (0 == ad.original[0]) && (0 == ad.movie_frames), "findings without a movie of their own have none");
+		check((1 == ad.num_passes) && (0 == ad.passes[0].movie[0]) && (0 == ad.passes[0].original[0]) && (0 == ad.passes[0].movie_frames),
+			"findings without a movie of their own have none");
+
+		// Passes: each has its summary, its movie and its findings. One that was not ended is still going on.
+		char badge[32];
+		bool good = false;
+		const char *two = "{\"rom\":\"smb.nes\",\"rom_path\":\"/roms/smb.nes\",\"passes\":["
+			"{\"pass\":1,\"started\":\"2026-12-20 18:00:00\",\"ended\":\"2026-12-20 18:30:00\",\"summary\":\"First.\",\"movie\":\"/gone/finding-1.fm2\","
+			"\"movie_frames\":100,\"original\":\"/movies/a.fm2\",\"original_frames\":101,\"findings\":["
+			"{\"id\":1,\"type\":\"improvement\",\"title\":\"One\",\"start_frame\":5},{\"id\":2,\"type\":\"dead_end\",\"title\":\"Two, {not] an object\"}]},"
+			"{\"pass\":2,\"started\":\"2026-12-20 19:00:00\",\"ended\":\"\",\"summary\":\"\",\"movie\":\"\",\"movie_frames\":0,\"original\":\"\",\"original_frames\":0,"
+			"\"findings\":[{\"id\":1,\"type\":\"glitch\",\"title\":\"Three\"}]}]}";
+		const char *more = "{\"rom\":\"smb.nes\",\"passes\":["
+			"{\"pass\":1,\"started\":\"a\",\"ended\":\"b\",\"summary\":\"First.\",\"findings\":[{\"id\":1,\"title\":\"One\"},{\"id\":2,\"title\":\"Two\"}]},"
+			"{\"pass\":2,\"started\":\"c\",\"ended\":\"%s\",\"summary\":\"\",\"findings\":[{\"id\":1,\"title\":\"Three\"},{\"id\":2,\"title\":\"Four\"}]}]}";
+		ad.last_poll_ms = 0;
+		ad.findings_mtime = 0;
+		check(plat_write_file_atomic(ad.findings_path, two, strlen(two)) && activity_data_poll(&ad) && (2 == ad.num_passes) && (3 == ad.num_findings)
+			&& (0 == strcmp(ad.findings_rom, "smb.nes")), "two passes");
+		check((1 == ad.passes[0].id) && (0 == ad.passes[0].first) && (2 == ad.passes[0].count) && (0 == strcmp(ad.passes[0].summary, "First."))
+			&& (0 == strcmp(ad.passes[0].ended, "2026-12-20 18:30:00")) && (0 == strcmp(ad.passes[0].movie, fm2)) && (100 == ad.passes[0].movie_frames)
+			&& (0 == strcmp(ad.passes[0].original, "/movies/a.fm2")) && (101 == ad.passes[0].original_frames), "the first with its summary and its movie");
+		check((2 == ad.passes[1].id) && (2 == ad.passes[1].first) && (1 == ad.passes[1].count) && (0 == ad.passes[1].ended[0]) && (0 == ad.passes[1].movie[0])
+			&& (0 == strcmp(ad.passes[1].started, "2026-12-20 19:00:00")), "the second still going on, and without a movie");
+		check((5 == ad.findings[0].start_frame) && (0 == strcmp(ad.findings[1].title, "Two, {not] an object")) && (0 == strcmp(ad.findings[2].title, "Three"))
+			&& (0 == strcmp(ad.findings[2].type, "glitch")), "each with its own findings");
+
+		// The badge of the tab: what came since it was last seen.
+		activity_data_badge(&ad, badge, sizeof(badge), &good);
+		check((0 == strcmp(badge, "DONE: 3")) && good, "nothing was seen yet: a pass that ended, and three findings");
+		activity_data_seen(&ad);
+		activity_data_badge(&ad, badge, sizeof(badge), &good);
+		check((0 == badge[0]) && !good, "seen: there is nothing to say");
+		snprintf(find_json, sizeof(find_json), more, "");
+		ad.last_poll_ms = 0;
+		ad.findings_mtime = 0;
+		check(plat_write_file_atomic(ad.findings_path, find_json, strlen(find_json)) && activity_data_poll(&ad) && (4 == ad.num_findings), "another finding in the pass that goes on");
+		activity_data_badge(&ad, badge, sizeof(badge), &good);
+		check((0 == strcmp(badge, "FOUND: 1")) && good, "one was found since");
+		snprintf(find_json, sizeof(find_json), more, "d");
+		ad.last_poll_ms = 0;
+		ad.findings_mtime = 0;
+		check(plat_write_file_atomic(ad.findings_path, find_json, strlen(find_json)) && activity_data_poll(&ad) && (0 != ad.passes[1].ended[0]), "and the pass is ended");
+		activity_data_badge(&ad, badge, sizeof(badge), &good);
+		check((0 == strcmp(badge, "DONE: 1")) && good, "it is done, with the one that was found since");
+		activity_data_seen(&ad);
+		ad.items[ad.num_items - 1].id += 2;
+		activity_data_badge(&ad, badge, sizeof(badge), &good);
+		check((0 == strcmp(badge, "1 log")) && !good, "what was done since is not a finding");
+		activity_data_seen(&ad);
+		activity_data_badge(&ad, badge, sizeof(badge), &good);
+		check(0 == badge[0], "and is seen as well");
+
+		// More than there is room for: the oldest passes are the ones left out.
+		static char many[64 * 1024];
+		size_t at = (size_t)snprintf(many, sizeof(many), "{\"passes\":[");
+		for(int i = 1; i <= (ACTIVITY_MAX_PASSES + 2); ++i)
+		{
+			at += (size_t)snprintf(many + at, sizeof(many) - at, "%s{\"pass\":%d,\"ended\":\"e\",\"findings\":[{\"id\":1,\"title\":\"p%d\"}]}", (1 == i) ? "" : ",", i, i);
+		}
+		at += (size_t)snprintf(many + at, sizeof(many) - at, "]}");
+		ad.last_poll_ms = 0;
+		ad.findings_mtime = 0;
+		check(plat_write_file_atomic(ad.findings_path, many, at) && activity_data_poll(&ad) && (ACTIVITY_MAX_PASSES == ad.num_passes)
+			&& (ACTIVITY_MAX_PASSES == ad.num_findings), "more passes than there is room for");
+		check((3 == ad.passes[0].id) && (0 == ad.passes[0].first) && (0 == strcmp(ad.findings[0].title, "p3"))
+			&& ((ACTIVITY_MAX_PASSES + 2) == ad.passes[ACTIVITY_MAX_PASSES - 1].id) && ((ACTIVITY_MAX_PASSES - 1) == ad.passes[ACTIVITY_MAX_PASSES - 1].first),
+			"the newest are kept");
+		at = (size_t)snprintf(many, sizeof(many), "{\"passes\":[");
+		for(int i = 1; i <= 3; ++i)
+		{
+			at += (size_t)snprintf(many + at, sizeof(many) - at, "%s{\"pass\":%d,\"findings\":[", (1 == i) ? "" : ",", i);
+			for(int k = 1; k <= 60; ++k)
+			{
+				at += (size_t)snprintf(many + at, sizeof(many) - at, "%s{\"id\":%d,\"title\":\"p%d f%d\"}", (1 == k) ? "" : ",", k, i, k);
+			}
+			at += (size_t)snprintf(many + at, sizeof(many) - at, "]}");
+		}
+		at += (size_t)snprintf(many + at, sizeof(many) - at, "]}");
+		ad.last_poll_ms = 0;
+		ad.findings_mtime = 0;
+		check(plat_write_file_atomic(ad.findings_path, many, at) && activity_data_poll(&ad) && (2 == ad.num_passes) && (120 == ad.num_findings),
+			"more findings than there is room for");
+		check((2 == ad.passes[0].id) && (0 == ad.passes[0].first) && (60 == ad.passes[0].count) && (3 == ad.passes[1].id) && (60 == ad.passes[1].first)
+			&& (0 == strcmp(ad.findings[0].title, "p2 f1")) && (0 == strcmp(ad.findings[119].title, "p3 f60")), "the oldest pass went for them");
 	}
 
 	plat_rmdir_rf(root);
@@ -662,8 +791,8 @@ static void test_sessions(void)
 	const char *goal = "Find a \"wall clip\" in 1-2.\nUnder 30 frames\tor not at all: C:\\roms, 100% {\"rom_path\": \"x\"}";
 	studio_session_t a;
 	memset(&a, 0, sizeof(a));
-	snprintf(a.agent, sizeof(a.agent), "codex");
-	snprintf(a.model, sizeof(a.model), "gpt-test");
+	snprintf(a.agent, sizeof(a.agent), "agy");
+	snprintf(a.model, sizeof(a.model), "gemini-test");
 	a.workflow = WORKFLOW_SEARCH;
 	snprintf(a.rom_path, sizeof(a.rom_path), "/roms/Super Mario Bros. (W) [!].nes");
 	snprintf(a.rom_rel, sizeof(a.rom_rel), "../roms/Super Mario Bros. (W) [!].nes");
@@ -686,7 +815,7 @@ static void test_sessions(void)
 	studio_session_t b;
 	check(studio_session_load(a.dir, &b), "load it");
 	check((0 == strcmp(b.id, a.id)) && (0 == strcmp(b.dir, a.dir)) && (0 == strcmp(b.created, a.created)) && (0 == strcmp(b.updated, a.updated))
-		&& (0 == strcmp(b.agent, "codex")) && (0 == strcmp(b.model, "gpt-test")) && (WORKFLOW_SEARCH == b.workflow)
+		&& (0 == strcmp(b.agent, "agy")) && (0 == strcmp(b.model, "gemini-test")) && (WORKFLOW_SEARCH == b.workflow)
 		&& (0 == strcmp(b.rom_path, a.rom_path)) && (0 == strcmp(b.rom_rel, a.rom_rel)) && (0 == strcmp(b.rom_id, a.rom_id))
 		&& (0 == b.replay_path[0]) && (0 == b.native_id[0]) && !b.has_findings, "as it was saved");
 	check(0 == strcmp(b.goal, goal), "a goal with quotes, lines and what looks like a key");
@@ -882,20 +1011,6 @@ static void test_sessions(void)
 	ac = agent_build_argv(&infos[AGENT_CLAUDE], save, "opus", NULL, "", &resume, argv, storage);
 	check(arg_is(argv, ac, "--resume", uuid) && (arg_at(argv, ac, "--session-id") < 0) && arg_is(argv, ac, "--model", "opus") && (arg_at(argv, ac, "--strict-mcp-config") > 0),
 		"claude: carried on, with the flags of a new one");
-
-	ac = agent_build_argv(&infos[AGENT_CODEX], save, "", NULL, "go", &fresh, argv, storage);
-	check((arg_at(argv, ac, "resume") < 0) && (arg_at(argv, ac, uuid) < 0) && (0 == strcmp(argv[ac - 1], "go")), "codex: a new conversation is given no id");
-	ac = agent_build_argv(&infos[AGENT_CODEX], save, "o3", NULL, NULL, &resume, argv, storage);
-	bool config_after = true;
-	for(int i = 0; i < ac; ++i)
-	{
-		if((0 == strcmp(argv[i], "-c")) && (i < 1))
-		{
-			config_after = false;
-		}
-	}
-	check((1 == arg_at(argv, ac, "resume")) && config_after && arg_is(argv, ac, "-c", "check_for_update_on_startup=false") && (0 == strcmp(argv[ac - 1], uuid))
-		&& (arg_at(argv, ac, "--no-alt-screen") > 1) && arg_is(argv, ac, "--model", "o3") && (NULL == argv[ac]), "codex: resume <options> <id>");
 
 	ac = agent_build_argv(&infos[AGENT_AGY], save, "", NULL, "go", &fresh, argv, storage);
 	check((arg_at(argv, ac, "--conversation") < 0) && arg_is(argv, ac, "-i", "go"), "agy: a new conversation is given no id");

@@ -150,48 +150,79 @@ static void parse_activity_json(activity_data_t *ad, const char *json)
 	}
 }
 
-static void parse_findings_json(activity_data_t *ad, const char *json)
+// Room for one more pass, or for one more finding of the last pass: the oldest pass is left out for it. There
+// is none to leave out when the last pass is all there is.
+static bool drop_oldest_pass(activity_data_t *ad)
 {
-	const char *end = json + strlen(json);
-	const char *arr = strstr(json, "\"findings\"");
-	const char *hdr_end = arr ? arr : end;
-
-	ad->has_findings = true;
-	ad->findings_time[0] = 0;
-	ad->findings_rom[0] = 0;
-	ad->findings_summary[0] = 0;
-	jfind_str_in(json, hdr_end, "time", ad->findings_time, sizeof(ad->findings_time));
-	jfind_str_in(json, hdr_end, "rom", ad->findings_rom, sizeof(ad->findings_rom));
-	jfind_str_in(json, hdr_end, "summary", ad->findings_summary, sizeof(ad->findings_summary));
-
-	s64 frames = 0;
-	ad->movie[0] = 0;
-	ad->original[0] = 0;
-	jfind_str_in(json, hdr_end, "movie", ad->movie, sizeof(ad->movie));
-	jfind_str_in(json, hdr_end, "original", ad->original, sizeof(ad->original));
-	ad->movie_frames = jfind_int_in(json, hdr_end, "movie_frames", &frames) ? (int)frames : 0;
-	ad->original_frames = jfind_int_in(json, hdr_end, "original_frames", &frames) ? (int)frames : 0;
-	find_media(ad, ad->movie, sizeof(ad->movie));
-
-	ad->num_findings = 0;
-	if(!arr) return;
-	const char *p = strchr(arr, '[');
-	if(!p) return;
-	++p;
-	while(*p && (']' != *p) && (ad->num_findings < ACTIVITY_MAX_FINDINGS))
+	if(ad->num_passes < 2)
 	{
-		while(*p && ('{' != *p) && (']' != *p)) ++p;
-		if('{' != *p) break;
-		const char *cb = find_obj_end(p);
-		if(!cb) break;
+		return false;
+	}
+	const int n = ad->passes[0].count;
+	memmove(ad->findings, ad->findings + n, (size_t)(ad->num_findings - n) * sizeof(*ad->findings));
+	ad->num_findings -= n;
+	memmove(ad->passes, ad->passes + 1, (size_t)(ad->num_passes - 1) * sizeof(*ad->passes));
+	--ad->num_passes;
+	for(int i = 0; i < ad->num_passes; ++i)
+	{
+		ad->passes[i].first -= n;
+	}
+	return true;
+}
 
+// The object an array has next, from inside the array: NULL when it has no more.
+static const char *next_obj(const char *p, const char *end)
+{
+	while((p < end) && *p && ('{' != *p) && (']' != *p))
+	{
+		++p;
+	}
+	return ((p < end) && ('{' == *p)) ? p : NULL;
+}
+
+// One pass, in [json, end): what is said of it comes before its findings.
+static void parse_pass(activity_data_t *ad, const char *json, const char *end)
+{
+	const char *arr = strstr(json, "\"findings\"");
+	const char *hdr_end = (arr && (arr < end)) ? arr : end;
+	s64 v = 0;
+
+	while((ad->num_passes >= ACTIVITY_MAX_PASSES) && drop_oldest_pass(ad))
+	{
+	}
+	finding_pass_t *ps = ad->passes + ad->num_passes;
+	memset(ps, 0, sizeof(*ps));
+	ps->id = ad->num_passes ? (ps[-1].id + 1) : 1;
+	if(jfind_int_in(json, hdr_end, "pass", &v)) ps->id = (int)v;
+	jfind_str_in(json, hdr_end, "started", ps->started, sizeof(ps->started));
+	jfind_str_in(json, hdr_end, "ended", ps->ended, sizeof(ps->ended));
+	jfind_str_in(json, hdr_end, "summary", ps->summary, sizeof(ps->summary));
+	jfind_str_in(json, hdr_end, "movie", ps->movie, sizeof(ps->movie));
+	jfind_str_in(json, hdr_end, "original", ps->original, sizeof(ps->original));
+	ps->movie_frames = jfind_int_in(json, hdr_end, "movie_frames", &v) ? (int)v : 0;
+	ps->original_frames = jfind_int_in(json, hdr_end, "original_frames", &v) ? (int)v : 0;
+	find_media(ad, ps->movie, sizeof(ps->movie));
+	ps->first = ad->num_findings;
+	++ad->num_passes;
+
+	const char *p = (hdr_end < end) ? strchr(arr, '[') : NULL;
+	if(!p || (p >= end)) return;
+	while(NULL != (p = next_obj(p + 1, end)))
+	{
+		const char *cb = find_obj_end(p);
+		if(!cb || (cb >= end)) break;
+		while((ad->num_findings >= ACTIVITY_MAX_FINDINGS) && drop_oldest_pass(ad))
+		{
+		}
+		if(ad->num_findings >= ACTIVITY_MAX_FINDINGS) break;
+
+		ps = ad->passes + ad->num_passes - 1;
 		finding_item_t *f = ad->findings + ad->num_findings;
 		memset(f, 0, sizeof(*f));
 		f->start_frame = -1;
 		f->hit_frame = -1;
 		f->verified = true;
 
-		s64 v = 0;
 		if(jfind_int_in(p, cb, "id", &v)) f->id = (int)v;
 		if(jfind_int_in(p, cb, "start_frame", &v)) f->start_frame = (int)v;
 		if(jfind_int_in(p, cb, "hit_frame", &v)) f->hit_frame = (int)v;
@@ -205,7 +236,40 @@ static void parse_findings_json(activity_data_t *ad, const char *json)
 		find_media(ad, f->fm2, sizeof(f->fm2));
 		find_media(ad, f->screenshot, sizeof(f->screenshot));
 		++ad->num_findings;
-		p = cb + 1;
+		++ps->count;
+		p = cb;
+	}
+}
+
+// The findings are passes, each with its own. A file of before there were passes is one pass, and ended.
+static void parse_findings_json(activity_data_t *ad, const char *json)
+{
+	const char *end = json + strlen(json);
+	const char *arr = strstr(json, "\"passes\"");
+	const char *old = strstr(json, "\"findings\"");
+	const char *hdr_end = arr ? arr : (old ? old : end);
+
+	ad->has_findings = true;
+	ad->findings_rom[0] = 0;
+	ad->num_passes = 0;
+	ad->num_findings = 0;
+	jfind_str_in(json, hdr_end, "rom", ad->findings_rom, sizeof(ad->findings_rom));
+
+	if(!arr)
+	{
+		parse_pass(ad, json, end);
+		jfind_str_in(json, hdr_end, "time", ad->passes[0].ended, sizeof(ad->passes[0].ended));
+		snprintf(ad->passes[0].started, sizeof(ad->passes[0].started), "%s", ad->passes[0].ended);
+		return;
+	}
+	const char *p = strchr(arr, '[');
+	if(!p) return;
+	while(NULL != (p = next_obj(p + 1, end)))
+	{
+		const char *cb = find_obj_end(p);
+		if(!cb) break;
+		parse_pass(ad, p, cb);
+		p = cb;
 	}
 }
 
@@ -229,8 +293,9 @@ void activity_data_reset_files(activity_data_t *ad)
 	ad->last_poll_ms = 0;
 	ad->num_items = 0;
 	ad->has_findings = false;
+	ad->num_passes = 0;
 	ad->num_findings = 0;
-	ad->findings_summary[0] = 0;
+	activity_data_seen(ad);
 }
 
 bool activity_data_poll(activity_data_t *ad)
@@ -271,19 +336,62 @@ bool activity_data_poll(activity_data_t *ad)
 	return changed;
 }
 
-void activity_data_badge(const activity_data_t *ad, char *out, size_t out_size, bool *has_findings)
+void activity_data_seen(activity_data_t *ad)
 {
-	if(has_findings)
+	const finding_pass_t *last = ad->num_passes ? (ad->passes + ad->num_passes - 1) : NULL;
+	ad->seen_item = ad->num_items ? ad->items[ad->num_items - 1].id : 0;
+	ad->seen_pass = last ? last->id : 0;
+	ad->seen_count = last ? last->count : 0;
+	ad->seen_ended = last && (0 != last->ended[0]);
+}
+
+void activity_data_badge(const activity_data_t *ad, char *out, size_t out_size, bool *good)
+{
+	int found = 0, logs = 0;
+	bool done = false;
+
+	for(int i = 0; i < ad->num_passes; ++i)
 	{
-		*has_findings = ad->has_findings;
+		const finding_pass_t *ps = ad->passes + i;
+		const bool later = ps->id > ad->seen_pass;
+		const bool same = ps->id == ad->seen_pass;
+		if(later)
+		{
+			found += ps->count;
+		}
+		else if(same && (ps->count > ad->seen_count))
+		{
+			found += ps->count - ad->seen_count;
+		}
+		done = done || (ps->ended[0] && (later || (same && !ad->seen_ended)));
 	}
-	if(ad->has_findings)
+	for(int i = 0; i < ad->num_items; ++i)
 	{
-		snprintf(out, out_size, "DONE: %d", ad->num_findings);
+		if(ad->items[i].id > ad->seen_item)
+		{
+			++logs;
+		}
 	}
-	else if(ad->num_items > 0)
+
+	if(good)
 	{
-		snprintf(out, out_size, "%d log%s", ad->num_items, (1 == ad->num_items) ? "" : "s");
+		*good = done || (found > 0);
+	}
+	if(done && (found > 0))
+	{
+		snprintf(out, out_size, "DONE: %d", found);
+	}
+	else if(done)
+	{
+		snprintf(out, out_size, "DONE");
+	}
+	else if(found > 0)
+	{
+		snprintf(out, out_size, "FOUND: %d", found);
+	}
+	else if(logs > 0)
+	{
+		snprintf(out, out_size, "%d log%s", logs, (1 == logs) ? "" : "s");
 	}
 	else
 	{
