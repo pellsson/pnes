@@ -1630,6 +1630,15 @@ static bool try_inline_io_abs(const instruction_t *p, u16 addr, u8 offset_reg, e
 
 			if(0 == reg)
 			{
+				// NMI switched on with the vblank flag up: the handler has the late NMI.
+				set_rm_bd(rm, pnes_reg, ppu_base + pnes_offsetof(ppu_t, ctrl));
+				emit_movzx_r32_m8(rcx, &rm);
+				emit_xor_r8_i8(rcx, 0x80);
+				emit_and_r8_r8(rcx, rax);
+				set_rm_bd(rm, pnes_reg, ppu_base + pnes_offsetof(ppu_t, status));
+				emit_and_r8_m8(rcx, &rm);
+				const u32 to_late = emit_jcc_rel32_fwd(0x8); // js
+
 				set_rm_bd(rm, pnes_reg, ppu_base + pnes_offsetof(ppu_t, ctrl));
 				emit_mov_m8_r8(&rm, rax);
 				emit_and_r8_i8(rax, 3);
@@ -1639,6 +1648,15 @@ static bool try_inline_io_abs(const instruction_t *p, u16 addr, u8 offset_reg, e
 				emit_and_r8_i8(rcx, (u8)~0x0C);
 				emit_or_r8_r8(rcx, rax);
 				emit_mov_m8_r8(&rm, rcx);
+
+				cold_begin(to_late);
+				begin_call_ex(true);
+				emit_mov_r32_r32(arg1_reg, rax);
+				emit_load_pnes_arg0();
+				emit_mov_r64_i64(r11, (uptr)ppu_write_regs[0].fn);
+				emit_call_r64(r11);
+				end_call_ex(true);
+				cold_end();
 			}
 			else if(1 == reg)
 			{
@@ -1826,7 +1844,7 @@ static bool emit_io_inst_abs(const instruction_t *p, u16 addr, u8 offset_reg, en
 		// Only $2002 read, $2005 write, and $4014 DMA touch intclk/cpuclk/pc.
 		const bool read_clocks = io_read_memory(p) && !((ppu_read_u8 == pg->io_read) && (2 != (addr & 7)))
 			&& !io_is_standard_read(pg);
-		const bool write_clocks = io_write_memory(p) && !((ppu_write_u8 == pg->io_write) && (5 != (addr & 7)))
+		const bool write_clocks = io_write_memory(p) && !((ppu_write_u8 == pg->io_write) && (5 != (addr & 7)) && (0 != (addr & 7)))
 			&& !(io_is_standard_write(pg) && (0x4014 != addr));
 		sync_clocks = read_clocks || write_clocks;
 	}
@@ -2901,6 +2919,12 @@ static void write_page_cross_penalty(const instruction_t *p)
 	const il_oper_type_t index = (oper_abs_x == oper) ? il_oper_x : il_oper_y;
 	static const il_regcontent_t unknown = { il_regstate_dirty, 0 };
 	const il_regcontent_t *known = exact_trust_consts ? &p->state.reg[index] : &unknown;
+	// Assembled with the index as a constant: the register may never have been loaded with it.
+	const il_regcontent_t folded = { il_regstate_const, p->const_idx };
+	if((oper_ind_y != oper) && (p->opt_flags & JIT_OFLAG_CONST_IDX))
+	{
+		known = &folded;
+	}
 	const u8 operand = pnes_read_u8((u16)(p->org_addr + 1));
 	create_rm_bd(rm_penalty, intclk_reg, (u32)(0 - (s32)PNES_CPU_TO_MASTER(1)));
 	u8 cc = 0x3; // jae

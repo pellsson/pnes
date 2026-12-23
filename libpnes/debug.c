@@ -335,6 +335,10 @@ void pnes_debug_run(u64 max_steps, bool ignore_watches, pnes_debug_result_t *out
 			}
 		}
 
+		if(pnes->intclk <= 0)
+		{
+			ppu_late_nmi();
+		}
 		const bool frame_end = (pnes->intclk <= 0);
 		if(frame_end)
 		{

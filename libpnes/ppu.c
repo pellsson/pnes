@@ -20,6 +20,8 @@
 #define PPU_START_TO_POST_CLKS	(PPU_SCANLINE_CLKS * 240)
 #define PPU_START_TO_NMI_CLKS	(PPU_SCANLINE_CLKS * 241)
 #define PPU_VBL_LEAD_CLKS		PNES_PPU_TO_MASTER(12)
+// Taken off intclk while a late NMI is due: whatever runs the CPU stops as at the end of a frame.
+#define LATE_NMI_BIAS			0x40000000
 
 //
 // Internal Flags
@@ -675,7 +677,7 @@ static u8 ppu_read_2002(pnes_state_t *s)
 	u8 ret = (PPU.last & 0x1F) | (PPU.status & 0xE0);
 
 	// As FCEUX: the flag is there 12 dots before the NMI, for an instruction that starts that late.
-	if(pnes_unlikely((s->intclk <= (s32)PPU_VBL_LEAD_CLKS) && (PPU.dead_frames <= 1) && (0 == (PPU.flags & FLAG_VBL_READ))))
+	if(pnes_unlikely((s->intclk <= (s32)PPU_VBL_LEAD_CLKS) && (PPU.dead_frames <= 1) && (0 == (PPU.flags & FLAG_VBL_READ)) && !PPU.late_nmi))
 	{
 		ret |= NMI_BIT;
 		PPU.flags |= FLAG_VBL_READ;
@@ -762,14 +764,38 @@ static pnes_inline void push_t_update(pnes_state_t *s)
 	tu->x = PPU.x;
 }
 
+// NMI switched on while the vblank flag is up: the NMI comes now, one instruction later.
+static void request_late_nmi(pnes_state_t *s)
+{
+	pnes_sync_clocks(s);
+	// The flag is gone from the pre-render line on, also before a $2002 read has noticed.
+	if((PPU.flags & FLAG_RESET_AT_PRE) && (clks_in_frame(s) >= -PPU_SCANLINE_CLKS))
+	{
+		return;
+	}
+	if(!PPU.late_nmi)
+	{
+		PPU.late_nmi = 1;
+		s->intclk -= LATE_NMI_BIAS;
+		if(s->jit_active)
+		{
+			s->jit_base_intclk -= LATE_NMI_BIAS;
+		}
+	}
+}
+
 static void ppu_write_2000(pnes_state_t *s, u8 val)
 {
+	const u8 rise = (u8)(val & ~PPU.ctrl & PPU.status & NMI_BIT);
 	PPU.last = val;
 	end_wait(s);
 	PNES_STAT(pnes_stats->io_write[0x2000]++);
 	PPU.ctrl = val;
 	PPU.t.nt = val & 3;
-	// TODO : Immediately raise NMI if (PPU.ctrl & PPU.status & NMI_BIT)
+	if(pnes_unlikely(rise))
+	{
+		request_late_nmi(s);
+	}
 }
 
 static void ppu_write_2001(pnes_state_t *s, u8 val)
@@ -919,6 +945,7 @@ void ppu_raise_nmi(void)
 	}
 
 	PPU.flags = FLAG_RESET_AT_PRE;
+	PPU.late_nmi = 0;
 
 	// As FCEUX: every other frame is one dot shorter, whether anything is drawn or not.
 	s->frame_start_clk += PPU_FRAME_CLKS - (PPU.short_frame ? PNES_PPU_TO_MASTER(1) : 0);
@@ -933,6 +960,26 @@ void ppu_raise_nmi(void)
 		PPU.v.reg = PPU.t.reg;
 	}
 	PPU.num_t_updates = 0;
+}
+
+// Whoever runs the CPU asks this when intclk runs out, before ending the frame. True: an NMI was taken instead.
+bool ppu_late_nmi(void)
+{
+	pnes_state_t *s = pnes;
+	if(pnes_likely(!PPU.late_nmi))
+	{
+		return false;
+	}
+	PPU.late_nmi = 0;
+	s->intclk += LATE_NMI_BIAS;
+	// As FCEUX: the instruction after the write still runs.
+	emu_step();
+	if(!s->jammed)
+	{
+		emu_raise_nmi();
+	}
+	emu_sync_from_status();
+	return true;
 }
 
 void ppu_ffwd_nmi(void)

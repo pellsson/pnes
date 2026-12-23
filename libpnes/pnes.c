@@ -613,7 +613,7 @@ bool pnes_emu_run_frame(void)
 	for(;;)
 	{
 		emu_step();
-		if(pnes->intclk <= 0)
+		if((pnes->intclk <= 0) && (!ppu_late_nmi() || (pnes->intclk <= 0)))
 		{
 			ppu_raise_nmi();
 			break;
@@ -669,7 +669,19 @@ bool pnes_jit_run_frame(void)
 	{
 		u32 rc = jit_exec();
 
-		if((JIT_EXIT_INFINITE_LOOP == rc) && !pnes->jit_exact_timing)
+		if(pnes_unlikely(pnes->ppu.late_nmi) && ((JIT_EXIT_INTERRUPT == rc) || (JIT_EXIT_INFINITE_LOOP == rc)))
+		{
+			emu_sync_to_status(); // the NMI pushes it
+			ppu_late_nmi();
+			if(pnes->intclk > 0)
+			{
+				continue;
+			}
+			emu_sync_to_status();
+			ppu_raise_nmi();
+			break;
+		}
+		else if((JIT_EXIT_INFINITE_LOOP == rc) && !pnes->jit_exact_timing)
 		{
 			// printf("FFWD...\n");
 			emu_sync_to_status(); // the NMI pushes it
